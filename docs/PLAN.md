@@ -9,17 +9,17 @@ The aim is the behaviour of Bitcoin Core's node in as little Rattle as possible.
 | 3 | `chain` | Headers, difficulty, activation heights, limits, UTXO set with undo, reorgs, storage | 1,200, done | The 228 blocks of Core's `feature_block.py`, with the verdict and the tip of a Core node on regtest after each; 4,100 real headers each of testnet4 and signet; each limit from both sides; a crash or a power loss at every write to a simulated disk; and `kill -9` some 900 times on a real one, at random moments |
 | 4 | `peer`, `node` | Handshake, headers first, blocks, inventory, limits for each peer, and a program that runs it | 1,400, done | 4,500 blocks from a Core on regtest to ours, on to another of ours, and from there to another Core, then new blocks, a reorg of 24 blocks and a `kill -9` with the same tip on all four; damaged, oversized and wrong messages; every time limit from both sides |
 | 5 | `pool`, `peer` | Mempool, policy, replacement, fee estimate, block templates, and transactions from and to other nodes | 1,600, done | What Core's nodes were given and said in seven of its functional tests, with the same verdicts, pools and estimates from ours; the order of clusters against trying all; every limit from both sides; and 240 transactions, replacements, blocks and an orphan between two Cores that only our two nodes connect, with the same pools in the end |
-| 6 | `node` | JSON-RPC with Core's names, fields and errors, a password, loopback only; the program itself | 900 | The same questions to Core and to ours, with the answers compared field by field |
+| 6 | `rpc`, `node` | JSON-RPC with Core's names, fields and errors, a password, loopback only; the program itself | 1,500, done | 430 questions to a Core and to ours on the same regtest chain, right, wrong and damaged ones, with status and answer compared field by field, of which nearly all are recorded in the repository; a block from our template that both take; every limit of the server from both sides |
 | 7 | | Wallet, indexes, pruning, mainnet sync | | Only on the owner's word |
 
-The numbers of lines of the other stages are guesses. Tests come to about half as much again.
+Tests come to about half as much again.
 
 ## What comes from n42-ra
 
 `build.sh` takes n42-ra's files from the folder beside this one at a fixed commit and builds them with ours. Nothing is copied into this repository, and later work there can't change a build here.
 
 - **`prim`:** reading and writing little-endian integers.
-- **`crypto`:** SHA-256, RIPEMD-160 and SHA-1; later HMAC for the password.
+- **`crypto`:** SHA-256, RIPEMD-160 and SHA-1.
 - **`secp`:** ECDSA, and the curve's arithmetic for Schnorr and tweaks, which it doesn't have.
 - **`store`, from stage 3:** the log with snapshots. A block is one record, below its limit of 8 MiB. The UTXO set stays in memory, and a snapshot may have 1 GiB. That is enough for regtest and probably for signet, but not for mainnet, so stage 7 needs a table on the disk.
 - **Its build script and the watcher** that gives way when another client measures.
@@ -34,3 +34,9 @@ Not used: its JSON, which refuses negative numbers and brings the BLS crate alon
 - The log keeps every block and is never cut. Opening reads what came after the last snapshot.
 - What Core's node does and ours doesn't: finding peers by itself (it calls only those of `-connect`), the encrypted transport of BIP 324, compact blocks, `getblocks`, choosing whom to drop when all places for callers are taken, and remembering the addresses of peers that misbehaved. Core speaks to ours without all of these.
 - What Core's pool does and ours doesn't: packages, so a parent that pays too little by itself doesn't come in with its child; keeping the pool and the past of the fees over a restart; telling again and again of a transaction of the owner until a peer asks for it; and changed priorities. Core also has one limit for news to peers that called and a higher one for the others, where ours has one for all.
+- What Core's RPC does and ours doesn't:
+  - **Methods:** ours has 28, those that a miner, a wallet or a watcher of the chain needs most. The list is at the top of `crates/rpc/src/methods.rt`.
+  - **Arguments:** `getblocktemplate` neither waits (`longpollid`) nor checks proposals, `testmempoolaccept` takes one transaction, `getrawmempool` has no sequence, and `estimatesmartfee` has no options.
+  - **Fields:** `size_on_disk`, `optimal`, `reject-details`, the numbers of the last template in `getmininginfo`, the state of the news in `getnetworkinfo`, and in `getpeerinfo` all that counts bytes, messages and times. `verificationprogress` is reckoned from blocks and not from transactions, `usage` is our own memory, and `unbroadcast` is always false.
+  - **Texts:** a refusal has Core's reason without the numbers behind it, a wrong number of arguments gives one line and not the whole help, and a wrong address isn't explained.
+  - **HTTP:** a body has to come with its length, not in chunks, and JSON may be nested 64 deep, where Core allows 512. In a list of questions, something that is no question gets the id null, where Core repeats the id before it.

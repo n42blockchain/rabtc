@@ -4,7 +4,7 @@ A Bitcoin full node written from scratch in [Rattle](https://github.com/anthropi
 
 The aim is the behaviour of Bitcoin Core's node with as little code as possible: consensus validation, chain state, P2P, mempool, mining templates and JSON-RPC. [rBTC](https://github.com/n42blockchain/rBTC), the Rust node beside it, is a reference for design. Bitcoin Core decides where the two differ.
 
-[The plan](docs/PLAN.md) has the stages. Five are done: transactions, blocks, signatures and addresses; scripts; the chain with its coins on the disk; loading it from other nodes; and the pool of transactions that wait for a block. So a node runs on regtest beside those of Core. It has no RPC yet.
+[The plan](docs/PLAN.md) has the stages. Six are done: transactions, blocks, signatures and addresses; scripts; the chain with its coins on the disk; loading it from other nodes; the pool of transactions that wait for a block; and JSON-RPC. So a node runs on regtest beside those of Core and answers as they do. It has no wallet.
 
 ## Building
 
@@ -13,7 +13,13 @@ You need x86-64 Linux, and beside this folder a clone of [n42-ra](https://github
 ```sh
 ./build.sh test  # all tests, or those of the crates named after it
 ./build.sh build
-build/tree/build/build/node -datadir=FOLDER -connect=127.0.0.1:18444 -port=18555  # on regtest
+build/tree/build/build/node -datadir=FOLDER -connect=127.0.0.1:18444 -port=18555 -rpcport=18554  # on regtest
+```
+
+The node takes questions from this computer only, by default on the port of Core's network. Its password is new at each start, in `FOLDER/.cookie`, so Core's own client works too:
+
+```sh
+bitcoin-cli -regtest -rpcport=18554 -rpccookiefile=FOLDER/.cookie getblockchaininfo
 ```
 
 ## License
