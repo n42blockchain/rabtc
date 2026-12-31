@@ -69,6 +69,22 @@ impl Block {
         out.finish()
     }
 
+    /// How long it is without the witnesses.
+    pub fn stripped_size(&self) -> usize {
+        self.size_of_rest() + self.txs.iter().map(|tx| tx.encode_without_witness().len()).sum::<usize>()
+    }
+
+    /// Four for each byte, but one for those of the witnesses (BIP 141).
+    pub fn weight(&self) -> usize {
+        self.size_of_rest() * 4 + self.txs.iter().map(|tx| tx.weight()).sum::<usize>()
+    }
+
+    fn size_of_rest(&self) -> usize {
+        let mut out = Writer::new();
+        write_size(&mut out, self.txs.len());
+        HEADER_BYTES + out.finish().len()
+    }
+
     /// What `merkle_root` says of the ids. The header should have the same root.
     pub fn merkle_root(&self) -> (Hash, bool) {
         merkle_root(self.txs.iter().map(|tx| tx.txid()).collect())

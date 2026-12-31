@@ -2,7 +2,7 @@
 
 use crate::code::{without, OP_CODESEPARATOR};
 use crate::run::is_true;
-use crate::{check_transaction, count_sigops, flags, opcode_name, push, sigop_cost, verify};
+use crate::{check_transaction, count_sigops, flags, opcode_name, push, push_number, sigop_cost, verify};
 use crate::{Error, Input, Spending, MAX_MONEY};
 use base::codec::write_bytes;
 use base::json::{parse, Json};
@@ -68,23 +68,7 @@ fn script(source: &str) -> Vec<u8> {
     let mut script = Vec::new();
     for word in source.split_whitespace() {
         if let Ok(number) = word.parse::<i64>() {
-            match number {
-                0 => script.push(0),
-                -1 | 1..=16 => script.push((number + 0x50) as u8),
-                _ => {
-                    let mut bytes = number.unsigned_abs().to_le_bytes().to_vec();
-                    while bytes.last() == Some(&0) {
-                        bytes.pop();
-                    }
-                    if bytes[bytes.len() - 1] & 0x80 != 0 {
-                        bytes.push(0);
-                    }
-                    if number < 0 {
-                        *bytes.last_mut().unwrap() |= 0x80;
-                    }
-                    push(&mut script, &bytes);
-                }
-            }
+            push_number(&mut script, number);
         } else if let Some(bytes) = word.strip_prefix("0x") {
             script.extend(unhex(bytes).unwrap());
         } else if let Some(quoted) = word.strip_prefix('\'') {

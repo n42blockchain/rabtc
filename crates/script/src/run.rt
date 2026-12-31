@@ -8,7 +8,6 @@ use crypto::{ripemd160, sha1, sha256};
 
 pub(crate) const MAX_ELEMENT: usize = 520;
 pub(crate) const MAX_STACK: usize = 1000;
-const MAX_SCRIPT: usize = 10_000;
 const MAX_OPS: usize = 201;
 /// From here on, a lock time is one of the clock and not a height.
 const FIRST_TIME: i64 = 500_000_000;
@@ -44,21 +43,6 @@ pub(crate) fn is_true(element: &[u8]) -> bool {
 
 fn from_bool(value: bool) -> Vec<u8> {
     if value { vec![1] } else { Vec::new() }
-}
-
-/// Little-endian, with the sign in the highest bit.
-fn from_number(value: i64) -> Vec<u8> {
-    let mut bytes = value.unsigned_abs().to_le_bytes().to_vec();
-    while bytes.last() == Some(&0) {
-        bytes.pop();
-    }
-    if bytes.last().is_some_and(|last| last & 0x80 != 0) {
-        bytes.push(0);
-    }
-    if let (true, Some(last)) = (value < 0, bytes.last_mut()) {
-        *last |= 0x80;
-    }
-    bytes
 }
 
 /// `longest` is at most 5, so that no sum or difference of two numbers can overflow.
