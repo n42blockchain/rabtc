@@ -3,8 +3,8 @@
 use crate::code::{next_op, OP_CODESEPARATOR};
 use base::codec::{write_bytes, write_size};
 use base::tx::{Tx, TxOut};
-use base::{sha256d, tagged, Hash};
-use crypto::sha256;
+use base::{tagged, Hash};
+use crypto::{sha256, Sha256};
 use prim::Writer;
 use std::sync::OnceLock;
 
@@ -58,41 +58,50 @@ pub struct Leaf {
     pub separator: u32,
 }
 
-/// One input, with what its signatures have in common. Many of them may sign the same.
+/// One input, with what its signatures have in common.
 pub struct Input<'a> {
     pub spending: &'a Spending<'a>,
     pub index: usize,
-    last: Option<(u32, Vec<u8>, Hash)>,
+    /// For each way to sign, the last code and the hash of all but the kind, as many kinds sign the same.
+    begun: [Option<(Vec<u8>, Sha256)>; 6],
     output: OnceLock<Hash>,
 }
 
 impl<'a> Input<'a> {
     /// `None` if there is no such input.
     pub fn new(spending: &'a Spending<'a>, index: usize) -> Option<Input<'a>> {
-        (index < spending.spent.len()).then(|| Input { spending, index, last: None, output: OnceLock::new() })
+        (index < spending.spent.len()).then(|| Input { spending, index, begun: Default::default(), output: OnceLock::new() })
     }
 
     /// The hash for ECDSA, of BIP 143 if `is_v0`. An input never needs both sorts.
     pub fn ecdsa_hash(&mut self, code: &[u8], kind: u32, is_v0: bool) -> Hash {
-        if let Some((last_kind, last_code, hash)) = &self.last {
-            if *last_kind == kind && last_code == code {
-                return *hash;
-            }
-        }
-        let hash = if is_v0 { self.v0_hash(code, kind) } else { self.first_hash(code, kind) };
-        self.last = Some((kind, code.to_vec(), hash));
-        hash
-    }
-
-    fn first_hash(&self, code: &[u8], kind: u32) -> Hash {
-        let tx = self.spending.tx;
-        let (is_none, is_single) = (kind & 0x1f == NONE, kind & 0x1f == SINGLE);
-        if is_single && self.index >= tx.outputs.len() {
+        if !is_v0 && kind & 0x1f == SINGLE && self.index >= self.spending.tx.outputs.len() {
             // The number one, which a mistake in the first version made a rule.
             let mut one = [0u8; 32];
             one[0] = 1;
             return one;
         }
+        let of_outputs = match kind & 0x1f {
+            NONE => 1,
+            SINGLE => 2,
+            _ => 0,
+        };
+        let place = of_outputs + if kind & ANYONE_CAN_PAY != 0 { 3 } else { 0 };
+        let (code, begun) = self.begun[place].take().filter(|(last, _)| last == code).unwrap_or_else(|| {
+            let mut begun = Sha256::new();
+            begun.update(&if is_v0 { self.v0_part(code, kind) } else { self.first_part(code, kind) });
+            (code.to_vec(), begun)
+        });
+        let mut hash = begun.clone();
+        self.begun[place] = Some((code, begun));
+        hash.update(&kind.to_le_bytes());
+        sha256(&hash.finish())
+    }
+
+    /// What the first hash is of, but for the kind at its end.
+    fn first_part(&self, code: &[u8], kind: u32) -> Vec<u8> {
+        let tx = self.spending.tx;
+        let (is_none, is_single) = (kind & 0x1f == NONE, kind & 0x1f == SINGLE);
         let mut out = Writer::new();
         out.u32(tx.version);
         let inputs = if kind & ANYONE_CAN_PAY != 0 { self.index..self.index + 1 } else { 0..tx.inputs.len() };
@@ -113,11 +122,11 @@ impl<'a> Input<'a> {
             }
         }
         out.u32(tx.lock_time);
-        out.u32(kind);
-        sha256d(&out.finish())
+        out.finish()
     }
 
-    fn v0_hash(&self, code: &[u8], kind: u32) -> Hash {
+    /// What the hash of BIP 143 is of, but for the kind at its end.
+    fn v0_part(&self, code: &[u8], kind: u32) -> Vec<u8> {
         let tx = self.spending.tx;
         let (input, shared) = (&tx.inputs[self.index], self.spending.shared());
         let is_alone = kind & ANYONE_CAN_PAY != 0;
@@ -137,8 +146,7 @@ impl<'a> Input<'a> {
         out.u32(input.sequence);
         out.fixed(&outputs);
         out.u32(tx.lock_time);
-        out.u32(kind);
-        sha256d(&out.finish())
+        out.finish()
     }
 
     /// Of the output with the same index as this input, if there is one.

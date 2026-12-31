@@ -44,7 +44,6 @@ Not used: its JSON, which refuses negative numbers and brings the BLS crate alon
 
 - The build is unproved: the Rust dialect checks indices and overflow while running, and an error there ends the process. So no input from outside may reach one. Proofs come after the behaviour is right.
 - Testnet4 and signet need the owner's word before the first connection, as mainnet does. Until then their rules are tested with recorded headers.
-- An input whose many signatures each sign with another kind of hash makes us hash the transaction for each. Core keeps SHA-256 half done for this, which `crypto` can't copy yet. The verdict is the same, only later.
 - Without `-prune` the log keeps every block. With it, blocks go by themselves; Core can also be told when, with `pruneblockchain`. The size counts blocks and spent coins, and up to 5% more is taken by what frames them.
 - When the coins' table joins its largest files, the node does nothing else. On mainnet that may take minutes, though rarely.
 - What Core's node does and ours doesn't: finding peers by itself (it calls only those of `-connect`), the encrypted transport of BIP 324, compact blocks, `getblocks`, choosing whom to drop when all places for callers are taken, and remembering the addresses of peers that misbehaved. Core speaks to ours without all of these.

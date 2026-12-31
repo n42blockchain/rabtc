@@ -264,6 +264,26 @@ fn first_signature_hash() {
     assert_eq!(rows.len(), 501);
 }
 
+/// What one input keeps from signature to signature never changes a hash.
+#[test]
+fn hashes_of_many_kinds() {
+    for row in &vectors("sighash.json")[1..61] {
+        let row = row.list().unwrap();
+        let tx = Tx::decode(&unhex(text(&row[0])).unwrap()).unwrap();
+        let spent = vec![TxOut { value: 5, script: Vec::new() }; tx.inputs.len()];
+        let spending = Spending::new(&tx, &spent).unwrap();
+        let at = row[2].integer().unwrap() as usize;
+        for is_v0 in [false, true] {
+            let mut input = Input::new(&spending, at).unwrap();
+            for step in 0..200u32 {
+                let (kind, code) = (step * 37 % 256, vec![0x51; (step / 3 % 2 + 1) as usize]);
+                let expected = Input::new(&spending, at).unwrap().ecdsa_hash(&code, kind, is_v0);
+                assert_eq!(input.ecdsa_hash(&code, kind, is_v0), expected, "{kind} {is_v0}");
+            }
+        }
+    }
+}
+
 #[test]
 fn spending_by_key_of_bip341() {
     let source = std::fs::read_to_string("testdata/bip341_wallet_vectors.json").unwrap();
