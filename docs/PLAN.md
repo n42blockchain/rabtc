@@ -1,0 +1,32 @@
+# Plan
+
+The aim is the behaviour of Bitcoin Core's node in as little Rattle as possible. Core v32.2 (commit 361336edc54e) decides every question of consensus. A stage is done when it works, is tested and is pushed.
+
+| Stage | Crate | What | Lines, without tests | How it is shown |
+|---|---|---|---|---|
+| 1 | `base` | Encoding, transactions, blocks, merkle roots, ECDSA, Schnorr, Taproot tweaks, addresses, JSON | 750 | Core's vectors for Base58, addresses and blocks, BIP 173/350, BIP 340, BIP 341, and answers of libsecp256k1 to damaged signatures |
+| 2 | `script` | Interpreter with all consensus flags, the three signature hashes, checks of a lone transaction | 1,200 | `script_tests`, `tx_valid`, `tx_invalid` and `sighash` of Core, all of each, and the spending vectors of BIP 341 |
+| 3 | `chain` | Headers, difficulty, activation heights, limits, UTXO set with undo, reorgs, storage | 1,500 | Real headers across retargets on each network, blocks that break one rule each, `kill -9` in a loop, then the same blocks to a Core on regtest |
+| 4 | `peer` | Handshake, headers first, blocks, inventory, limits for each peer | 1,300 | Two nodes of ours, then one beside Core on regtest, with reorgs; malformed and oversized messages |
+| 5 | `pool` | Mempool, policy, replacement, fee estimate, block templates | 1,300 | The same transactions to Core's `testmempoolaccept` and to ours, with the same verdicts; Core accepts our blocks |
+| 6 | `node` | JSON-RPC with Core's names, fields and errors, a password, loopback only; the program itself | 900 | The same questions to Core and to ours, with the answers compared field by field |
+| 7 | | Wallet, indexes, pruning, mainnet sync | | Only on the owner's word |
+
+The numbers of lines are guesses. Tests come to about half as much again.
+
+## What comes from n42-ra
+
+`build.sh` takes n42-ra's files from the folder beside this one at a fixed commit and builds them with ours. Nothing is copied into this repository, and later work there can't change a build here.
+
+- **`prim`:** reading and writing little-endian integers.
+- **`crypto`:** SHA-256, RIPEMD-160 and SHA-1; later HMAC for the password.
+- **`secp`:** ECDSA, and the curve's arithmetic for Schnorr and tweaks, which it doesn't have.
+- **`store`, from stage 3:** the log with snapshots. A block is one record, below its limit of 8 MiB. The UTXO set stays in memory, and a snapshot may have 1 GiB. That is enough for regtest and probably for signet, but not for mainnet, so stage 7 needs a table on the disk.
+- **Its build script and the watcher** that gives way when another client measures.
+
+Not used: its JSON, which refuses negative numbers and brings the BLS crate along, and its HTTP server, which brings the EVM along. Its libp2p streams have no use here.
+
+## What stays open
+
+- The build is unproved: the Rust dialect checks indices and overflow while running, and an error there ends the process. So no input from outside may reach one. Proofs come after the behaviour is right.
+- Testnet4 and signet need the owner's word before the first connection, as mainnet does. Until then their rules are tested with recorded headers.
