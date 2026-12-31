@@ -880,6 +880,7 @@ impl<D: Disk> Chain<D> {
         let rules = self.network.rules(&name, height);
         let time = self.median_time(parent);
         let (mut fees, mut sigops) = (0, 0);
+        self.coins.fetch(&block.txs[1..])?;
         let mut spendings = Vec::new();
         for (tx, id) in block.txs.iter().zip(&ids) {
             let mut spent = Vec::new();

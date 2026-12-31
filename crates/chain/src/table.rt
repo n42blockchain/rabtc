@@ -5,6 +5,7 @@
 
 use base::codec::{read_size, write_size};
 use crypto::sha256;
+use prim::parts::in_parts;
 use prim::{DecodeError, Reader, Writer};
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
@@ -48,6 +49,8 @@ struct Change {
 pub struct Table<D, const K: usize> {
     disk: D,
     changes: HashMap<[u8; K], Change>,
+    /// What the files say of the keys of the last `fetch`, until a `save` changes them.
+    fetched: HashMap<[u8; K], Option<Vec<u8>>>,
     /// The oldest first. An entry in a later one replaces those before.
     pub(crate) files: Vec<File<K>>,
     /// The files of the owner's last snapshot, which may have to do without the next one.
@@ -215,7 +218,7 @@ impl<D: Disk, const K: usize> Table<D, K> {
             let unreadable = |_| LogError::Corrupt("the files of a table can't be read".to_string());
             (numbers, before) = (read().map_err(unreadable)?, read().map_err(unreadable)?);
         }
-        let mut table = Table { disk, changes: HashMap::new(), files: Vec::new(), before, next: 1, join: None, news: 0 };
+        let mut table = Table { disk, changes: HashMap::new(), fetched: HashMap::new(), files: Vec::new(), before, next: 1, join: None, news: 0 };
         for name in table.disk.list().map_err(LogError::Disk)? {
             let number = name.strip_prefix("table-").and_then(|digits| u64::from_str_radix(digits, 16).ok());
             let Some(number) = number.filter(|number| name_of(*number) == name) else {
@@ -255,6 +258,20 @@ impl<D: Disk, const K: usize> Table<D, K> {
         if let Some(change) = self.changes.get(key) {
             return Ok(change.value.clone());
         }
+        if let Some(value) = self.fetched.get(key) {
+            return Ok(value.clone());
+        }
+        self.in_files(key)
+    }
+
+    /// Reads these keys side by side, so that `get` has them at hand.
+    pub fn fetch(&mut self, keys: &[[u8; K]]) -> Result<(), LogError> {
+        let values = in_parts(keys, 64, |key| if self.changes.contains_key(key) { Ok(None) } else { self.in_files(key) });
+        self.fetched = keys.iter().zip(values).map(|(key, value)| Ok((*key, value?))).collect::<Result<_, LogError>>()?;
+        Ok(())
+    }
+
+    fn in_files(&self, key: &[u8; K]) -> Result<Option<Vec<u8>>, LogError> {
         for file in self.files.iter().rev() {
             if let Some((_, value)) = file.get(&self.disk, key)? {
                 return Ok(value);
@@ -314,6 +331,7 @@ impl<D: Disk, const K: usize> Table<D, K> {
         self.go_on(&mut all, u64::MAX)?;
         self.files.push(all.file);
         self.changes.clear();
+        self.fetched.clear();
         self.join_if_due()?;
         if let Some(join) = &mut self.join {
             // If the next saves are like this one, it is done when half of the places that are left are taken.

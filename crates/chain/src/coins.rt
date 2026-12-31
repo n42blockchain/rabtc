@@ -112,6 +112,11 @@ impl<D: Disk> Coins<D> {
         self.0.get(&key_of(from))?.map(|value| read_coin(&value)).transpose()
     }
 
+    /// Reads what these transactions spend side by side, but judges nothing.
+    pub(crate) fn fetch(&mut self, txs: &[Tx]) -> Result<(), LogError> {
+        self.0.fetch(&txs.iter().flat_map(|tx| &tx.inputs).map(|input| key_of(&input.from)).collect::<Vec<[u8; KEY]>>())
+    }
+
     /// Whether the transaction with this id has any of so many first outputs left.
     pub fn has_any(&self, txid: Hash, count: usize) -> Result<bool, LogError> {
         for index in 0..count as u32 {

@@ -1653,6 +1653,49 @@ fn a_table_forgets_what_is_gone() {
     assert!(!names.is_empty() && names.iter().all(|name| disk.length(name).unwrap() < 200), "{names:?}");
 }
 
+/// The coins of a block are read before any of its transactions is judged. That must not let one be spent that isn't there.
+#[test]
+fn coins_are_judged_in_the_order_of_transactions() {
+    for every in [1, 1 << 30] {
+        let mut chain = Chain::open(sides(&FaultyDisk::new(1)), REGTEST, every).unwrap();
+        let old = grow(&mut chain, 104);
+        let missing = "bad-txns-inputs-missingorspent";
+        let mut try_with = |txs: &[Tx]| {
+            let block = child(&chain, chain.tip(), txs);
+            give(&mut chain, &block)
+        };
+        let first = pay(vec![spend(&old[1], 0)], 100);
+        let second = pay(vec![spend(&first, 0)], 90);
+        // A coin that never was, one that comes only later in the block, and one spent twice: from before, and made in the block.
+        assert_eq!(try_with(&[pay(vec![spend(&coinbase(1, 1), 0)], 1)]), missing);
+        assert_eq!(try_with(&[second.clone(), first.clone()]), missing);
+        assert_eq!(try_with(&[first.clone(), pay(vec![spend(&old[1], 0)], 99)]), missing);
+        assert_eq!(try_with(&[first.clone(), second.clone(), pay(vec![spend(&first, 0)], 89)]), missing);
+        assert_eq!(try_with(&[first.clone(), second.clone(), pay(vec![spend(&second, 0), spend(&old[2], 0)], 80)]), GOOD);
+        // Nor is a coin back after the block that spent it.
+        for tx in [&old[1], &old[2], &first, &second] {
+            assert_eq!(try_with(&[pay(vec![spend(tx, 0)], 1)]), missing);
+        }
+        assert_eq!(try_with(&[pay(vec![spend(&old[3], 0)], 1)]), GOOD);
+    }
+}
+
+/// What was read ahead must not outlast the save that makes it wrong.
+#[test]
+fn a_table_forgets_what_it_fetched() {
+    let mut table: Small = Table::open(FaultyDisk::new(1), None).unwrap();
+    table.insert([1; 8], vec![1], true);
+    save(&mut table);
+    table.fetch(&[[1; 8], [2; 8]]).unwrap();
+    assert_eq!((table.get(&[1; 8]).unwrap(), table.get(&[2; 8]).unwrap()), (Some(vec![1]), None));
+    table.remove([1; 8]);
+    table.insert([2; 8], vec![2], true);
+    for _ in 0..2 {
+        assert_eq!((table.get(&[1; 8]).unwrap(), table.get(&[2; 8]).unwrap()), (None, Some(vec![2])));
+        save(&mut table);
+    }
+}
+
 #[test]
 fn files_that_no_snapshot_needs_go() {
     let disk = FaultyDisk::new(1);
