@@ -1,6 +1,6 @@
 //! What differs between the networks, from Core's `kernel/chainparams.cpp`.
 
-use crate::work::{bits_of, scale, target_of};
+use crate::work::{bits_of, scale, target_of, Work};
 use base::block::{Block, Header};
 use base::tx::{Tx, TxIn, TxOut, NOWHERE};
 use base::unhex;
@@ -11,9 +11,18 @@ const TIMES_KEY: &str = "04678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e
 
 #[derive(Clone, Copy, Debug)]
 pub struct Network {
+    /// How its messages between nodes begin, and the port of a node.
+    pub magic: [u8; 4],
+    pub port: u16,
+    /// A chain with less work than this isn't the real one.
+    pub min_work: Work,
+    /// For the check of headers with little work: every how many one is remembered by a bit, and how many wait until
+    /// those after them agree. From Core's `headerssync-params.py`.
+    pub sync_period: u32,
+    pub sync_buffer: usize,
     /// The easiest bits, and the target of which these are the digits.
     pub(crate) easiest: u32,
-    pub(crate) limit: [u8; 32],
+    pub limit: [u8; 32],
     /// How long the blocks between two changes of the difficulty should take, in seconds. A block should take 600.
     pub(crate) timespan: u32,
     pub(crate) never_changes: bool,
@@ -36,6 +45,17 @@ pub struct Network {
     pub(crate) genesis_key: &'static str,
 }
 
+/// A number whose last 16 bytes are these.
+const fn work(last: u128) -> Work {
+    let mut work = [0; 32];
+    let mut at = 0;
+    while at < 16 {
+        work[16 + at] = (last >> (120 - 8 * at)) as u8;
+        at += 1;
+    }
+    work
+}
+
 const fn limit(first: [u8; 5], others: u8) -> [u8; 32] {
     let mut limit = [others; 32];
     let mut at = 0;
@@ -47,6 +67,11 @@ const fn limit(first: [u8; 5], others: u8) -> [u8; 32] {
 }
 
 pub const MAIN: Network = Network {
+    magic: [0xf9, 0xbe, 0xb4, 0xd9],
+    port: 8333,
+    min_work: work(0x0001_45ec_036a_cc5b_a740_052a_f1a0),
+    sync_period: 649,
+    sync_buffer: 15_400,
     easiest: 0x1d00_ffff,
     limit: limit([0, 0, 0, 0, 0xff], 0xff),
     timespan: 14 * 24 * 60 * 60,
@@ -66,6 +91,11 @@ pub const MAIN: Network = Network {
 };
 
 pub const TESTNET4: Network = Network {
+    magic: [0x1c, 0x16, 0x3f, 0x28],
+    port: 48_333,
+    min_work: work(0x0e34_6a55_8455_ade8_eca9),
+    sync_period: 616,
+    sync_buffer: 16_199,
     allows_easy: true,
     bip94: true,
     genesis: [1_714_777_860, 0x1d00_ffff, 393_743_547],
@@ -75,6 +105,11 @@ pub const TESTNET4: Network = Network {
 };
 
 pub const SIGNET: Network = Network {
+    magic: [0x0a, 0x03, 0xcf, 0x40],
+    port: 38_333,
+    min_work: work(0x1090_e9dc_1520),
+    sync_period: 629,
+    sync_buffer: 15_885,
     easiest: 0x1e03_77ae,
     limit: limit([0, 0, 0x03, 0x77, 0xae], 0),
     challenge: Some("512103ad5e0edad18cb1f0fc0d28a3d4f1f3e445640337489abb10404f2d1e086be430210359ef5021964fe22d6f8e05b2463c9540ce96883fe3b278760f048f5189f2e6c452ae"),
@@ -83,6 +118,11 @@ pub const SIGNET: Network = Network {
 };
 
 pub const REGTEST: Network = Network {
+    magic: [0xfa, 0xbf, 0xb5, 0xda],
+    port: 18_444,
+    min_work: [0; 32],
+    sync_period: 275,
+    sync_buffer: 7_017,
     easiest: 0x207f_ffff,
     limit: limit([0x7f, 0xff, 0xff, 0xff, 0xff], 0xff),
     timespan: 24 * 60 * 60,
@@ -120,6 +160,21 @@ impl Network {
         let span = self.timespan as i64;
         let old = target_of(bits).unwrap_or(self.limit);
         bits_of(&scale(&old, took.clamp(span / 4, span * 4) as u32, self.timespan).min(self.limit))
+    }
+
+    /// Whether a header with these bits at this height may follow one with the old bits, as far as one can tell without
+    /// the times of the others.
+    pub fn may_follow(&self, height: u32, old: u32, bits: u32) -> bool {
+        if self.allows_easy {
+            return true;
+        }
+        if height % self.interval() != 0 {
+            return old == bits;
+        }
+        let (least, most) = (self.retarget(old, 0), self.retarget(old, i64::MAX));
+        // Without a target, the bits stand for 0 here as in Core.
+        let target = |bits| target_of(bits).unwrap_or_default();
+        (target(least)..=target(most)).contains(&target(bits))
     }
 
     pub fn genesis(&self) -> Block {

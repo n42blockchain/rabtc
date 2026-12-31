@@ -48,7 +48,7 @@ pub(crate) fn scale(target: &[u8; 32], times: u32, by: u32) -> [u8; 32] {
 }
 
 /// The sum without what is beyond 256 bits.
-pub(crate) fn add(a: &Work, b: &Work) -> Work {
+pub fn add(a: &Work, b: &Work) -> Work {
     let (mut sum, mut carry) = (*a, 0u32);
     for (byte, other) in sum.iter_mut().zip(b).rev() {
         carry += *byte as u32 + *other as u32;
@@ -84,8 +84,13 @@ pub(crate) fn work_of(target: &[u8; 32]) -> Work {
     add(&quotient, &ONE)
 }
 
+/// The work of one block, or 0 if the bits stand for no target.
+pub fn work_of_bits(bits: u32) -> Work {
+    target_of(bits).map_or([0; 32], |target| work_of(&target))
+}
+
 /// Whether the hash of a header meets the target of its bits, which may not be easier than the network allows.
-pub(crate) fn is_enough(hash: &Hash, bits: u32, limit: &[u8; 32]) -> bool {
+pub fn is_enough(hash: &Hash, bits: u32, limit: &[u8; 32]) -> bool {
     let mut number = *hash;
     number.reverse();
     target_of(bits).is_some_and(|target| target <= *limit && number <= target)

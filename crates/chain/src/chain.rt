@@ -7,7 +7,7 @@ use crate::check::{check_block, check_inputs, check_witnesses, check_work, inval
 use crate::check::{sequence_locks_end, Reject, MAX_SIGOPS_COST};
 use crate::coins::{Coin, Coins};
 use crate::network::{height_script, may_repeat, Network};
-use crate::work::{add, target_of, work_of, Work};
+use crate::work::{add, work_of_bits, Work};
 use base::block::{Block, Header};
 use base::tx::{OutPoint, TxOut};
 use base::{shown, Hash};
@@ -75,6 +75,16 @@ impl Entry {
     pub fn has_block(&self) -> bool {
         self.block != 0
     }
+
+    /// Whether it was once in the best chain, so that all of it was checked.
+    pub fn was_in_best(&self) -> bool {
+        self.spent != 0 || self.parent == 0 && self.height == 0
+    }
+
+    /// Whether all blocks before it are here too.
+    pub fn is_ready(&self) -> bool {
+        self.turn != 0
+    }
 }
 
 pub struct Chain<D> {
@@ -87,6 +97,8 @@ pub struct Chain<D> {
     by_hash: HashMap<Hash, usize>,
     /// The best chain, by height.
     best: Vec<usize>,
+    /// The chain of the best header that didn't fail, by height. Its blocks may be missing.
+    leading: Vec<usize>,
     coins: Coins,
     /// The blocks whose ancestors are all here and that didn't fail: the best is the last.
     candidates: BTreeSet<(Work, u64, usize)>,
@@ -111,6 +123,7 @@ impl<D: Disk> Chain<D> {
             entries: Vec::new(),
             by_hash: HashMap::new(),
             best: Vec::new(),
+            leading: Vec::new(),
             coins: Coins::default(),
             candidates: BTreeSet::new(),
             waiting: HashMap::new(),
@@ -249,6 +262,7 @@ impl<D: Disk> Chain<D> {
         }
         self.best.push(0);
         self.best.reverse();
+        self.lead_anew();
         self.coins = Coins::read(&mut input)?;
         input.finish()
     }
@@ -276,6 +290,54 @@ impl<D: Disk> Chain<D> {
 
     pub fn tip(&self) -> usize {
         self.best[self.best.len() - 1]
+    }
+
+    /// The chain of the best header, by height. It is never empty.
+    pub fn leading(&self) -> &[usize] {
+        &self.leading
+    }
+
+    /// The one before `at`, or itself, that has this height, or `at` if that is lower.
+    pub fn ancestor(&self, mut at: usize, height: u32) -> usize {
+        while self.entries[at].height > height {
+            for chain in [&self.best, &self.leading] {
+                if chain.get(self.entries[at].height as usize) == Some(&at) {
+                    return chain[height as usize];
+                }
+            }
+            at = self.entries[at].parent;
+        }
+        at
+    }
+
+    /// Hashes that tell another node which chain ends here: the last ten or so, then ever fewer, and the first.
+    pub fn locator(&self, mut at: usize) -> Vec<Hash> {
+        let (mut hashes, mut step) = (Vec::new(), 1);
+        loop {
+            let entry = &self.entries[at];
+            hashes.push(entry.hash);
+            if at == 0 {
+                return hashes;
+            }
+            at = self.ancestor(at, entry.height.saturating_sub(step));
+            if hashes.len() > 10 {
+                step *= 2;
+            }
+        }
+    }
+
+    /// The last block of the best chain that the owner of this locator has too.
+    pub fn fork_of(&self, locator: &[Hash]) -> usize {
+        for at in locator.iter().filter_map(|hash| self.find(hash)) {
+            if self.is_in_best(at) {
+                return at;
+            }
+            let tip = self.tip();
+            if self.ancestor(at, self.entries[tip].height) == tip {
+                return tip;
+            }
+        }
+        0
     }
 
     pub fn is_in_best(&self, at: usize) -> bool {
@@ -335,7 +397,7 @@ impl<D: Disk> Chain<D> {
     /// The first header has itself for a parent.
     pub(crate) fn insert_header(&mut self, header: Header, parent: usize) -> usize {
         let at = self.entries.len();
-        let own = target_of(header.bits).map_or([0; 32], |target| work_of(&target));
+        let own = work_of_bits(header.bits);
         let (height, work, is_failed) = match self.entries.get(parent) {
             Some(parent) => (parent.height + 1, add(&parent.work, &own), parent.is_failed),
             None => (0, own, false),
@@ -343,7 +405,32 @@ impl<D: Disk> Chain<D> {
         let hash = header.hash();
         self.entries.push(Entry { header, hash, height, work, parent, block: 0, spent: 0, turn: 0, is_failed });
         self.by_hash.insert(hash, at);
+        if !is_failed && self.leading.last().is_none_or(|last| self.entries[*last].work < work) {
+            self.lead(at);
+        }
         at
+    }
+
+    fn lead(&mut self, mut at: usize) {
+        let height = self.entries[at].height as usize;
+        self.leading.resize(height + 1, usize::MAX);
+        for place in self.leading.iter_mut().rev() {
+            if *place == at {
+                break;
+            }
+            *place = at;
+            at = self.entries[at].parent;
+        }
+    }
+
+    fn lead_anew(&mut self) {
+        let mut most = 0;
+        for (at, entry) in self.entries.iter().enumerate() {
+            if !entry.is_failed && entry.work > self.entries[most].work {
+                most = at;
+            }
+        }
+        self.lead(most);
     }
 
     fn insert_block(&mut self, at: usize, record: u64) {
@@ -376,6 +463,9 @@ impl<D: Disk> Chain<D> {
             if entry.is_failed {
                 self.candidates.remove(&(entry.work, u64::MAX - entry.turn, later));
             }
+        }
+        if self.entries[self.leading[self.leading.len() - 1]].is_failed {
+            self.lead_anew();
         }
     }
 

@@ -60,29 +60,31 @@ impl Block {
     }
 
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_with(Tx::encode)
+    }
+
+    pub fn encode_without_witness(&self) -> Vec<u8> {
+        self.encode_with(Tx::encode_without_witness)
+    }
+
+    fn encode_with(&self, encode: fn(&Tx) -> Vec<u8>) -> Vec<u8> {
         let mut out = Writer::new();
         self.header.write(&mut out);
         write_size(&mut out, self.txs.len());
         for tx in &self.txs {
-            out.fixed(&tx.encode());
+            out.fixed(&encode(tx));
         }
         out.finish()
     }
 
     /// How long it is without the witnesses.
     pub fn stripped_size(&self) -> usize {
-        self.size_of_rest() + self.txs.iter().map(|tx| tx.encode_without_witness().len()).sum::<usize>()
+        self.encode_without_witness().len()
     }
 
     /// Four for each byte, but one for those of the witnesses (BIP 141).
     pub fn weight(&self) -> usize {
-        self.size_of_rest() * 4 + self.txs.iter().map(|tx| tx.weight()).sum::<usize>()
-    }
-
-    fn size_of_rest(&self) -> usize {
-        let mut out = Writer::new();
-        write_size(&mut out, self.txs.len());
-        HEADER_BYTES + out.finish().len()
+        self.stripped_size() * 3 + self.encode().len()
     }
 
     /// What `merkle_root` says of the ids. The header should have the same root.
