@@ -1544,6 +1544,13 @@ fn orphans_have_limits() {
         give(&mut node, 3, &large(mark), now);
     }
     assert_eq!([1, 2, 3, 4].map(|id| count(&node, id)), [30, 0, 12, 1]);
+    // One of 197 fills the 3,000, and with one of 1 more, another has to leave.
+    let mut last = large(400);
+    last.inputs.truncate(1960);
+    give(&mut node, 4, &last, now);
+    assert_eq!([1, 2, 3, 4].map(|id| count(&node, id)), [30, 0, 12, 2]);
+    give(&mut node, 1, &orphan(401), now);
+    assert_eq!([1, 2, 3, 4].map(|id| count(&node, id)), [31, 0, 11, 2]);
 }
 
 #[test]
