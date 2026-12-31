@@ -217,6 +217,11 @@ impl<D: Disk, const K: usize> Table<D, K> {
         Ok(())
     }
 
+    /// How many changes there are since the last `save`.
+    pub fn changes(&self) -> usize {
+        self.changes.len()
+    }
+
     pub fn get(&self, key: &[u8; K]) -> Result<Option<Vec<u8>>, LogError> {
         if let Some(change) = self.changes.get(key) {
             return Ok(change.value.clone());

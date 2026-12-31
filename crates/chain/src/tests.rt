@@ -27,39 +27,46 @@ fn number(hash: &str) -> [u8; 32] {
     unhex(hash).unwrap().try_into().unwrap()
 }
 
-/// One simulated disk as two, for the log and the table, so that both crash at once.
-struct Side(FaultyDisk, bool);
+/// A part of a simulated disk, whose names all start with this. So several parts crash at once.
+struct Side(FaultyDisk, &'static str);
+
+impl Side {
+    fn name(&self, name: &str) -> String {
+        format!("{}/{name}", self.1)
+    }
+}
 
 impl Disk for Side {
     fn list(&self) -> Result<Vec<String>, DiskError> {
-        Ok(self.0.list()?.into_iter().filter(|name| name.starts_with("table-") == self.1).collect())
+        let start = self.name("");
+        Ok(self.0.list()?.iter().filter_map(|name| name.strip_prefix(&start)).map(str::to_string).collect())
     }
     fn length(&self, name: &str) -> Result<u64, DiskError> {
-        self.0.length(name)
+        self.0.length(&self.name(name))
     }
     fn read_at(&self, name: &str, offset: u64, count: usize) -> Result<Vec<u8>, DiskError> {
-        self.0.read_at(name, offset, count)
+        self.0.read_at(&self.name(name), offset, count)
     }
     fn create(&mut self, name: &str) -> Result<(), DiskError> {
-        self.0.create(name)
+        self.0.create(&self.name(name))
     }
     fn write_at(&mut self, name: &str, offset: u64, bytes: &[u8]) -> Result<(), DiskError> {
-        self.0.write_at(name, offset, bytes)
+        self.0.write_at(&self.name(name), offset, bytes)
     }
     fn sync(&mut self, name: &str) -> Result<(), DiskError> {
-        self.0.sync(name)
+        self.0.sync(&self.name(name))
     }
     fn rename(&mut self, from: &str, to: &str) -> Result<(), DiskError> {
-        self.0.rename(from, to)
+        self.0.rename(&self.name(from), &self.name(to))
     }
     fn remove(&mut self, name: &str) -> Result<(), DiskError> {
-        self.0.remove(name)
+        self.0.remove(&self.name(name))
     }
     fn sync_names(&mut self) -> Result<(), DiskError> {
         self.0.sync_names()
     }
     fn close(&mut self, name: &str) {
-        self.0.close(name)
+        self.0.close(&self.name(name))
     }
     fn random(&mut self) -> Result<[u8; 32], DiskError> {
         self.0.random()
@@ -67,7 +74,11 @@ impl Disk for Side {
 }
 
 fn sides(disk: &FaultyDisk) -> [Side; 2] {
-    [false, true].map(|is_table| Side(disk.clone(), is_table))
+    ["log", "coins"].map(|part| Side(disk.clone(), part))
+}
+
+fn index_side(disk: &FaultyDisk) -> Side {
+    Side(disk.clone(), "index")
 }
 
 fn all_coins<D: Disk>(chain: &Chain<D>) -> Vec<(OutPoint, Coin)> {
@@ -1246,27 +1257,38 @@ fn how_much_is_left() {
         }
     }
     // The log comes near its target. What frames a record isn't counted, as it is little beside a real block.
-    let (disk, target) = (FaultyDisk::new(1), 3_900_000);
-    let mut chain = Chain::open(sides(&disk), REGTEST, 100_000).unwrap();
-    chain.prune_to(target);
-    let (mut most, mut size) = (0, 0);
-    for _ in 0..460 {
-        let mut block = child(&chain, chain.tip(), &[]);
-        block.txs[0].outputs.push(TxOut { value: 0, script: vec![OP_RETURN; 10_000] });
-        assert_eq!(give(&mut chain, &seal(block)), GOOD);
-        let names = sides(&disk)[0].list().unwrap();
-        size = names.iter().filter(|name| name.starts_with("log-")).map(|name| disk.length(name).unwrap()).sum::<u64>();
-        most = most.max(size);
+    // With 300 coins in a block, snapshots also come for these, which mustn't let the blocks go earlier.
+    for coins in [0, 300] {
+        let (disk, target) = (FaultyDisk::new(1), 3_900_000);
+        let open_it = || {
+            let mut chain = Chain::open(sides(&disk), REGTEST, 100_000).unwrap();
+            chain.prune_to(target);
+            chain
+        };
+        let mut chain = open_it();
+        let (mut most, mut size) = (0, 0);
+        for at in 0..460 {
+            let mut block = child(&chain, chain.tip(), &[]);
+            block.txs[0].outputs.push(TxOut { value: 0, script: vec![OP_RETURN; 10_000 - 10 * coins] });
+            block.txs[0].outputs.extend(vec![TxOut { value: 0, script: Vec::new() }; coins]);
+            assert_eq!(give(&mut chain, &seal(block)), GOOD);
+            let names = sides(&disk)[0].list().unwrap();
+            size = names.iter().filter(|name| name.starts_with("log-")).map(|name| sides(&disk)[0].length(name).unwrap()).sum::<u64>();
+            most = most.max(size);
+            if at % 7 == 0 {
+                drop(chain);
+                chain = open_it();
+            }
+        }
+        assert!(most <= target * 21 / 20 && size >= target * 9 / 10 && chain.first_kept() > 0, "{coins}: {most} {size}");
     }
-    assert!(most <= target * 21 / 20 && size >= target * 9 / 10 && chain.first_kept() > 0, "{most} {size}");
 }
 
 #[test]
 fn transactions_by_id() {
-    let table = FaultyDisk::new(9);
-    let index = |chain: &mut Chain<Side>| chain.index_txs(Side(table.clone(), true)).unwrap();
     let of = |chain: &Chain<Side>, block: &Block| chain.block_with(&block.txs[0].txid()).unwrap().map(|at| chain.entry(at).hash);
     let disk = FaultyDisk::new(1);
+    let index = |chain: &mut Chain<Side>| chain.index_txs(index_side(&disk)).unwrap();
     let open_it = || Chain::open(sides(&disk), REGTEST, 300).unwrap();
     let mut chain = open_it();
     let (source, _) = grown(REGTEST, 600);
@@ -1275,6 +1297,7 @@ fn transactions_by_id() {
     assert!(!chain.has_index() && of(&chain, &blocks[3]).is_none());
     // The first time it reads all. Then it goes on with the chain, or later if it wasn't wanted for a while.
     index(&mut chain);
+    assert!(chain.index.as_ref().is_some_and(|index| index.changes() < 5));
     for (at, block) in blocks.iter().enumerate().skip(510) {
         if at % 20 == 0 {
             drop(chain);
@@ -1289,7 +1312,7 @@ fn transactions_by_id() {
         }
     }
     assert!(chain.has_index() && chain.block_with(&[1; 32]).unwrap().is_none() && of(&chain, &REGTEST.genesis()).is_none());
-    let files = table.list().unwrap().len();
+    let files = index_side(&disk).list().unwrap().len();
     assert!((1..=12).contains(&files), "{files}");
     // A block that leaves the best chain stays, until another has its transaction.
     let mut twin = blocks[599].clone();
@@ -1302,6 +1325,137 @@ fn transactions_by_id() {
     assert_eq!(give(&mut chain, &last), GOOD);
     assert_eq!(of(&chain, &twin), Some(twin.header.hash()));
     assert_eq!(of(&chain, &last), Some(last.header.hash()));
+}
+
+/// Blocks that each make some coins and spend those of the one before, on top of `parent`, which `source` has.
+fn busy(source: &mut Chain<Side>, mut parent: usize, count: u32, mark: u8) -> Vec<Block> {
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut last: Option<Tx> = None;
+    for _ in 0..count {
+        let old = source.entry(source.ancestor(parent, source.entry(parent).height - 100)).height;
+        let from = source.block(source.best()[old as usize]).unwrap().txs[0].clone();
+        let mut inputs = vec![spend(&from, u32::MAX)];
+        if let Some(last) = &last {
+            inputs.extend((0..10).map(|index| TxIn { from: OutPoint { txid: last.txid(), index }, ..spend(last, u32::MAX) }));
+        }
+        let outputs = vec![TxOut { value: 1, script: vec![TRUE] }; 20];
+        let tx = Tx { version: 1, inputs, outputs, lock_time: 0 };
+        let mut block = child(source, parent, &[tx.clone()]);
+        block.txs[0].outputs[0].script.push(mark);
+        let block = seal(block);
+        parent = source.accept_headers(&[block.header], DUMPED).unwrap()[0];
+        last = Some(tx);
+        blocks.push(block);
+    }
+    blocks
+}
+
+/// Many blocks join at once, and later many leave for as many others. Snapshots come between them, and each operation
+/// on the disk is the last before a crash.
+fn crashes_on_the_way(part: u64, restart: fn(&FaultyDisk)) {
+    let (mut source, _) = grown(REGTEST, 130);
+    let base: Vec<Block> = source.best()[1..].iter().map(|at| source.block(*at).unwrap()).collect();
+    let tip = source.tip();
+    let (first, second) = (busy(&mut source, tip, 12, TRUE), busy(&mut source, tip, 13, 0x52));
+    let open_it = |disk: &FaultyDisk| -> Result<Chain<Side>, LogError> {
+        // More than 100 changes are too many for one snapshot.
+        let mut chain = Chain::open(sides(disk), REGTEST, 8000)?;
+        chain.index_txs(index_side(disk))?;
+        Ok(chain)
+    };
+    // The first of each branch comes last.
+    let start = |disk: &FaultyDisk, branch: &[Block], before: &[&[Block]]| {
+        let mut chain = open_it(disk).unwrap();
+        for block in before.iter().flat_map(|blocks| blocks.iter()) {
+            assert_eq!(give(&mut chain, block), GOOD);
+        }
+        let headers: Vec<Header> = branch.iter().map(|block| block.header).collect();
+        chain.accept_headers(&headers, DUMPED).unwrap();
+        branch[1..].iter().for_each(|block| assert_eq!(give(&mut chain, block), GOOD));
+        chain
+    };
+    let cases: [(&[Block], Vec<&[Block]>); 2] = [(&first, vec![&base]), (&second, vec![&base, &first])];
+    for (branch, before) in cases {
+        let disk = FaultyDisk::new(1);
+        let mut chain = start(&disk, branch, &before);
+        let (old, begin) = (state(&chain), disk.operations());
+        let snapshots = |disk: &FaultyDisk| -> Vec<u64> {
+            let names = sides(disk)[0].list().unwrap();
+            names.iter().filter_map(|name| u64::from_str_radix(name.strip_prefix("snapshot-")?, 16).ok()).collect()
+        };
+        // First comes the record of the block, then one for each block that leaves.
+        let joining = chain.log.last() + 1 + if before.len() > 1 { first.len() as u64 } else { 0 };
+        let (leaving, mut seen) = (chain.log.last() + 2..joining, Vec::new());
+        assert_eq!(give(&mut chain, &branch[0]), GOOD);
+        let (new, end) = (state(&chain), disk.operations());
+        assert!(old.0 != new.0 && new.0 == shown(&branch[branch.len() - 1].header.hash()));
+        let finish = chain.log.last();
+        drop(chain);
+        let mut between = 0;
+        for crash in (begin + part..end).step_by(4) {
+            let disk = FaultyDisk::new(crash);
+            let mut chain = start(&disk, branch, &before);
+            disk.crash_after(crash - disk.operations());
+            assert!(matches!(chain.accept_block(&branch[0], true, DUMPED), Err(Fail::Disk(_))), "{crash}");
+            drop(chain);
+            restart(&disk);
+            seen.extend(snapshots(&disk));
+            let mut chain = open_it(&disk).unwrap();
+            let now = state(&chain);
+            assert!(now == old || now == new, "crash {crash}: {}", now.0);
+            between += (now == new) as u32;
+            let _ = give(&mut chain, &branch[0]);
+            assert!(state(&chain) == new, "crash {crash}");
+            for at in &chain.best()[1..] {
+                for tx in &chain.block(*at).unwrap().txs {
+                    assert_eq!(chain.block_with(&tx.txid()).unwrap(), Some(*at), "crash {crash}");
+                }
+            }
+        }
+        assert!(between > 5, "{between}");
+        assert!(seen.iter().any(|number| (joining + 1..finish).contains(number)), "{joining} {finish} {seen:?}");
+        assert!(before.len() == 1 || seen.iter().any(|number| leaving.contains(number)), "{leaving:?} {seen:?}");
+    }
+}
+
+#[test]
+fn killed_on_the_way_0() {
+    crashes_on_the_way(0, FaultyDisk::restart_after_kill);
+}
+
+#[test]
+fn killed_on_the_way_1() {
+    crashes_on_the_way(1, FaultyDisk::restart_after_kill);
+}
+
+#[test]
+fn killed_on_the_way_2() {
+    crashes_on_the_way(2, FaultyDisk::restart_after_kill);
+}
+
+#[test]
+fn killed_on_the_way_3() {
+    crashes_on_the_way(3, FaultyDisk::restart_after_kill);
+}
+
+#[test]
+fn power_lost_on_the_way_0() {
+    crashes_on_the_way(0, FaultyDisk::restart_after_power_loss);
+}
+
+#[test]
+fn power_lost_on_the_way_1() {
+    crashes_on_the_way(1, FaultyDisk::restart_after_power_loss);
+}
+
+#[test]
+fn power_lost_on_the_way_2() {
+    crashes_on_the_way(2, FaultyDisk::restart_after_power_loss);
+}
+
+#[test]
+fn power_lost_on_the_way_3() {
+    crashes_on_the_way(3, FaultyDisk::restart_after_power_loss);
 }
 
 #[test]

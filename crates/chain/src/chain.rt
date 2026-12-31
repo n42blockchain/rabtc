@@ -34,8 +34,10 @@ const PART: usize = 4 << 20;
 const FAR: u32 = 288;
 /// With pruning, as many blocks below the tip stay.
 const KEPT: u32 = 288;
-/// After so many blocks, the index of the transactions goes to the disk.
-const INDEXED_AT_ONCE: usize = 500;
+/// A snapshot also comes after one change of the coins, or of the index, for each so many bytes that it may wait for.
+/// For 256 MiB these are 3.4 million, for which a map has 2^22 places. With the sorted copy that `save` makes, they take
+/// some 0.9 GB.
+const BYTES_FOR_CHANGE: u64 = 80;
 /// How far ahead of the clock a block may be, in seconds.
 const MAX_FUTURE: i64 = 2 * 60 * 60;
 /// How far before its parent the first block with a new difficulty may be (BIP 94).
@@ -98,9 +100,10 @@ impl Entry {
 
 pub struct Chain<D> {
     network: Network,
-    log: Log<D>,
-    /// A snapshot follows so many bytes of the log.
+    pub(crate) log: Log<D>,
+    /// A snapshot follows so many bytes of the log, or earlier if there are many changes.
     every: u64,
+    /// The bytes since the last mark.
     written: u64,
     entries: Vec<Entry>,
     by_hash: HashMap<Hash, usize>,
@@ -115,7 +118,7 @@ pub struct Chain<D> {
     waiting: HashMap<usize, Vec<usize>>,
     turns: u64,
     /// The number of the block with each transaction, if somebody wants to know.
-    index: Option<Table<D, 32>>,
+    pub(crate) index: Option<Table<D, 32>>,
     /// The last block in the index, and the state of its table at the last snapshot, also while nobody uses it.
     indexed: usize,
     index_state: Vec<u8>,
@@ -242,11 +245,17 @@ impl<D: Disk> Chain<D> {
     fn commit(&mut self) -> Result<(), LogError> {
         self.log.commit()?;
         self.index_new()?;
-        if self.written >= self.every { self.snapshot() } else { Ok(()) }
+        self.save_if_due()
     }
 
+    /// This also comes while many blocks join or leave, so that the memory holds the changes of a few at a time.
+    fn save_if_due(&mut self) -> Result<(), LogError> {
+        let changes = self.coins.changes().max(self.index.as_ref().map_or(0, |index| index.changes()));
+        if self.written >= self.every || changes as u64 > self.every / BYTES_FOR_CHANGE { self.snapshot() } else { Ok(()) }
+    }
+
+    /// Makes the log durable too, before it names the files.
     fn snapshot(&mut self) -> Result<(), LogError> {
-        self.written = 0;
         self.coins.save()?;
         if let Some(index) = &mut self.index {
             let mut out = Writer::new();
@@ -284,22 +293,18 @@ impl<D: Disk> Chain<D> {
     /// Adds the blocks that joined the best chain since the last time. Those that left it stay, as in Core, but only if
     /// a snapshot came before the process ended.
     fn index_new(&mut self) -> Result<(), LogError> {
-        while let (Some(_), true) = (&self.index, self.indexed != self.tip()) {
+        while self.index.is_some() {
             let mut at = self.indexed;
             while !self.is_in_best(at) {
                 at = self.entries[at].parent;
             }
-            let height = self.entries[at].height as usize + 1;
-            let at = self.best[height];
+            let Some(at) = self.best.get(self.entries[at].height as usize + 1).copied() else { break };
             let block = self.block(at)?;
             if let Some(index) = &mut self.index {
                 block.txs.iter().for_each(|tx| index.insert(tx.txid(), (at as u64).to_le_bytes().to_vec(), false));
             }
             self.indexed = at;
-            // So that the memory doesn't fill, the first time.
-            if height % INDEXED_AT_ONCE == 0 {
-                self.snapshot()?;
-            }
+            self.save_if_due()?;
         }
         Ok(())
     }
@@ -328,12 +333,19 @@ impl<D: Disk> Chain<D> {
 
     /// The first record that has to stay by the target, and for the blocks that may still leave or join the best chain.
     fn first_needed(&mut self) -> u64 {
+        let is_full = self.written >= self.every;
+        if is_full {
+            self.written %= self.every;
+        }
         let Some(target) = self.target else { return 0 };
-        self.marks.push(self.log.last());
+        // Each mark stands for so many bytes, so a snapshot that came for its changes sets none.
+        if is_full {
+            self.marks.push(self.log.last());
+        }
         // Besides these there are the bytes since the last snapshot, what this one leaves to the next, and a part of a
         // segment.
         let kept = (target / self.every).saturating_sub(3) as usize;
-        let Some(over) = (self.marks.len() - 1).checked_sub(kept) else { return 0 };
+        let Some(over) = self.marks.len().checked_sub(kept + 1) else { return 0 };
         self.marks.drain(..over);
         let height = self.entries[self.tip()].height;
         let near = self.entries.iter().filter(|entry| entry.has_block() && entry.height + KEPT > height);
@@ -362,6 +374,7 @@ impl<D: Disk> Chain<D> {
         out.u64(self.tip() as u64);
         out.u64(self.indexed as u64);
         write_bytes(&mut out, &self.index_state);
+        out.u64(self.written);
         out.u64(self.needed);
         out.u64(self.marks.len() as u64);
         self.marks.iter().for_each(|mark| out.u64(*mark));
@@ -399,6 +412,7 @@ impl<D: Disk> Chain<D> {
         if self.indexed >= self.entries.len() {
             return Err(DecodeError::Invalid);
         }
+        self.written = input.u64()?;
         self.needed = input.u64()?;
         self.marks = (0..input.u64()?).map(|_| input.u64()).collect::<Result<Vec<u64>, _>>()?;
         input.finish()
@@ -746,6 +760,7 @@ impl<D: Disk> Chain<D> {
             while self.tip() != at {
                 self.write(DISCONNECT, &[])?;
                 self.disconnect()?;
+                self.save_if_due()?;
             }
             while let Some(at) = path.pop() {
                 let block = self.block(at)?;
@@ -759,6 +774,7 @@ impl<D: Disk> Chain<D> {
                     Err(Fail::Disk(error)) => return Err(error),
                 }
                 self.best.push(at);
+                self.save_if_due()?;
             }
         }
         Ok(failed)
