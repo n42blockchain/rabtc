@@ -38,6 +38,8 @@ const KEPT: u32 = 288;
 /// For 256 MiB these are 3.4 million, for which a map has 2^22 places. With the sorted copy that `save` makes, they take
 /// some 0.9 GB.
 const BYTES_FOR_CHANGE: u64 = 80;
+/// A snapshot begins with this. It changes with what follows it.
+const FORMAT: u64 = 0x7261_6274_6300_0002;
 /// How far ahead of the clock a block may be, in seconds.
 const MAX_FUTURE: i64 = 2 * 60 * 60;
 /// How far before its parent the first block with a new difficulty may be (BIP 94).
@@ -139,6 +141,9 @@ impl<D: Disk> Chain<D> {
     pub fn open([disk, coins]: [D; 2], network: Network, every: u64) -> Result<Chain<D>, LogError> {
         let (log, recovered) = Log::open(disk, every)?;
         let mut state = recovered.snapshot.as_ref().map(|snapshot| Reader::new(&snapshot.state));
+        if state.as_mut().is_some_and(|state| state.u64().ok() != Some(FORMAT)) {
+            return Err(corrupt("this folder is from an older version and has to be made anew"));
+        }
         let mut chain = Chain {
             network,
             log,
@@ -361,6 +366,7 @@ impl<D: Disk> Chain<D> {
 
     fn write_state(&self) -> Vec<u8> {
         let mut out = Writer::new();
+        out.u64(FORMAT);
         self.coins.write_state(&mut out);
         out.u64(self.entries.len() as u64);
         for entry in &self.entries {

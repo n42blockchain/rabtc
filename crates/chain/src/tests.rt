@@ -1459,6 +1459,24 @@ fn power_lost_on_the_way_3() {
 }
 
 #[test]
+fn a_folder_of_an_older_version() {
+    let disk = FaultyDisk::new(1);
+    let mut chain = Chain::open(sides(&disk), REGTEST, 1).unwrap();
+    let block = child(&chain, 0, &[]);
+    assert_eq!(give(&mut chain, &block), GOOD);
+    // It began with the files of the coins: here none.
+    chain.log.snapshot(&[0; 200]).unwrap();
+    drop(chain);
+    let all = || -> Vec<(String, Vec<u8>)> {
+        let names = disk.list().unwrap();
+        names.into_iter().map(|name| (name.clone(), disk.read_at(&name, 0, disk.length(&name).unwrap() as usize).unwrap())).collect()
+    };
+    let before = all();
+    let error = Chain::open(sides(&disk), REGTEST, 1).err().unwrap();
+    assert!(matches!(&error, LogError::Corrupt(why) if why.contains("older version")) && all() == before && before.len() > 2, "{error:?}");
+}
+
+#[test]
 fn a_coinbase_that_comes_again() {
     let tx = coinbase(1, COIN);
     let (txid, from) = (tx.txid(), OutPoint { txid: tx.txid(), index: 0 });
