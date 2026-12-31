@@ -1,0 +1,106 @@
+//! A block for miners, with what pays best.
+
+use crate::cluster::Rate;
+use crate::pool::Pool;
+use base::block::{Block, Header};
+use base::tx::{Tx, TxIn, TxOut, NOWHERE};
+use base::{sha256d, Hash};
+use chain::{is_final, Chain, MAX_SIGOPS_COST, MAX_TIMEWARP};
+use script::{push_number, MAX_BLOCK_WEIGHT};
+use std::cmp::Reverse;
+use std::collections::BTreeSet;
+use store::disk::Disk;
+
+/// What is kept free for the header and the coinbase.
+const RESERVED_WEIGHT: usize = 8_000;
+const RESERVED_SIGOPS: usize = 400;
+/// After so many chunks in a row that didn't fit, a block with less room than this is full.
+const MAX_MISSES: usize = 1000;
+const FULL_ENOUGH: usize = 4_000;
+
+pub struct Template {
+    /// Its nonce is still to be found.
+    pub block: Block,
+    /// Of each transaction after the coinbase: the fee and what it adds to the limit of signatures.
+    pub costs: Vec<(i64, usize)>,
+}
+
+pub(crate) struct Choice {
+    ids: Vec<Hash>,
+    /// The rate of each chunk for its virtual size.
+    pub chunks: Vec<Rate>,
+}
+
+/// The transactions for the next block, parents first.
+pub(crate) fn choose<D: Disk>(pool: &Pool, chain: &Chain<D>) -> Choice {
+    let (height, time) = (chain.best().len() as u32, chain.median_time(chain.tip()));
+    let (mut weight, mut sigops, mut misses) = (RESERVED_WEIGHT, RESERVED_SIGOPS, 0);
+    let mut choice = Choice { ids: Vec::new(), chunks: Vec::new() };
+    let mut skipped = BTreeSet::new();
+    for ((Reverse(rate), cluster, _), ids) in &pool.chunks {
+        let rate = Rate { size: (rate.size + 3) / 4, ..*rate };
+        if rate < (Rate { fee: 1, size: 1000 }) {
+            break;
+        }
+        // What follows in the same cluster may need what was left out.
+        if skipped.contains(cluster) {
+            continue;
+        }
+        let entries = || ids.iter().filter_map(|id| pool.get(id));
+        let more_weight = entries().map(|entry| entry.weight).sum::<usize>();
+        let more_sigops = entries().map(|entry| entry.sigops).sum::<usize>();
+        let fits = weight + more_weight < MAX_BLOCK_WEIGHT && sigops + more_sigops < MAX_SIGOPS_COST;
+        if !fits || !entries().all(|entry| is_final(&entry.tx, height, time)) {
+            skipped.insert(*cluster);
+            misses += 1;
+            if misses > MAX_MISSES && weight + FULL_ENOUGH > MAX_BLOCK_WEIGHT {
+                break;
+            }
+            continue;
+        }
+        (weight, sigops, misses) = (weight + more_weight, sigops + more_sigops, 0);
+        choice.ids.extend(ids);
+        choice.chunks.push(rate);
+    }
+    choice
+}
+
+impl Pool {
+    /// The next block, which pays to this script. `now` is the clock's time in seconds.
+    pub fn template<D: Disk>(&self, chain: &Chain<D>, script: &[u8], now: i64) -> Template {
+        let (parent, height) = (chain.entry(chain.tip()), chain.best().len() as u32);
+        let (mut txs, mut costs) = (Vec::new(), Vec::new());
+        for entry in choose(self, chain).ids.iter().filter_map(|id| self.get(id)) {
+            txs.push(entry.tx.clone());
+            costs.push((entry.fee, entry.sigops));
+        }
+        let mut start = Vec::new();
+        push_number(&mut start, height as i64);
+        if height <= 16 {
+            start.push(0);
+        }
+        // It isn't final at an earlier height.
+        let input = TxIn { from: NOWHERE, script: start, sequence: u32::MAX - 1, witness: vec![vec![0; 32]] };
+        let value = chain.network().subsidy(height) + costs.iter().map(|(fee, _)| fee).sum::<i64>();
+        let outputs = vec![TxOut { value, script: script.to_vec() }];
+        txs.insert(0, Tx { version: 2, inputs: vec![input], outputs, lock_time: height - 1 });
+
+        let interval = chain.network().interval();
+        let mut time = now.max(chain.median_time(chain.tip()) + 1);
+        if height % interval == 0 {
+            time = time.max(parent.header.time as i64 - MAX_TIMEWARP);
+        } else if height % interval == interval - 1 {
+            // So that a period never seems to end before it began.
+            time = time.max(chain.entry(chain.best()[(height + 1 - interval) as usize]).header.time as i64);
+        }
+        let time = time.min(u32::MAX as i64) as u32;
+        let bits = chain.next_bits(chain.tip(), time);
+        let header = Header { version: 0x2000_0000, previous: parent.hash, merkle_root: [0; 32], time, bits, nonce: 0 };
+        let mut block = Block { header, txs };
+        let commitment = sha256d(&[block.witness_root().as_slice(), &[0; 32]].concat());
+        let script = [[0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed].as_slice(), &commitment].concat();
+        block.txs[0].outputs.push(TxOut { value: 0, script });
+        block.header.merkle_root = block.merkle_root().0;
+        Template { block, costs }
+    }
+}

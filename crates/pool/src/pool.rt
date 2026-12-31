@@ -1,0 +1,538 @@
+//! The pool, as Core's `MemPoolAccept` and `CTxMemPool` keep it.
+
+use crate::cluster::{arrange, is_better, Chunk, Member, Rate};
+use crate::fees::Fees;
+use crate::policy::*;
+use base::tx::{OutPoint, Tx, TxOut};
+use base::Hash;
+use chain::{check_inputs, is_final, sequence_locks_end, Chain, Coin};
+use script::{check_transaction, flags, sigop_cost, verify, Input, Spending};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use store::disk::Disk;
+use store::log::LogError;
+
+/// In satoshis for 1,000 bytes: what a transaction pays at least, and what one that replaces others adds.
+pub const MIN_RATE: i64 = 100;
+/// Transactions leave after two weeks, in seconds.
+const EXPIRY: i64 = 336 * 60 * 60;
+/// How much memory the pool may take.
+const LIMIT: usize = 300_000_000;
+/// The least rate falls to half in so many seconds.
+const HALF_LIFE: f64 = 12.0 * 60.0 * 60.0;
+const MAX_REPLACED_CLUSTERS: usize = 100;
+/// Of a transaction with version 3, and of one that spends an output of another (BIP 431).
+const MAX_TRUC_SIZE: usize = 10_000;
+const MAX_TRUC_CHILD_SIZE: usize = 1_000;
+/// So many bytes of blocks that left the best chain come back to the pool.
+const MAX_RETURNED: usize = 20_000_000;
+
+/// Where a chunk stands in the order of all: its rate, its cluster and its number there.
+type Place = (Reverse<Rate>, u64, usize);
+
+pub struct Entry {
+    pub tx: Tx,
+    pub wtxid: Hash,
+    pub fee: i64,
+    pub weight: usize,
+    pub sigops: usize,
+    /// When it came, in seconds, and the height of the chain then.
+    pub time: i64,
+    pub height: u32,
+    /// In which order it came.
+    pub turn: u64,
+    pub(crate) place: Place,
+}
+
+impl Entry {
+    /// For the order in the pool.
+    fn rate(&self) -> Rate {
+        Rate { fee: self.fee, size: adjusted_weight(self.weight, self.sigops) as i64 }
+    }
+
+    /// The size that counts for the fee, in virtual bytes.
+    pub fn size(&self) -> usize {
+        adjusted_weight(self.weight, self.sigops).div_ceil(4)
+    }
+}
+
+/// What a refusal means for others like it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Why {
+    /// It spends what we don't know.
+    Missing,
+    /// It needs witnesses and has none, so the same id may be right with others.
+    Stripped,
+    /// It spends outputs that aren't standard, whatever its witnesses are.
+    Inputs,
+    Other,
+}
+
+/// Why a transaction isn't taken, with Core's reason.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Refusal {
+    pub reason: String,
+    pub why: Why,
+}
+
+fn refused(reason: &str) -> Refusal {
+    Refusal { reason: reason.to_string(), why: Why::Other }
+}
+
+/// What the pool would look like with a transaction.
+pub struct Plan {
+    pub entry: Entry,
+    /// Those that leave for it.
+    pub replaced: Vec<Hash>,
+    clusters: Vec<Vec<Chunk>>,
+}
+
+pub struct Pool {
+    entries: HashMap<Hash, Entry>,
+    by_wtxid: HashMap<Hash, Hash>,
+    /// Who spends which output.
+    spenders: BTreeMap<OutPoint, Hash>,
+    pub(crate) chunks: BTreeMap<Place, Vec<Hash>>,
+    /// How many numbers clusters and transactions have had.
+    clusters: u64,
+    turns: u64,
+    memory: usize,
+    pub(crate) limit: usize,
+    /// No transaction came before this time.
+    oldest: i64,
+    /// What a transaction has to pay after others had to go for lack of room, when that was reckoned, and whether a
+    /// block has come since.
+    least: f64,
+    least_time: i64,
+    had_block: bool,
+    pub(crate) fees: Fees,
+}
+
+/// About what the transaction takes in memory, with all that the pool keeps of it.
+fn memory_of(tx: &Tx) -> usize {
+    let of_input = |witness: &[Vec<u8>]| 250 + witness.iter().map(|item| 40 + item.len()).sum::<usize>();
+    1000 + tx.inputs.iter().map(|input| of_input(&input.witness) + input.script.len()).sum::<usize>()
+        + tx.outputs.iter().map(|output| 50 + output.script.len()).sum::<usize>()
+}
+
+impl Pool {
+    pub fn new() -> Pool {
+        Pool {
+            entries: HashMap::new(),
+            by_wtxid: HashMap::new(),
+            spenders: BTreeMap::new(),
+            chunks: BTreeMap::new(),
+            clusters: 0,
+            turns: 0,
+            memory: 0,
+            limit: LIMIT,
+            oldest: i64::MAX,
+            least: 0.0,
+            least_time: 0,
+            had_block: true,
+            fees: Fees::new(),
+        }
+    }
+
+    pub fn get(&self, txid: &Hash) -> Option<&Entry> {
+        self.entries.get(txid)
+    }
+
+    pub fn txid_of(&self, wtxid: &Hash) -> Option<&Hash> {
+        self.by_wtxid.get(wtxid)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// The number that the next transaction gets.
+    pub fn turn(&self) -> u64 {
+        self.turns
+    }
+
+    /// All ids, those that pay best first, and none before its parents.
+    pub fn ids(&self) -> impl Iterator<Item = &Hash> {
+        self.chunks.values().flatten()
+    }
+
+    /// Those of its parents that are here.
+    pub fn parents(&self, tx: &Tx) -> Vec<Hash> {
+        let ids: BTreeSet<Hash> = tx.inputs.iter().map(|input| input.from.txid).collect();
+        ids.into_iter().filter(|id| self.entries.contains_key(id)).collect()
+    }
+
+    pub fn children(&self, txid: &Hash) -> Vec<Hash> {
+        let all = OutPoint { txid: *txid, index: 0 }..=OutPoint { txid: *txid, index: u32::MAX };
+        self.spenders.range(all).map(|(_, id)| *id).collect::<BTreeSet<Hash>>().into_iter().collect()
+    }
+
+    /// These and all that follow from them by `next`.
+    fn reach(&self, first: &[Hash], next: impl Fn(&Entry, &Hash) -> Vec<Hash>) -> Vec<Hash> {
+        let (mut seen, mut found, mut at) = (BTreeSet::new(), Vec::new(), 0);
+        found.extend(first.iter().filter(|id| seen.insert(**id)).copied());
+        while let Some(id) = found.get(at).copied() {
+            at += 1;
+            if let Some(entry) = self.entries.get(&id) {
+                found.extend(next(entry, &id).into_iter().filter(|id| seen.insert(*id)));
+            }
+        }
+        found
+    }
+
+    pub fn with_ancestors(&self, ids: &[Hash]) -> Vec<Hash> {
+        self.reach(ids, |entry, _| self.parents(&entry.tx))
+    }
+
+    pub fn with_descendants(&self, ids: &[Hash]) -> Vec<Hash> {
+        self.reach(ids, |_, id| self.children(id))
+    }
+
+    fn clusters_of(&self, ids: &[Hash]) -> Vec<Hash> {
+        self.reach(ids, |entry, id| [self.parents(&entry.tx), self.children(id)].concat())
+    }
+
+    /// The coins that the transaction spends, where those of the pool look as if they came with the next block.
+    fn coins<D: Disk>(&self, chain: &Chain<D>, tx: &Tx) -> Option<Vec<Coin>> {
+        let height = chain.best().len() as u32;
+        let find = |from: &OutPoint| match self.entries.get(&from.txid) {
+            Some(entry) => {
+                let output = entry.tx.outputs.get(from.index as usize)?.clone();
+                Some(Coin { output, height, is_coinbase: false })
+            }
+            None => chain.coins().get(from).cloned(),
+        };
+        tx.inputs.iter().map(|input| find(&input.from)).collect()
+    }
+
+    /// The least rate that is taken, in satoshis for 1,000 bytes. It falls again after a block.
+    pub fn min_rate(&mut self, now: i64) -> i64 {
+        if self.had_block && self.least != 0.0 && now > self.least_time + 10 {
+            let half_life = match self.memory {
+                memory if memory < self.limit / 4 => HALF_LIFE / 4.0,
+                memory if memory < self.limit / 2 => HALF_LIFE / 2.0,
+                _ => HALF_LIFE,
+            };
+            self.least /= 2f64.powf((now - self.least_time) as f64 / half_life);
+            self.least_time = now;
+            if self.least < MIN_RATE as f64 / 2.0 {
+                self.least = 0.0;
+            }
+        }
+        if self.least == 0.0 { MIN_RATE } else { (self.least.round() as i64).max(MIN_RATE) }
+    }
+
+    /// Whether the transaction may come in, and what it changes. `now` is the clock's time in seconds.
+    pub fn plan<D: Disk>(&mut self, chain: &Chain<D>, tx: &Tx, now: i64) -> Result<Plan, Refusal> {
+        self.check(chain, tx, now, false, false)
+    }
+
+    /// One that `is_back` from a block that left the chain needs no fee. Once `is_verified`, its scripts are good.
+    fn check<D: Disk>(&mut self, chain: &Chain<D>, tx: &Tx, now: i64, is_back: bool, is_verified: bool) -> Result<Plan, Refusal> {
+        check_transaction(tx).map_err(refused)?;
+        // One outside of a block could make money from nothing.
+        if tx.is_coinbase() {
+            return Err(refused("coinbase"));
+        }
+        check_form(tx).map_err(refused)?;
+        let (next, time) = (chain.best().len() as u32, chain.median_time(chain.tip()));
+        if !is_final(tx, next, time) {
+            return Err(refused("non-final"));
+        }
+        let (txid, wtxid) = (tx.txid(), tx.wtxid());
+        if self.by_wtxid.contains_key(&wtxid) {
+            return Err(refused("txn-already-in-mempool"));
+        }
+        if self.entries.contains_key(&txid) {
+            return Err(refused("txn-same-nonwitness-data-in-mempool"));
+        }
+        let mut conflicts: BTreeSet<Hash> = tx.inputs.iter().filter_map(|input| self.spenders.get(&input.from).copied()).collect();
+        let Some(coins) = self.coins(chain, tx) else {
+            let is_known = (0..tx.outputs.len() as u32).any(|index| chain.coins().get(&OutPoint { txid, index }).is_some());
+            return Err(if is_known {
+                refused("txn-already-known")
+            } else {
+                Refusal { why: Why::Missing, ..refused("bad-txns-inputs-missingorspent") }
+            });
+        };
+        let time_before = |height: u32| chain.median_time(chain.best()[height.saturating_sub(1) as usize]);
+        let (last_height, last_time) = sequence_locks_end(tx, &coins, time_before);
+        if last_height >= next as i64 || last_time >= time {
+            return Err(refused("non-BIP68-final"));
+        }
+        let fee = check_inputs(tx, &coins, next).map_err(refused)?;
+        let spent: Vec<TxOut> = coins.into_iter().map(|coin| coin.output).collect();
+        if !are_inputs_standard(tx, &spent) {
+            return Err(Refusal { why: Why::Inputs, ..refused("bad-txns-nonstandard-inputs") });
+        }
+        if !are_witnesses_standard(tx, &spent) {
+            return Err(refused("bad-witness-nonstandard"));
+        }
+        let sigops = sigop_cost(tx, &spent, flags::STANDARD);
+        let place = (Reverse(Rate { fee: 0, size: 1 }), 0, 0);
+        let entry = Entry { tx: tx.clone(), wtxid, fee, weight: tx.weight(), sigops, time: now, height: next - 1, turn: self.turns, place };
+        // An output that nobody would spend is only fine if it is sure to be spent at once, for lack of a fee.
+        if fee != 0 && tx.outputs.iter().any(is_dust) {
+            return Err(refused("dust"));
+        }
+        if sigops > MAX_SIGOPS_COST {
+            return Err(refused("bad-txns-too-many-sigops"));
+        }
+        let size = entry.size();
+        if !is_back {
+            let least = self.min_rate(now);
+            if self.least != 0.0 && fee < fee_at(least, size) {
+                return Err(refused("mempool min fee not met"));
+            }
+            if fee < fee_at(MIN_RATE, size) {
+                return Err(refused("min relay fee not met"));
+            }
+        }
+        let parents = self.parents(tx);
+        let mut note = "";
+        if !is_back {
+            if let Some(sibling) = self.check_truc(tx, size, &parents, &conflicts)? {
+                conflicts.insert(sibling);
+                note = " (including sibling eviction)";
+            }
+        }
+
+        let conflicts: Vec<Hash> = conflicts.into_iter().collect();
+        let replaced = self.with_descendants(&conflicts);
+        if !conflicts.is_empty() {
+            let clusters: BTreeSet<u64> = conflicts.iter().map(|id| self.entries[id].place.1).collect();
+            if clusters.len() > MAX_REPLACED_CLUSTERS {
+                return Err(refused(&format!("too many potential replacements{note}")));
+            }
+            let lost = replaced.iter().map(|id| self.entries[id].fee).sum::<i64>();
+            if fee - lost < fee_at(MIN_RATE, size) {
+                return Err(refused(&format!("insufficient fee{note}")));
+            }
+        }
+        let near = self.clusters_of(&[parents.as_slice(), &conflicts].concat());
+        let gone: BTreeSet<Hash> = replaced.iter().copied().collect();
+        let mut members = self.members(near.iter().filter(|id| !gone.contains(*id)));
+        members.push(Member { id: txid, rate: entry.rate(), parents: parents.clone() });
+        let clusters = arrange(&members).ok_or_else(|| refused("too-large-cluster"))?;
+        if !conflicts.is_empty() {
+            let places: BTreeSet<Place> = near.iter().map(|id| self.entries[id].place).collect();
+            let old: Vec<Rate> = places.iter().map(|place| place.0 .0).collect();
+            let mut new: Vec<Rate> = clusters.iter().flatten().map(|chunk| chunk.rate).collect();
+            new.sort_by(|a, b| b.cmp(a));
+            if !is_better(&new, &old) {
+                return Err(refused("replacement-failed"));
+            }
+            if self.with_ancestors(&parents).iter().any(|id| conflicts.contains(id)) {
+                return Err(refused("bad-txns-spends-conflicting-tx"));
+            }
+        }
+        if !is_back && !self.spends_dust_of(tx, &parents) {
+            return Err(refused("missing-ephemeral-spends"));
+        }
+        if let (false, Some(spending)) = (is_verified, Spending::new(tx, &spent)) {
+            let check = |at: usize| Input::new(&spending, at).and_then(|mut input| verify(&mut input, flags::STANDARD).err());
+            if let Some(error) = (0..spent.len()).find_map(check) {
+                let is_stripped = !tx.has_witness() && needs_witness(tx, &spent);
+                let why = if is_stripped { Why::Stripped } else { Why::Other };
+                return Err(Refusal { reason: format!("mempool-script-verify-flag-failed ({})", error.text()), why });
+            }
+        }
+        Ok(Plan { entry, replaced, clusters })
+    }
+
+    /// The rules for version 3 (BIP 431). It may give another child of the parent, which has to make room for this one.
+    fn check_truc(&self, tx: &Tx, size: usize, parents: &[Hash], conflicts: &BTreeSet<Hash>) -> Result<Option<Hash>, Refusal> {
+        let broken = || Err(refused("TRUC-violation"));
+        let is_truc = tx.version == 3;
+        if parents.iter().any(|id| (self.entries[id].tx.version == 3) != is_truc) {
+            return broken();
+        }
+        if !is_truc {
+            return Ok(None);
+        }
+        let limit = if parents.is_empty() { MAX_TRUC_SIZE } else { MAX_TRUC_CHILD_SIZE };
+        if size > limit || self.with_ancestors(parents).len() > 1 {
+            return broken();
+        }
+        let Some(parent) = parents.first() else { return Ok(None) };
+        let family = self.with_descendants(&[*parent]);
+        match &family[1..] {
+            [] => Ok(None),
+            others if others.iter().any(|id| conflicts.contains(id)) => Ok(None),
+            [other] if self.with_ancestors(&[*other]).len() == 2 => Ok(Some(*other)),
+            _ => broken(),
+        }
+    }
+
+    /// Whether the transaction spends all dust of its parents here.
+    fn spends_dust_of(&self, tx: &Tx, parents: &[Hash]) -> bool {
+        parents.iter().all(|id| {
+            let outputs = self.entries[id].tx.outputs.iter().enumerate();
+            outputs.filter(|(_, output)| is_dust(output)).all(|(index, _)| {
+                let from = OutPoint { txid: *id, index: index as u32 };
+                tx.inputs.iter().any(|input| input.from == from)
+            })
+        })
+    }
+
+    fn members<'a>(&self, ids: impl Iterator<Item = &'a Hash>) -> Vec<Member> {
+        let member = |id: &Hash| {
+            let entry = self.entries.get(id)?;
+            Some(Member { id: *id, rate: entry.rate(), parents: self.parents(&entry.tx) })
+        };
+        ids.filter_map(member).collect()
+    }
+
+    /// Takes a transaction, if it may come in, and gives the ids of those that left for it.
+    pub fn admit<D: Disk>(&mut self, chain: &Chain<D>, tx: &Tx, now: i64) -> Result<Vec<Hash>, Refusal> {
+        let plan = self.plan(chain, tx, now)?;
+        let (txid, replaced) = (tx.txid(), plan.replaced.clone());
+        let (tip, height) = (chain.entry(chain.tip()), chain.best().len());
+        let is_current = tip.header.time as i64 >= now - 3 * 60 * 60 && height + 1 >= chain.leading().len();
+        let is_alone = self.parents(tx).is_empty();
+        let (height, rate) = (plan.entry.height, plan.entry.fee as i128 * 1000 / plan.entry.size() as i128);
+        self.apply(txid, plan);
+        self.shrink(now);
+        if !self.entries.contains_key(&txid) {
+            return Err(refused("mempool full"));
+        }
+        if is_current && is_alone {
+            self.fees.came(txid, height, rate as f64);
+        }
+        Ok(replaced)
+    }
+
+    fn apply(&mut self, txid: Hash, plan: Plan) {
+        self.remove(&plan.replaced);
+        self.oldest = self.oldest.min(plan.entry.time);
+        self.turns += 1;
+        self.memory += memory_of(&plan.entry.tx);
+        self.by_wtxid.insert(plan.entry.wtxid, txid);
+        for input in &plan.entry.tx.inputs {
+            self.spenders.insert(input.from, txid);
+        }
+        self.entries.insert(txid, plan.entry);
+        self.arranged(plan.clusters);
+    }
+
+    /// Gives the chunks of whole clusters their places.
+    fn arranged(&mut self, clusters: Vec<Vec<Chunk>>) {
+        for cluster in clusters {
+            self.clusters += 1;
+            for (number, chunk) in cluster.into_iter().enumerate() {
+                let place = (Reverse(chunk.rate), self.clusters, number);
+                for id in &chunk.ids {
+                    if let Some(entry) = self.entries.get_mut(id) {
+                        self.chunks.remove(&entry.place);
+                        entry.place = place;
+                    }
+                }
+                self.chunks.insert(place, chunk.ids);
+            }
+        }
+    }
+
+    /// Takes these out. Their descendants have to be among them, or in a block they came with.
+    fn remove(&mut self, ids: &[Hash]) {
+        let near = self.clusters_of(ids);
+        for id in ids {
+            if let Some(entry) = self.entries.remove(id) {
+                self.memory -= memory_of(&entry.tx);
+                self.by_wtxid.remove(&entry.wtxid);
+                self.chunks.remove(&entry.place);
+                for input in &entry.tx.inputs {
+                    self.spenders.remove(&input.from);
+                }
+                self.fees.left(id, false);
+            }
+        }
+        let members = self.members(near.iter());
+        // A part of a cluster is never too large.
+        self.arranged(arrange(&members).unwrap_or_default());
+    }
+
+    /// Lets go of what is too old, and of the worst if there is too much.
+    fn shrink(&mut self, now: i64) {
+        if self.oldest < now - EXPIRY {
+            let is_old = |entry: &Entry| entry.time < now - EXPIRY;
+            let old: Vec<Hash> = self.entries.iter().filter(|(_, entry)| is_old(entry)).map(|(id, _)| *id).collect();
+            self.remove(&self.with_descendants(&old));
+            self.oldest = self.entries.values().map(|entry| entry.time).min().unwrap_or(i64::MAX);
+        }
+        while self.memory > self.limit {
+            let Some(((Reverse(rate), ..), ids)) = self.chunks.last_key_value() else { return };
+            let ids = ids.clone();
+            let least = (rate.fee as i128 * 1000 / (rate.size as i128 + 3).div_euclid(4)) as f64 + MIN_RATE as f64;
+            if least > self.least {
+                (self.least, self.had_block) = (least, false);
+            }
+            self.remove(&ids);
+        }
+    }
+
+    /// The chain has another tip than `old`.
+    pub fn new_tip<D: Disk>(&mut self, chain: &Chain<D>, old: usize, now: i64) -> Result<(), LogError> {
+        let (mut path, mut fork) = (Vec::new(), old);
+        while !chain.is_in_best(fork) {
+            path.push(fork);
+            fork = chain.entry(fork).parent;
+        }
+        for at in &chain.best()[chain.entry(fork).height as usize + 1..] {
+            let height = chain.entry(*at).height;
+            let block = chain.block(*at)?;
+            let mut mined = Vec::new();
+            for tx in &block.txs[1..] {
+                let txid = tx.txid();
+                if let Some(entry) = self.entries.get(&txid) {
+                    let rate = entry.fee as i128 * 1000 / entry.size() as i128;
+                    mined.push((txid, entry.height, rate as f64, entry.weight));
+                }
+            }
+            let spent = block.txs[1..].iter().flat_map(|tx| &tx.inputs);
+            let spenders: BTreeSet<Hash> = spent.filter_map(|input| self.spenders.get(&input.from).copied()).collect();
+            let is_mined: BTreeSet<Hash> = mined.iter().map(|(txid, ..)| *txid).collect();
+            let conflicts: Vec<Hash> = spenders.into_iter().filter(|id| !is_mined.contains(id)).collect();
+            self.remove(&self.with_descendants(&conflicts));
+            self.fees.new_block(height, &mined, block.txs[1..].iter().map(|tx| tx.weight()).sum());
+            self.remove(&is_mined.into_iter().collect::<Vec<Hash>>());
+        }
+        (self.had_block, self.least_time) = (true, now);
+        if !path.is_empty() {
+            self.come_back(chain, path, now)?;
+        }
+        self.shrink(now);
+        Ok(())
+    }
+
+    /// Fills the pool anew after some blocks left the best chain, with their transactions and with what was in it.
+    fn come_back<D: Disk>(&mut self, chain: &Chain<D>, mut path: Vec<usize>, now: i64) -> Result<(), LogError> {
+        let ids: Vec<Hash> = self.ids().copied().collect();
+        let mut old = std::mem::take(&mut self.entries);
+        self.by_wtxid.clear();
+        self.spenders.clear();
+        self.chunks.clear();
+        self.memory = 0;
+        let mut returned = 0;
+        while let Some(at) = path.pop().filter(|_| returned < MAX_RETURNED) {
+            for tx in &chain.block(at)?.txs {
+                returned += tx.weight();
+                if let Ok(plan) = self.check(chain, tx, now, true, false) {
+                    self.apply(tx.txid(), plan);
+                }
+            }
+        }
+        for id in ids {
+            let Some(entry) = old.remove(&id) else { continue };
+            match self.check(chain, &entry.tx, now, true, true) {
+                Ok(mut plan) => {
+                    (plan.entry.time, plan.entry.height, plan.entry.turn) = (entry.time, entry.height, entry.turn);
+                    self.apply(id, plan);
+                }
+                Err(_) => {
+                    self.fees.left(&id, false);
+                }
+            }
+        }
+        Ok(())
+    }
+}

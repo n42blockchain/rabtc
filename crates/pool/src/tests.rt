@@ -1,0 +1,691 @@
+//! The records of what Core's nodes were given and said are in testdata/, whose README says how they were made.
+
+use crate::cluster::{arrange, is_better, Member, MAX_CLUSTER};
+use crate::policy::*;
+use crate::*;
+use base::block::Block;
+use base::tx::{OutPoint, Tx, TxIn, TxOut};
+use base::{hash160, shown, unhex, Hash};
+use chain::{check_block, is_enough, Chain, REGTEST};
+use crypto::sha256;
+use store::faulty::FaultyDisk;
+
+type Node = Chain<FaultyDisk>;
+
+/// A script that anybody can satisfy, and the output that pays to it.
+const ANY: [u8; 1] = [0x51];
+const DAY: i64 = 24 * 60 * 60;
+
+fn pay_any() -> Vec<u8> {
+    [&[0, 32], sha256(&ANY).as_slice()].concat()
+}
+
+fn open() -> Node {
+    Chain::open(FaultyDisk::new(1), REGTEST, 1 << 30).unwrap()
+}
+
+fn words(line: &str) -> Vec<&str> {
+    line.split(' ').collect()
+}
+
+/// Gives our pool all that a node of Core got, and compares each verdict, each state of the pool and each estimate.
+fn replay(name: &str) {
+    let text = std::fs::read_to_string(format!("testdata/pool-{name}.txt")).unwrap();
+    let (mut chain, mut pool, mut now) = (open(), Pool::new(), 0);
+    for (row, line) in text.lines().enumerate() {
+        let (words, row) = (words(line), row + 1);
+        let bytes = || unhex(words[1]).unwrap();
+        match words[0] {
+            // The node was started again, without its old pool.
+            "N" => pool = Pool::new(),
+            "T" => now = words[1].parse().unwrap(),
+            "B" => {
+                let old = chain.tip();
+                chain.accept_block(&Block::decode(&bytes()).unwrap(), true, i64::MAX / 2).unwrap();
+                pool.new_tip(&chain, old, now).unwrap();
+            }
+            "H" => assert_eq!(shown(&chain.entry(chain.tip()).hash), words[1], "{row}"),
+            "C" => {
+                let plan = pool.plan(&chain, &Tx::decode(&bytes()).unwrap(), now);
+                let verdict = plan.map(|plan| format!("ok_{}_{}", plan.entry.size(), plan.entry.fee));
+                assert_eq!(verdict.unwrap_or_else(|refusal| refusal.reason.replace(' ', "_")), words[2], "{row}");
+            }
+            "X" | "I" => {
+                let verdict = pool.admit(&chain, &Tx::decode(&bytes()).unwrap(), now).map(|_| "ok".to_string());
+                let verdict = verdict.unwrap_or_else(|refusal| refusal.reason.replace(' ', "_"));
+                // Core's RPC is content with one that is there.
+                let is_there = verdict == "txn-already-in-mempool" || verdict == "txn-same-nonwitness-data-in-mempool";
+                assert_eq!(if is_there { "ok" } else { &verdict }, words.get(2).copied().unwrap_or("ok"), "{row}");
+            }
+            "P" => {
+                let mut sum = [0; 32];
+                pool.ids().for_each(|id| (0..32).for_each(|at| sum[at] ^= id[at]));
+                assert_eq!((pool.len().to_string(), shown(&sum)), (words[1].to_string(), words[2].to_string()), "{row}");
+                accept_template(&pool, &chain, now);
+            }
+            "E" => {
+                let (target, is_careful) = (words[1].parse().unwrap(), words[2] == "conservative");
+                let ours = match words[5] {
+                    "block_policy" => pool.estimate_from_past(target, is_careful),
+                    "mempool_policy" => pool.estimate_from_pool(&chain, is_careful, now),
+                    _ => pool.estimate(&chain, target, is_careful, now),
+                };
+                // The RPC never says less than what the pool takes.
+                let ours = ours.map(|(rate, target)| (rate.max(pool.min_rate(now)), target));
+                let core = (words[3].parse().unwrap(), words[4].parse().unwrap());
+                assert_eq!(ours.unwrap_or((0, core.1)), core, "{row}: {line}");
+            }
+            other => panic!("{row}: {other}"),
+        }
+    }
+}
+
+macro_rules! replays {
+    ($($name:ident)*) => { $(#[test] fn $name() { replay(stringify!($name)); })* };
+}
+
+replays!(feature_rbf mempool_truc mempool_accept mempool_sigoplimit rpc_packages mempool_dust fee_small);
+
+fn solved(mut block: Block) -> Block {
+    while !is_enough(&block.header.hash(), block.header.bits, &REGTEST.limit) {
+        block.header.nonce += 1;
+    }
+    block
+}
+
+fn accept_template(pool: &Pool, chain: &Node, now: i64) {
+    check_block(&solved(pool.template(chain, &ANY, now).block), &REGTEST).unwrap();
+}
+
+#[test]
+fn clusters_are_cut_as_by_trying_all() {
+    let mut seed = 1u64;
+    let mut random = |limit: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % limit
+    };
+    for round in 0..600 {
+        let count = 1 + random(9) as usize;
+        let id = |at: usize| [at as u8 + 1; 32];
+        let mut parents = vec![0u64; count];
+        let members: Vec<Member> = (0..count)
+            .map(|at| {
+                parents[at] = (0..at).filter(|_| random(3) == 0).fold(0, |bits, parent| bits | 1 << parent);
+                let ids = (0..at).filter(|parent| parents[at] >> parent & 1 == 1).map(id).collect();
+                Member { id: id(at), rate: Rate { fee: random(6) as i64, size: 1 + random(4) as i64 }, parents: ids }
+            })
+            .collect();
+        let clusters = arrange(&members).unwrap();
+        let place = |id: &Hash| id[0] as usize - 1;
+        let mut chunks: Vec<(Rate, Vec<Hash>)> = Vec::new();
+        for cluster in clusters {
+            assert!(cluster.windows(2).all(|pair| pair[0].rate >= pair[1].rate));
+            chunks.extend(cluster.into_iter().map(|chunk| (chunk.rate, chunk.ids)));
+        }
+        chunks.sort_by(|a, b| b.0.cmp(&a.0));
+        // Each time, no choice that holds its own parents may beat the next chunk.
+        let mut left = (1u64 << count) - 1;
+        for (rate, ids) in &chunks {
+            let mut sum = Rate { fee: 0, size: 0 };
+            for part in 1..1u64 << count {
+                let is_whole = (0..count).all(|at| part >> at & 1 == 0 || parents[at] & left & !part == 0);
+                if part & !left == 0 && is_whole {
+                    let picked = (0..count).filter(|at| part >> at & 1 == 1).map(|at| members[at].rate);
+                    assert!(picked.reduce(|a, b| a + b).unwrap() <= *rate, "round {round}");
+                }
+            }
+            for at in ids.iter().map(place) {
+                assert_eq!(parents[at] & left, 0, "round {round}");
+                left &= !(1 << at);
+                sum = sum + members[at].rate;
+            }
+            assert_eq!((sum.fee, sum.size), (rate.fee, rate.size));
+        }
+        assert_eq!(left, 0);
+    }
+}
+
+fn chain_of(count: usize, size: i64) -> Vec<Member> {
+    let id = |at: usize| [at as u8; 32];
+    let member = |at: usize| Member { id: id(at), rate: Rate { fee: at as i64, size }, parents: vec![id(at.saturating_sub(1))] };
+    (1..=count).map(member).collect()
+}
+
+#[test]
+fn a_cluster_has_limits() {
+    assert_eq!(arrange(&chain_of(MAX_CLUSTER, 1)).unwrap().len(), 1);
+    assert!(arrange(&chain_of(MAX_CLUSTER + 1, 1)).is_none());
+    assert!(arrange(&chain_of(4, 101_000)).is_some());
+    let mut heavy = chain_of(4, 101_000);
+    heavy[3].rate.size += 1;
+    assert!(arrange(&heavy).is_none());
+    // Two clusters may have more together.
+    heavy[2].parents.clear();
+    assert_eq!(arrange(&heavy).unwrap().len(), 2);
+}
+
+#[test]
+fn even_the_worst_cluster_is_quick() {
+    // Each of one half spends from each of the other, with the largest amounts.
+    let id = |at: usize| [at as u8 + 1; 32];
+    let member = |at: usize| Member {
+        id: id(at),
+        rate: Rate { fee: if at < 32 { 0 } else { 2_000_000_000_000_000 - (at * at * 7919) as i64 }, size: 6000 + (at * 37 % 41) as i64 },
+        parents: if at < 32 { Vec::new() } else { (0..32).filter(|parent| (at * 13 + parent * 7) % 5 != 0).map(id).collect() },
+    };
+    let members: Vec<Member> = (0..64).map(member).collect();
+    let start = std::time::Instant::now();
+    assert_eq!(arrange(&members).unwrap()[0].iter().map(|chunk| chunk.ids.len()).sum::<usize>(), 64);
+    let took = start.elapsed().as_millis();
+    println!("{took} ms");
+    assert!(took < 500);
+}
+
+#[test]
+fn diagrams_are_compared_at_each_size() {
+    let rates = |all: &[(i64, i64)]| all.iter().map(|(fee, size)| Rate { fee: *fee, size: *size }).collect::<Vec<Rate>>();
+    let is_better = |new: &[(i64, i64)], old: &[(i64, i64)]| is_better(&rates(new), &rates(old));
+    assert!(!is_better(&[(10, 5)], &[(10, 5)]));
+    assert!(is_better(&[(11, 5)], &[(10, 5)]));
+    assert!(is_better(&[(10, 4)], &[(10, 5)]));
+    // The same line in two pieces.
+    assert!(!is_better(&[(5, 5), (5, 5)], &[(10, 10)]));
+    assert!(!is_better(&[(10, 10)], &[(5, 5), (5, 5)]));
+    // More in all, but less at first.
+    assert!(!is_better(&[(20, 10)], &[(10, 2)]));
+    assert!(is_better(&[(20, 4)], &[(10, 2)]));
+    assert!(is_better(&[(10, 2), (1, 8)], &[(10, 2)]));
+    assert!(!is_better(&[(10, 2)], &[(10, 2), (1, 8)]));
+    assert!(!is_better(&[(10, 2), (0, 8)], &[(10, 2)]));
+    assert!(!is_better(&[], &[]));
+}
+
+fn spend(from: &[OutPoint], values: &[i64]) -> Tx {
+    let input = |from: &OutPoint| TxIn { from: *from, script: Vec::new(), sequence: u32::MAX, witness: vec![ANY.to_vec()] };
+    let outputs = values.iter().map(|value| TxOut { value: *value, script: pay_any() }).collect();
+    Tx { version: 2, inputs: from.iter().map(input).collect(), outputs, lock_time: 0 }
+}
+
+fn out(tx: &Tx, index: u32) -> OutPoint {
+    OutPoint { txid: tx.txid(), index }
+}
+
+/// A chain with so many blocks of ours, which pay to `ANY`, a pool, and a clock that goes with the chain.
+struct Bench {
+    chain: Node,
+    pool: Pool,
+    now: i64,
+    blocks: Vec<Block>,
+}
+
+const REWARD: i64 = 50 * 100_000_000;
+
+impl Bench {
+    fn new(count: usize) -> Bench {
+        let chain = open();
+        let now = chain.entry(0).header.time as i64;
+        let mut bench = Bench { chain, pool: Pool::new(), now, blocks: Vec::new() };
+        (0..count).for_each(|_| bench.mine());
+        bench
+    }
+
+    fn mine(&mut self) {
+        self.now += 600;
+        let block = solved(self.pool.template(&self.chain, &pay_any(), self.now).block);
+        self.take(&block);
+        assert_eq!(self.chain.entry(self.chain.tip()).hash, block.header.hash());
+        self.blocks.push(block);
+    }
+
+    fn take(&mut self, block: &Block) {
+        let old = self.chain.tip();
+        self.chain.accept_block(block, true, self.now).unwrap();
+        self.pool.new_tip(&self.chain, old, self.now).unwrap();
+    }
+
+    /// The coin of the block with this height, which had no fees.
+    fn coin(&self, height: usize) -> OutPoint {
+        out(&self.blocks[height - 1].txs[0], 0)
+    }
+
+    fn admit(&mut self, tx: &Tx) -> String {
+        self.pool.admit(&self.chain, tx, self.now).map_or_else(|refusal| refusal.reason, |_| "ok".to_string())
+    }
+
+    fn has(&self, tx: &Tx) -> bool {
+        self.pool.get(&tx.txid()).is_some()
+    }
+}
+
+#[test]
+fn no_coinbase_comes_in_alone() {
+    let mut bench = Bench::new(1);
+    let coinbase = bench.blocks[0].txs[0].clone();
+    assert_eq!(bench.admit(&coinbase), "coinbase");
+    let mut other = coinbase;
+    other.outputs[0].value += 1;
+    assert_eq!(bench.admit(&other), "coinbase");
+    assert_eq!(bench.pool.len(), 0);
+}
+
+#[test]
+fn coins_have_to_be_there_and_old_enough() {
+    let mut bench = Bench::new(101);
+    let missing = spend(&[OutPoint { txid: [7; 32], index: 0 }], &[1000]);
+    let refusal = bench.pool.admit(&bench.chain, &missing, bench.now).unwrap_err();
+    assert_eq!((refusal.reason.as_str(), refusal.why), ("bad-txns-inputs-missingorspent", Why::Missing));
+    assert_eq!(bench.admit(&spend(&[bench.coin(3)], &[REWARD - 1000])), "bad-txns-premature-spend-of-coinbase");
+    let first = spend(&[bench.coin(2)], &[REWARD - 1000]);
+    assert_eq!(bench.admit(&first), "ok");
+    assert_eq!(bench.admit(&first), "txn-already-in-mempool");
+    // An output that the parent in the pool doesn't have.
+    assert_eq!(bench.admit(&spend(&[out(&first, 1)], &[1000])), "bad-txns-inputs-missingorspent");
+    bench.mine();
+    assert_eq!(bench.pool.len(), 0);
+    assert_eq!(bench.admit(&first), "txn-already-known");
+}
+
+#[test]
+fn a_fee_has_to_be_enough() {
+    let mut bench = Bench::new(101);
+    let mut tx = spend(&[bench.coin(1)], &[REWARD]);
+    let size = tx.weight().div_ceil(4);
+    let least = fee_at(100, size);
+    assert_eq!((size, least), (96, 10));
+    tx.outputs[0].value = REWARD - least + 1;
+    assert_eq!(bench.admit(&tx), "min relay fee not met");
+    tx.outputs[0].value -= 1;
+    assert_eq!(bench.admit(&tx), "ok");
+    // One that takes its place pays for both.
+    let mut next = tx.clone();
+    next.outputs[0].value = REWARD - 2 * least + 1;
+    assert_eq!(bench.admit(&next), "insufficient fee");
+    next.outputs[0].value -= 1;
+    assert_eq!(bench.admit(&next), "ok");
+    assert!(bench.has(&next) && !bench.has(&tx));
+    assert_eq!(bench.pool.len(), 1);
+}
+
+#[test]
+fn a_reorg_gives_back_what_it_took() {
+    let mut bench = Bench::new(103);
+    let old = Bench::new(103).chain;
+    let first = spend(&[bench.coin(1)], &[REWARD - 1000]);
+    let second = spend(&[out(&first, 0)], &[REWARD - 2000]);
+    let third = spend(&[out(&second, 0)], &[REWARD - 3000]);
+    let of_new_coin = spend(&[bench.coin(4)], &[REWARD - 1000]);
+    assert_eq!(bench.admit(&first), "ok");
+    bench.mine();
+    assert_eq!(bench.admit(&second), "ok");
+    bench.mine();
+    let turn = bench.pool.turn();
+    assert_eq!(bench.admit(&third), "ok");
+    assert_eq!(bench.admit(&of_new_coin), "ok");
+    // Two blocks leave, and three others come, one of which spends the coin of the second another way.
+    let mut other = Bench { chain: old, pool: Pool::new(), now: bench.now + 1, blocks: Vec::new() };
+    other.mine();
+    let (one, two) = (other.blocks[0].clone(), other.now);
+    assert_eq!((bench.pool.len(), two > bench.now), (2, true));
+    bench.now = two;
+    bench.take(&one);
+    assert_eq!(bench.pool.len(), 2);
+    other.mine();
+    other.mine();
+    let blocks = other.blocks.clone();
+    bench.now = other.now;
+    bench.take(&blocks[1]);
+    bench.take(&blocks[2]);
+    assert!([&first, &second, &third, &of_new_coin].iter().all(|tx| bench.has(tx)));
+    // Peers may still ask for what they were told of.
+    assert_eq!(bench.pool.get(&third.txid()).unwrap().turn, turn);
+    let order: Vec<Hash> = bench.pool.ids().copied().collect();
+    let place = |tx: &Tx| order.iter().position(|id| *id == tx.txid()).unwrap();
+    assert!(place(&first) < place(&second) && place(&second) < place(&third));
+    bench.mine();
+    assert_eq!((bench.pool.len(), bench.blocks.last().unwrap().txs.len()), (0, 5));
+}
+
+#[test]
+fn a_reorg_takes_what_is_no_longer_final() {
+    let (mut bench, mut other) = (Bench::new(103), Bench::new(90));
+    let mut locked = spend(&[bench.coin(1)], &[REWARD - 1000]);
+    locked.inputs[0].sequence = 0;
+    locked.lock_time = bench.chain.median_time(bench.chain.tip()) as u32;
+    assert_eq!(bench.admit(&locked), "non-final");
+    locked.lock_time -= 1;
+    let child = spend(&[out(&locked, 0)], &[REWARD - 2000]);
+    let free = spend(&[bench.coin(2)], &[REWARD - 1000]);
+    for tx in [&locked, &child, &free] {
+        assert_eq!(bench.admit(tx), "ok");
+    }
+    // The other chain is longer, but its blocks came faster.
+    for _ in 0..14 {
+        other.now -= 599;
+        other.mine();
+    }
+    other.blocks[90..].iter().for_each(|block| bench.take(block));
+    assert_eq!(bench.chain.best().len(), 105);
+    assert!(bench.has(&free) && bench.pool.len() == 1);
+}
+
+#[test]
+fn a_block_removes_what_it_contradicts() {
+    let mut bench = Bench::new(103);
+    let mined = spend(&[bench.coin(1)], &[REWARD - 5000]);
+    let mut other = Bench::new(103);
+    assert_eq!(other.admit(&mined), "ok");
+    other.mine();
+    let rival = spend(&[bench.coin(1), bench.coin(2)], &[2 * REWARD - 1000]);
+    let child = spend(&[out(&rival, 0)], &[2 * REWARD - 2000]);
+    let far = spend(&[bench.coin(3)], &[REWARD - 2000]);
+    for tx in [&rival, &child, &far] {
+        assert_eq!(bench.admit(tx), "ok");
+    }
+    bench.now = other.now;
+    bench.take(&other.blocks[103]);
+    assert_eq!(bench.pool.len(), 1);
+    assert!(bench.has(&far));
+    // The coin of the second block is free again.
+    assert_eq!(bench.admit(&spend(&[bench.coin(2)], &[REWARD - 2000])), "ok");
+}
+
+#[test]
+fn a_full_pool_drops_the_worst() {
+    let mut bench = Bench::new(110);
+    let tx = |bench: &Bench, at: usize, fee: i64| spend(&[bench.coin(at)], &[REWARD - fee]);
+    let cheap = tx(&bench, 1, 500);
+    // Its child pays for it.
+    let parent = tx(&bench, 2, 100);
+    let child = spend(&[out(&parent, 0)], &[REWARD - 5000]);
+    let middle = tx(&bench, 3, 1000);
+    for tx in [&cheap, &parent, &child, &middle] {
+        assert_eq!(bench.admit(tx), "ok");
+    }
+    assert_eq!(bench.pool.min_rate(bench.now), 100);
+    // There is room for four like these.
+    bench.pool.limit = 4 * 1400;
+    let good = tx(&bench, 4, 2000);
+    assert_eq!(bench.admit(&good), "ok");
+    assert!(!bench.has(&cheap) && bench.has(&parent) && bench.has(&middle));
+    // 500 for 96 bytes, and the least rate on top.
+    assert_eq!(bench.pool.min_rate(bench.now), 5208 + 100);
+    let size = good.weight().div_ceil(4);
+    assert_eq!(bench.admit(&tx(&bench, 5, fee_at(5308, size) - 1)), "mempool min fee not met");
+    assert_eq!(bench.admit(&tx(&bench, 5, fee_at(5308, size))), "mempool full");
+    let least = 510_000 / 96 + 100;
+    assert_eq!(bench.pool.min_rate(bench.now + DAY), least);
+    // It falls after a block only: with more than half of the room taken, to half in half a day.
+    bench.mine();
+    bench.pool.limit = 0;
+    assert_eq!(bench.pool.min_rate(bench.now + DAY / 2), (least as f64 / 2.0).round() as i64);
+    assert_eq!(bench.pool.min_rate(bench.now + 10 * DAY), 100);
+}
+
+#[test]
+fn old_ones_leave_after_two_weeks() {
+    let mut bench = Bench::new(103);
+    let old = spend(&[bench.coin(1)], &[REWARD - 1000]);
+    assert_eq!(bench.admit(&old), "ok");
+    let start = bench.now;
+    bench.now = start + 100;
+    let child = spend(&[out(&old, 0)], &[REWARD - 2000]);
+    assert_eq!(bench.admit(&child), "ok");
+    bench.now = start + 14 * DAY;
+    assert_eq!(bench.admit(&spend(&[bench.coin(2)], &[REWARD - 1000])), "ok");
+    assert_eq!(bench.pool.len(), 3);
+    bench.now += 1;
+    assert_eq!(bench.admit(&spend(&[bench.coin(3)], &[REWARD - 1000])), "ok");
+    assert!(!bench.has(&old) && !bench.has(&child));
+    assert_eq!(bench.pool.len(), 2);
+}
+
+#[test]
+fn dust_has_to_be_spent_at_once() {
+    let mut bench = Bench::new(103);
+    let mut parent = spend(&[bench.coin(1)], &[REWARD - 1000, 0]);
+    assert_eq!(bench.admit(&parent), "dust");
+    parent.outputs[1].value = 330;
+    assert_eq!(bench.admit(&parent), "ok");
+    // Without a fee, dust may be there, but the fee is still missing.
+    let mut free = spend(&[bench.coin(2)], &[REWARD, 0]);
+    assert_eq!(bench.admit(&free), "min relay fee not met");
+    free.outputs[1].value = 0;
+    free.outputs.push(free.outputs[1].clone());
+    assert_eq!(bench.admit(&free), "dust");
+    // From a block that left the chain, it comes back.
+    free.outputs.pop();
+    let mut other = Bench::new(103);
+    let mut block = other.pool.template(&other.chain, &pay_any(), other.now + 600).block;
+    block.txs.push(free.clone());
+    let commitment = base::sha256d(&[block.witness_root().as_slice(), &[0; 32]].concat());
+    block.txs[0].outputs[1].script[6..].copy_from_slice(&commitment);
+    block.header.merkle_root = block.merkle_root().0;
+    bench.now += 600;
+    bench.take(&solved(block));
+    other.now += 601;
+    other.mine();
+    other.mine();
+    bench.now = other.now;
+    other.blocks[103..].iter().for_each(|block| bench.take(block));
+    assert!(bench.has(&free));
+    assert_eq!(bench.admit(&spend(&[out(&free, 0)], &[REWARD - 1000])), "missing-ephemeral-spends");
+    assert_eq!(bench.admit(&spend(&[out(&free, 0), out(&free, 1)], &[REWARD - 1000])), "ok");
+}
+
+#[test]
+fn a_wrong_script_is_refused_with_its_reason() {
+    let mut bench = Bench::new(101);
+    let good = spend(&[bench.coin(1)], &[REWARD - 1000]);
+    let mut kind = |change: fn(&mut Tx)| {
+        let mut tx = good.clone();
+        change(&mut tx);
+        let refusal = bench.pool.admit(&bench.chain, &tx, bench.now).unwrap_err();
+        (refusal.reason, refusal.why)
+    };
+    let failed = |text: &str| format!("mempool-script-verify-flag-failed ({text})");
+    let mismatch = failed("Witness program hash mismatch");
+    assert_eq!(kind(|tx| tx.inputs[0].witness = vec![vec![0x52]]), (mismatch, Why::Other));
+    let empty = failed("Witness program was passed an empty witness");
+    assert_eq!(kind(|tx| tx.inputs[0].witness.clear()), (empty, Why::Stripped));
+}
+
+#[test]
+fn a_block_has_no_more_than_it_may() {
+    let mut bench = Bench::new(130);
+    // Each takes about a tenth of the room, and pays the less the later it comes.
+    let mut all = Vec::new();
+    for at in 1..=12 {
+        let mut tx = spend(&[bench.coin(at)], &[REWARD - 200_000 + at as i64 * 1000]);
+        tx.outputs.push(TxOut { value: 0, script: [&[0x6a, 0x4e, 0xb8, 0x82, 1, 0], vec![0; 99_000].as_slice()].concat() });
+        assert_eq!(bench.admit(&tx), "ok");
+        all.push(tx);
+    }
+    let small = spend(&[bench.coin(13)], &[REWARD - 11]);
+    assert_eq!(bench.admit(&small), "ok");
+    // One that isn't final for the next block can't be here at all.
+    let mut later = spend(&[bench.coin(14)], &[REWARD - 1000]);
+    (later.lock_time, later.inputs[0].sequence) = (131, 0);
+    assert_eq!(bench.admit(&later), "non-final");
+    later.lock_time = 130;
+    assert_eq!(bench.admit(&later), "ok");
+    let template = bench.pool.template(&bench.chain, &ANY, bench.now);
+    let block = &template.block;
+    assert!(block.weight() < 4_000_000 && block.weight() > 3_600_000, "{}", block.weight());
+    assert_eq!(block.txs.len(), 1 + 10 + 2);
+    assert!(all[..10].iter().all(|tx| block.txs.contains(tx)) && block.txs.contains(&small));
+    let fees: i64 = template.costs.iter().map(|(fee, _)| fee).sum();
+    assert_eq!(block.txs[0].outputs[0].value, REWARD + fees);
+    assert_eq!(template.costs.len(), 12);
+    bench.mine();
+    assert_eq!(bench.pool.len(), 2);
+}
+
+#[test]
+fn forms_of_outputs() {
+    let key = [&[2], [7; 32].as_slice()].concat();
+    let multi = |least: u8, count: u8| {
+        let keys = [&[33], key.as_slice()].concat().repeat(count as usize);
+        let number = |n: u8| if n > 16 { vec![1, n] } else { vec![0x50 + n] };
+        [number(least), keys, number(count), vec![0xae]].concat()
+    };
+    for (script, form) in [
+        ([&[33], key.as_slice(), &[0xac]].concat(), "pubkey"),
+        ([&[65, 4], [7; 64].as_slice(), &[0xac]].concat(), "pubkey"),
+        ([&[65, 2], [7; 64].as_slice(), &[0xac]].concat(), "nonstandard"),
+        ([&[0x76, 0xa9, 20], [7; 20].as_slice(), &[0x88, 0xac]].concat(), "pubkeyhash"),
+        ([&[0xa9, 20], [7; 20].as_slice(), &[0x87]].concat(), "scripthash"),
+        ([&[0, 20], [7; 20].as_slice()].concat(), "witness_v0_keyhash"),
+        (pay_any(), "witness_v0_scripthash"),
+        ([&[0, 21], [7; 21].as_slice()].concat(), "nonstandard"),
+        ([&[0x51, 32], [7; 32].as_slice()].concat(), "witness_v1_taproot"),
+        (vec![0x51, 2, 0x4e, 0x73], "anchor"),
+        (vec![0x51, 2, 0x4e, 0x74], "witness_unknown"),
+        (vec![0x6a], "nulldata"),
+        (vec![0x6a, 2, 7, 7, 0x51], "nulldata"),
+        (vec![0x6a, 2, 7], "nonstandard"),
+        (vec![0x6a, 0x61], "nonstandard"),
+        (multi(1, 1), "multisig"),
+        (multi(17, 20), "multisig"),
+        (multi(3, 2), "nonstandard"),
+        ([multi(1, 2), vec![0xae]].concat(), "nonstandard"),
+        (vec![0x51, 0x51, 0xae], "nonstandard"),
+        (Vec::new(), "nonstandard"),
+    ] {
+        assert_eq!(form_of(&script), form, "{script:?}");
+    }
+    let with = |script: Vec<u8>| Tx { outputs: vec![TxOut { value: 10_000, script }], ..spend(&[out(&spend(&[], &[]), 0)], &[]) };
+    assert_eq!(check_form(&with(multi(1, 3))), Ok(()));
+    assert_eq!(check_form(&with(multi(1, 4))), Err("scriptpubkey"));
+}
+
+#[test]
+fn limits_of_the_form() {
+    let base = spend(&[OutPoint { txid: [1; 32], index: 0 }], &[1000]);
+    let check = |change: &dyn Fn(&mut Tx)| {
+        let mut tx = base.clone();
+        change(&mut tx);
+        check_form(&tx)
+    };
+    for (version, verdict) in [(0, Err("version")), (1, Ok(())), (3, Ok(())), (4, Err("version")), (u32::MAX, Err("version"))] {
+        assert_eq!(check(&|tx| tx.version = version), verdict);
+    }
+    let left = 400_000 - base.weight();
+    let grow = |tx: &mut Tx, by: usize| tx.inputs[0].witness.push(vec![0; by - 5]);
+    assert_eq!(check(&|tx| grow(tx, left)), Ok(()));
+    assert_eq!(check(&|tx| grow(tx, left + 1)), Err("tx-size"));
+    assert_eq!(check(&|tx| tx.inputs[0].script = vec![0; 1650]), Ok(()));
+    assert_eq!(check(&|tx| tx.inputs[0].script = vec![0; 1651]), Err("scriptsig-size"));
+    assert_eq!(check(&|tx| tx.inputs[0].script = vec![0x60]), Ok(()));
+    assert_eq!(check(&|tx| tx.inputs[0].script = vec![0x61]), Err("scriptsig-not-pushonly"));
+    let data = |size: usize| TxOut { value: 0, script: [vec![0x6a], vec![0; size - 1]].concat() };
+    // So much alone would be too heavy, and the weight is looked at first.
+    assert_eq!(check(&|tx| tx.outputs.extend([data(50_000), data(49_800)])), Ok(()));
+    assert_eq!(check(&|tx| tx.outputs = vec![data(3), data(1)]), Ok(()));
+    let two = |first, second| check(&|tx: &mut Tx| tx.outputs = spend(&[], &[first, second]).outputs);
+    assert_eq!((two(329, 330), two(329, 329)), (Ok(()), Err("dust")));
+    let bare = |size: usize| {
+        check(&|tx| {
+            tx.inputs[0].witness.clear();
+            tx.outputs = vec![data(size)];
+        })
+    };
+    assert_eq!((bare(4), bare(5)), (Err("tx-size-small"), Ok(())));
+}
+
+#[test]
+fn dust_of_each_form() {
+    for (script, least) in [
+        ([&[0x76, 0xa9, 20], [7; 20].as_slice(), &[0x88, 0xac]].concat(), 546),
+        ([&[0xa9, 20], [7; 20].as_slice(), &[0x87]].concat(), 540),
+        ([&[0, 20], [7; 20].as_slice()].concat(), 294),
+        (pay_any(), 330),
+        (vec![0x51, 2, 0x4e, 0x73], 240),
+        (vec![0; 252], 3 * (9 + 252 + 148)),
+        (vec![0; 253], 3 * (11 + 253 + 148)),
+        (vec![0x6a], 0),
+    ] {
+        assert!(!is_dust(&TxOut { value: least, script: script.clone() }));
+        assert_eq!(is_dust(&TxOut { value: least - 1, script }), least > 0);
+    }
+}
+
+fn spends(script: Vec<u8>, witness: Vec<Vec<u8>>, output: Vec<u8>) -> (Tx, Vec<TxOut>) {
+    let mut tx = spend(&[OutPoint { txid: [1; 32], index: 0 }], &[1000]);
+    (tx.inputs[0].script, tx.inputs[0].witness) = (script, witness);
+    (tx, vec![TxOut { value: 2000, script: output }])
+}
+
+fn behind_hash(script: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut push = Vec::new();
+    script::push(&mut push, script);
+    (push, [&[0xa9, 20], hash160(script).as_slice(), &[0x87]].concat())
+}
+
+#[test]
+fn limits_of_spent_outputs() {
+    let is_fine = |script: Vec<u8>, output: Vec<u8>| {
+        let (tx, spent) = spends(script, Vec::new(), output);
+        are_inputs_standard(&tx, &spent)
+    };
+    for (count, verdict) in [(15, true), (16, false)] {
+        let (push, output) = behind_hash(&vec![0xac; count]);
+        assert_eq!(is_fine(push, output), verdict);
+    }
+    let (push, output) = behind_hash(&ANY);
+    assert!(is_fine(push.clone(), output.clone()));
+    assert!(!is_fine(Vec::new(), output.clone()));
+    // These would fail before the last push: an operation without a meaning, too long a push, too many of them.
+    assert!(!is_fine([vec![0x50], push.clone()].concat(), output.clone()));
+    let long = |size: u16| [vec![0x4d], size.to_le_bytes().to_vec(), vec![0; size as usize], push.clone()].concat();
+    assert_eq!((is_fine(long(520), output.clone()), is_fine(long(521), output.clone())), (true, false));
+    let many = |count: usize| [vec![0; count], push.clone()].concat();
+    assert_eq!((is_fine(many(999), output.clone()), is_fine(many(1000), output)), (true, false));
+    assert!(!is_fine(Vec::new(), vec![0x61]) && !is_fine(Vec::new(), vec![0x52, 2, 0, 0]));
+    // The signatures outside of witnesses, all inputs together.
+    let (push, output) = behind_hash(&[0xac; 15]);
+    for (extra, verdict) in [(10, true), (11, false)] {
+        let (mut tx, mut spent) = spends(push.clone(), Vec::new(), output.clone());
+        tx.inputs = vec![tx.inputs[0].clone(); 167];
+        spent = vec![spent.remove(0); 167];
+        let (inner, last) = behind_hash(&vec![0xac; extra]);
+        (tx.inputs[166].script, spent[166].script) = (inner, last);
+        assert_eq!(are_inputs_standard(&tx, &spent), verdict);
+    }
+}
+
+#[test]
+fn limits_of_witnesses() {
+    let is_fine = |script: Vec<u8>, witness: Vec<Vec<u8>>, output: &[u8]| {
+        let (tx, spent) = spends(script, witness, output.to_vec());
+        are_witnesses_standard(&tx, &spent)
+    };
+    let (v0, taproot) = (pay_any(), [&[0x51, 32], [7; 32].as_slice()].concat());
+    let stack = |count: usize, size: usize, last: Vec<u8>| [vec![vec![0; size]; count], vec![last]].concat();
+    for (witness, verdict) in [
+        (stack(100, 80, vec![0; 3600]), true),
+        (stack(101, 1, vec![0]), false),
+        (stack(1, 81, vec![0]), false),
+        (stack(0, 0, vec![0; 3601]), false),
+    ] {
+        assert_eq!(is_fine(Vec::new(), witness.clone(), &v0), verdict);
+        let (push, output) = behind_hash(&v0);
+        assert_eq!(is_fine(push, witness, &output), verdict);
+    }
+    let leaf = |size: usize, control: u8| vec![vec![0; size], vec![0; 500], vec![control; 33]];
+    for (witness, verdict) in [
+        (vec![vec![0; 64]], true),
+        (leaf(80, 0xc0), true),
+        (leaf(81, 0xc1), false),
+        (leaf(81, 0xc2), true),
+        (vec![vec![0; 64], vec![0x50, 1]], false),
+        (vec![vec![0; 64], Vec::new()], false),
+    ] {
+        assert_eq!(is_fine(Vec::new(), witness.clone(), &taproot), verdict, "{witness:?}");
+        // Behind a hash it has no meaning yet.
+        let (push, output) = behind_hash(&taproot);
+        assert!(is_fine(push, witness, &output));
+    }
+    assert!(!is_fine(Vec::new(), vec![vec![1]], &[0x51, 2, 0x4e, 0x73]));
+    assert!(!is_fine(Vec::new(), vec![vec![1]], &[0x51]));
+    assert!(is_fine(Vec::new(), Vec::new(), &[0x51]));
+}

@@ -1,0 +1,227 @@
+//! Transactions that hang together, and the order in which they are worth the most.
+//!
+//! A cluster is cut into chunks. Each is what gives most for its size of all that could come next, together with the
+//! parents that it needs, so the rates of the chunks only fall.
+
+use base::Hash;
+use std::cmp::Ordering;
+use std::collections::{HashMap, VecDeque};
+use std::ops::{Add, Sub};
+
+/// More in one cluster aren't let in, nor so much weight.
+pub const MAX_CLUSTER: usize = 64;
+pub const MAX_CLUSTER_WEIGHT: i64 = 404_000;
+
+/// A fee for a size, compared by how much it is for each unit. The size isn't 0.
+#[derive(Clone, Copy, Debug)]
+pub struct Rate {
+    pub fee: i64,
+    pub size: i64,
+}
+
+impl Ord for Rate {
+    fn cmp(&self, other: &Rate) -> Ordering {
+        (self.fee as i128 * other.size as i128).cmp(&(other.fee as i128 * self.size as i128))
+    }
+}
+
+impl PartialOrd for Rate {
+    fn partial_cmp(&self, other: &Rate) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Rate {
+    fn eq(&self, other: &Rate) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Rate {}
+
+impl Add for Rate {
+    type Output = Rate;
+    fn add(self, other: Rate) -> Rate {
+        Rate { fee: self.fee + other.fee, size: self.size + other.size }
+    }
+}
+
+impl Sub for Rate {
+    type Output = Rate;
+    fn sub(self, other: Rate) -> Rate {
+        Rate { fee: self.fee - other.fee, size: self.size - other.size }
+    }
+}
+
+const NOTHING: Rate = Rate { fee: 0, size: 0 };
+
+pub(crate) struct Member {
+    pub id: Hash,
+    pub rate: Rate,
+    pub parents: Vec<Hash>,
+}
+
+pub(crate) struct Chunk {
+    pub rate: Rate,
+    /// Parents come before their children.
+    pub ids: Vec<Hash>,
+}
+
+/// The chunks of each cluster, the best first. Parents that aren't members don't count. `None` if a cluster is too
+/// large.
+pub(crate) fn arrange(members: &[Member]) -> Option<Vec<Vec<Chunk>>> {
+    let places: HashMap<Hash, usize> = members.iter().enumerate().map(|(at, member)| (member.id, at)).collect();
+    let mut near = vec![Vec::new(); members.len()];
+    let mut parents = vec![Vec::new(); members.len()];
+    for (at, member) in members.iter().enumerate() {
+        for parent in member.parents.iter().filter_map(|id| places.get(id)) {
+            parents[at].push(*parent);
+            near[at].push(*parent);
+            near[*parent].push(at);
+        }
+    }
+    let (mut clusters, mut is_done) = (Vec::new(), vec![false; members.len()]);
+    for first in 0..members.len() {
+        if is_done[first] {
+            continue;
+        }
+        is_done[first] = true;
+        let (mut cluster, mut next) = (vec![first], 0);
+        while let Some(at) = cluster.get(next).copied() {
+            next += 1;
+            for other in &near[at] {
+                if !is_done[*other] {
+                    is_done[*other] = true;
+                    cluster.push(*other);
+                }
+            }
+        }
+        let rates: Vec<Rate> = cluster.iter().map(|at| members[*at].rate).collect();
+        if cluster.len() > MAX_CLUSTER || rates.iter().map(|rate| rate.size).sum::<i64>() > MAX_CLUSTER_WEIGHT {
+            return None;
+        }
+        let place = |parent: &usize| cluster.iter().position(|at| at == parent).unwrap_or(0);
+        let bits = |at: &usize| parents[*at].iter().fold(0, |bits, parent| bits | 1u64 << place(parent));
+        let parents: Vec<u64> = cluster.iter().map(bits).collect();
+        let mut order = Vec::new();
+        sort(&rates, &parents, u64::MAX >> (MAX_CLUSTER - cluster.len()), &mut order);
+        let mut chunks: Vec<Chunk> = Vec::new();
+        for at in order {
+            let mut chunk = Chunk { rate: rates[at], ids: vec![members[cluster[at]].id] };
+            while let Some(mut last) = chunks.pop() {
+                if chunk.rate <= last.rate {
+                    chunks.push(last);
+                    break;
+                }
+                last.ids.append(&mut chunk.ids);
+                chunk = Chunk { rate: last.rate + chunk.rate, ids: last.ids };
+            }
+            chunks.push(chunk);
+        }
+        clusters.push(chunks);
+    }
+    Some(clusters)
+}
+
+fn members_of(mut bits: u64) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        let at = bits.trailing_zeros() as usize;
+        bits &= bits.wrapping_sub(1);
+        (at < 64).then_some(at)
+    })
+}
+
+/// Appends this part of a cluster in the best order. What it needs from outside of the part has come before.
+fn sort(rates: &[Rate], parents: &[u64], part: u64, order: &mut Vec<usize>) {
+    let first = above_average(rates, parents, part);
+    if first != 0 {
+        sort(rates, parents, first, order);
+        sort(rates, parents, part & !first, order);
+        return;
+    }
+    let mut left = part;
+    while let Some(next) = members_of(left).find(|at| parents[*at] & left == 0) {
+        order.push(next);
+        left &= !(1 << next);
+    }
+}
+
+/// Of all choices that hold their own parents, the one that pays most beyond the average rate of the part, or nothing.
+///
+/// Those above the average pay for their ancestors below it, as in the problem of the largest flow. Those with
+/// something left, and all that they could still pay for, are the answer.
+fn above_average(rates: &[Rate], parents: &[u64], part: u64) -> u64 {
+    let all = members_of(part).fold(NOTHING, |sum, at| sum + rates[at]);
+    let mut left = vec![0i128; rates.len()];
+    for at in members_of(part) {
+        left[at] = rates[at].fee as i128 * all.size as i128 - all.fee as i128 * rates[at].size as i128;
+    }
+    // What each child has paid for a parent, and who has paid for each.
+    let mut paid = vec![vec![0i128; rates.len()]; rates.len()];
+    let mut payers = vec![0u64; rates.len()];
+    loop {
+        let mut queue: VecDeque<usize> = members_of(part).filter(|at| left[*at] > 0).collect();
+        let mut seen = queue.iter().fold(0, |seen, at| seen | 1u64 << at);
+        let mut from = vec![usize::MAX; rates.len()];
+        let mut end = None;
+        while let Some(at) = queue.pop_front() {
+            if left[at] < 0 {
+                end = Some(at);
+                break;
+            }
+            // Money can also be taken back from a child that paid for this one, so that it pays for another.
+            let next = (parents[at] & part | payers[at]) & !seen;
+            seen |= next;
+            for other in members_of(next) {
+                from[other] = at;
+                queue.push_back(other);
+            }
+        }
+        let Some(end) = end else { return seen };
+        let mut path = vec![end];
+        while from[path[path.len() - 1]] != usize::MAX {
+            path.push(from[path[path.len() - 1]]);
+        }
+        let start = path[path.len() - 1];
+        let mut amount = left[start].min(-left[end]);
+        let steps: Vec<(usize, usize)> = path.windows(2).map(|pair| (pair[1], pair[0])).collect();
+        for (payer, to) in &steps {
+            if parents[*payer] & 1 << to == 0 {
+                amount = amount.min(paid[*to][*payer]);
+            }
+        }
+        left[start] -= amount;
+        left[end] += amount;
+        for (payer, to) in steps {
+            if parents[payer] & 1 << to != 0 {
+                paid[payer][to] += amount;
+                payers[to] |= 1 << payer;
+            } else {
+                paid[to][payer] -= amount;
+                if paid[to][payer] == 0 {
+                    payers[payer] &= !(1 << to);
+                }
+            }
+        }
+    }
+}
+
+/// Whether the fees of `new`, added up over the size, are nowhere below those of `old` and somewhere above. Both are
+/// rates of chunks, the best first.
+pub(crate) fn is_better(new: &[Rate], old: &[Rate]) -> bool {
+    rises_above(new, old) && !rises_above(old, new)
+}
+
+/// Both curves only bend down, so it is enough to look at the corners of the first.
+fn rises_above(one: &[Rate], other: &[Rate]) -> bool {
+    let (mut corner, mut start, mut rest) = (NOTHING, NOTHING, other.iter());
+    let mut next = rest.next();
+    one.iter().any(|chunk| {
+        corner = corner + *chunk;
+        while let Some(rate) = next.filter(|rate| start.size + rate.size < corner.size) {
+            start = start + *rate;
+            next = rest.next();
+        }
+        corner - start > next.copied().unwrap_or(Rate { fee: 0, size: 1 })
+    })
+}

@@ -1,0 +1,188 @@
+//! What Core calls standard: the rules for a transaction that go beyond those of a block.
+
+use base::address::witness_program;
+use base::tx::{Tx, TxOut};
+use script::{count_sigops, is_p2sh, last_push, next_op, MAX_SCRIPT, OP_CHECKMULTISIG, OP_CHECKSIG, OP_RESERVED, OP_RETURN};
+
+const MAX_WEIGHT: usize = 400_000;
+/// One without witnesses may not be as long as an inner node of the merkle tree, which is 64.
+const MIN_SIZE: usize = 65;
+pub(crate) const MAX_SIGOPS_COST: usize = 16_000;
+/// Outside of witnesses (BIP 54).
+const MAX_SIGOPS: usize = 2_500;
+const MAX_P2SH_SIGOPS: usize = 15;
+/// Each signature counts at least as so much weight.
+const WEIGHT_PER_SIGOP: usize = 20;
+
+/// The weight that counts for the fee.
+pub fn adjusted_weight(weight: usize, sigops: usize) -> usize {
+    weight.max(sigops * WEIGHT_PER_SIGOP)
+}
+
+/// The fee at so many satoshis for 1,000 bytes, rounded up.
+pub fn fee_at(rate: i64, size: usize) -> i64 {
+    ((rate as i128 * size as i128 + 999) / 1000) as i64
+}
+
+/// `m` and `n` of a script that wants `m` signatures of `n` keys.
+fn multisig(script: &[u8]) -> Option<(usize, usize)> {
+    let number = |(op, data): (u8, &[u8])| match (op, data) {
+        (0x51..=0x60, _) => Some(op as usize - 0x50),
+        (1, [value @ 17..=20]) => Some(*value as usize),
+        _ => None,
+    };
+    let is_key = |data: &[u8]| matches!((data.len(), data.first()), (33, Some(2 | 3)) | (65, Some(4 | 6 | 7)));
+    let mut rest = script;
+    let least = number(next_op(&mut rest)?)?;
+    let mut count = 0;
+    loop {
+        let next = next_op(&mut rest)?;
+        if !is_key(next.1) {
+            let is_right = number(next)? == count && least <= count && rest == [OP_CHECKMULTISIG];
+            return is_right.then_some((least, count));
+        }
+        count += 1;
+    }
+}
+
+/// Core's name for the form of an output's script.
+pub fn form_of(script: &[u8]) -> &'static str {
+    if is_p2sh(script) {
+        return "scripthash";
+    }
+    if let Some((version, program)) = witness_program(script) {
+        return match (version, program.len()) {
+            (0, 20) => "witness_v0_keyhash",
+            (0, 32) => "witness_v0_scripthash",
+            (0, _) => "nonstandard",
+            (1, 32) => "witness_v1_taproot",
+            (1, 2) if program == [0x4e, 0x73] => "anchor",
+            _ => "witness_unknown",
+        };
+    }
+    match script {
+        [OP_RETURN, rest @ ..] if last_push(rest).is_some() => "nulldata",
+        [33, 2 | 3, key @ .., OP_CHECKSIG] if key.len() == 32 => "pubkey",
+        [65, 4 | 6 | 7, key @ .., OP_CHECKSIG] if key.len() == 64 => "pubkey",
+        [0x76, 0xa9, 20, hash @ .., 0x88, OP_CHECKSIG] if hash.len() == 20 => "pubkeyhash",
+        _ if multisig(script).is_some() => "multisig",
+        _ => "nonstandard",
+    }
+}
+
+/// Whether spending the output later would cost more than a third of it.
+pub fn is_dust(output: &TxOut) -> bool {
+    let script = &output.script;
+    if script.first() == Some(&OP_RETURN) || script.len() > MAX_SCRIPT {
+        return false;
+    }
+    let of_length = if script.len() < 253 { 1 } else { 3 };
+    let to_spend = if witness_program(script).is_some() { 67 } else { 148 };
+    output.value < 3 * (8 + of_length + script.len() + to_spend) as i64
+}
+
+/// The rules that need nothing but the transaction. The error is Core's name for it.
+pub fn check_form(tx: &Tx) -> Result<(), &'static str> {
+    if !(1..=3).contains(&tx.version) {
+        return Err("version");
+    }
+    if tx.weight() > MAX_WEIGHT {
+        return Err("tx-size");
+    }
+    for input in &tx.inputs {
+        if input.script.len() > 1650 {
+            return Err("scriptsig-size");
+        }
+        if last_push(&input.script).is_none() {
+            return Err("scriptsig-not-pushonly");
+        }
+    }
+    let mut data_left = MAX_WEIGHT / 4;
+    for output in &tx.outputs {
+        match form_of(&output.script) {
+            "nonstandard" => return Err("scriptpubkey"),
+            "multisig" if multisig(&output.script).is_none_or(|(_, count)| count > 3) => return Err("scriptpubkey"),
+            "nulldata" => {
+                data_left = data_left.checked_sub(output.script.len()).ok_or("datacarrier")?;
+            }
+            _ => {}
+        }
+    }
+    if tx.outputs.iter().filter(|output| is_dust(output)).count() > 1 {
+        return Err("dust");
+    }
+    if tx.encode_without_witness().len() < MIN_SIZE {
+        return Err("tx-size-small");
+    }
+    Ok(())
+}
+
+/// The script behind the hash that the input shows, if pushing it wouldn't fail.
+fn shown_script(script: &[u8]) -> Option<&[u8]> {
+    let (mut rest, mut count) = (script, 0);
+    while !rest.is_empty() {
+        let (op, data) = next_op(&mut rest)?;
+        count += 1;
+        if op == OP_RESERVED || data.len() > 520 || count > 1000 {
+            return None;
+        }
+    }
+    last_push(script).filter(|_| count > 0)
+}
+
+/// Whether the outputs that the transaction spends are of a known form, with few signatures. There is one for each
+/// input.
+pub fn are_inputs_standard(tx: &Tx, spent: &[TxOut]) -> bool {
+    let mut sigops = 0;
+    for (input, output) in tx.inputs.iter().zip(spent) {
+        sigops += count_sigops(&input.script, true);
+        match form_of(&output.script) {
+            "nonstandard" | "witness_unknown" => return false,
+            "scripthash" => {
+                let Some(inner) = shown_script(&input.script) else { return false };
+                let count = count_sigops(inner, true);
+                if count > MAX_P2SH_SIGOPS {
+                    return false;
+                }
+                sigops += count;
+            }
+            _ => sigops += count_sigops(&output.script, true),
+        }
+    }
+    sigops <= MAX_SIGOPS
+}
+
+/// The witness program that an input spends, also behind a hash, and whether it is.
+fn program_of<'a>(script: &'a [u8], output: &'a TxOut) -> Option<(u8, &'a [u8], bool)> {
+    let is_behind = is_p2sh(&output.script);
+    let script = if is_behind { shown_script(script)? } else { &output.script };
+    witness_program(script).map(|(version, program)| (version, program, is_behind))
+}
+
+/// Whether the witnesses are no larger than what they are needed for.
+pub fn are_witnesses_standard(tx: &Tx, spent: &[TxOut]) -> bool {
+    tx.inputs.iter().zip(spent).filter(|(input, _)| !input.witness.is_empty()).all(|(input, output)| {
+        let stack = input.witness.as_slice();
+        let fits = |items: &[Vec<u8>]| items.iter().all(|item| item.len() <= 80);
+        match (program_of(&input.script, output), stack) {
+            (None, _) | (Some((1, [0x4e, 0x73], false)), _) => false,
+            (Some((0, program, _)), [items @ .., script]) if program.len() == 32 => {
+                items.len() <= 100 && script.len() <= 3600 && fits(items)
+            }
+            (Some((1, program, false)), [items @ .., _, last]) if program.len() == 32 => match last.first() {
+                None | Some(0x50) => false,
+                Some(first) => first & 0xfe != 0xc0 || fits(items),
+            },
+            _ => true,
+        }
+    })
+}
+
+/// Whether an input needs a witness. If there is none, somebody may have taken it away.
+pub fn needs_witness(tx: &Tx, spent: &[TxOut]) -> bool {
+    tx.inputs.iter().zip(spent).any(|(input, output)| {
+        program_of(&input.script, output).is_some_and(|(version, program, is_behind)| {
+            is_behind || version != 1 || program != [0x4e, 0x73]
+        })
+    })
+}

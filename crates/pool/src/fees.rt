@@ -1,0 +1,278 @@
+//! What fee is enough to get into one of the next blocks: a guess from how long others waited, as Core's
+//! `CBlockPolicyEstimator` and `MemPoolFeeRateEstimator` make it. Rates are in satoshis for 1,000 bytes.
+
+use crate::cluster::Rate;
+use crate::pool::Pool;
+use crate::template::choose;
+use base::Hash;
+use chain::Chain;
+use script::MAX_BLOCK_WEIGHT;
+use std::cmp::Reverse;
+use std::collections::{HashMap, VecDeque};
+use store::disk::Disk;
+
+/// How often a transaction had to make it: within half of the time, within it, and within twice of it.
+const HALF: f64 = 0.6;
+const FULL: f64 = 0.85;
+const DOUBLE: f64 = 0.95;
+/// The blocks that the guess from the pool looks at, and how much of them has to have come through the pool.
+const WINDOW: usize = 6;
+const LEAST_SEEN: f64 = 0.75;
+
+/// Averages for all rates, by bucket, in which old blocks count ever less.
+struct Stats {
+    decay: f64,
+    /// So many blocks make a period.
+    scale: usize,
+    /// How many transactions an average block needs in the buckets of an answer.
+    enough: f64,
+    mined: Vec<f64>,
+    rates: Vec<f64>,
+    /// For each number of periods: those mined within it, and those that left unmined after it.
+    in_time: Vec<Vec<f64>>,
+    failed: Vec<Vec<f64>>,
+    /// Those in the pool, by the height at which they came, going round, and those that came before.
+    waiting: Vec<Vec<u32>>,
+    waiting_long: Vec<u32>,
+}
+
+impl Stats {
+    fn new(buckets: usize, periods: usize, decay: f64, scale: usize, enough: f64) -> Stats {
+        let empty = vec![0.0; buckets];
+        Stats {
+            decay,
+            scale,
+            enough,
+            mined: empty.clone(),
+            rates: empty.clone(),
+            in_time: vec![empty.clone(); periods],
+            failed: vec![empty; periods],
+            waiting: vec![vec![0; buckets]; periods * scale],
+            waiting_long: vec![0; buckets],
+        }
+    }
+
+    fn slot(&self, height: u32) -> usize {
+        height as usize % self.waiting.len()
+    }
+
+    fn left(&mut self, came: u32, best: u32, bucket: usize, is_mined: bool) {
+        let ago = best.saturating_sub(came) as usize;
+        let slot = self.slot(came);
+        let count = if ago >= self.waiting.len() { &mut self.waiting_long[bucket] } else { &mut self.waiting[slot][bucket] };
+        *count = count.saturating_sub(1);
+        if !is_mined {
+            self.failed.iter_mut().take(ago / self.scale).for_each(|period| period[bucket] += 1.0);
+        }
+    }
+
+    fn new_block(&mut self, height: u32) {
+        let slot = self.slot(height);
+        for (long, count) in self.waiting_long.iter_mut().zip(&mut self.waiting[slot]) {
+            *long += std::mem::take(count);
+        }
+        let averages = self.in_time.iter_mut().chain(&mut self.failed).chain([&mut self.mined, &mut self.rates]);
+        averages.flatten().for_each(|average| *average *= self.decay);
+    }
+
+    fn mined(&mut self, blocks: usize, bucket: usize, rate: f64) {
+        self.in_time.iter_mut().skip(blocks.div_ceil(self.scale) - 1).for_each(|period| period[bucket] += 1.0);
+        self.mined[bucket] += 1.0;
+        self.rates[bucket] += rate;
+    }
+
+    fn longest(&self) -> usize {
+        self.waiting.len()
+    }
+
+    /// The least rate at which this share of the transactions was mined within so many blocks. The target is from 1 to
+    /// the longest.
+    fn estimate(&self, target: usize, share: f64, best: u32) -> Option<f64> {
+        let period = target.div_ceil(self.scale) - 1;
+        let (mut in_time, mut all, mut others, mut partial) = (0.0, 0.0, 0.0, 0.0);
+        let mut end = self.mined.len();
+        let mut found = None;
+        for bucket in (0..self.mined.len()).rev() {
+            in_time += self.in_time[period][bucket];
+            partial += self.mined[bucket];
+            all += self.mined[bucket];
+            others += self.failed[period][bucket] + self.waiting_long[bucket] as f64;
+            for ago in target..self.longest() {
+                // Before the first block, this goes round as it does in Core.
+                others += self.waiting[self.slot(best.wrapping_sub(ago as u32))][bucket] as f64;
+            }
+            if partial < self.enough / (1.0 - self.decay) {
+                continue;
+            }
+            partial = 0.0;
+            if in_time / (all + others) >= share {
+                found = Some(bucket..end);
+                end = bucket;
+                (in_time, all, others) = (0.0, 0.0, 0.0);
+            }
+        }
+        // The average rate in the bucket with the median transaction.
+        let range = found?;
+        let mut half = self.mined[range.clone()].iter().sum::<f64>() / 2.0;
+        for bucket in range {
+            if half > 0.0 && self.mined[bucket] >= half {
+                return Some(self.rates[bucket] / self.mined[bucket]);
+            }
+            half -= self.mined[bucket];
+        }
+        None
+    }
+}
+
+pub(crate) struct Fees {
+    /// The highest rate of each bucket.
+    buckets: Vec<f64>,
+    short: Stats,
+    medium: Stats,
+    long: Stats,
+    /// When a transaction came, and its bucket.
+    waiting: HashMap<Hash, (u32, usize)>,
+    best: u32,
+    first: u32,
+    /// The height and the weight of the last blocks, and how much of it came from the pool.
+    blocks: VecDeque<(u32, usize, usize)>,
+}
+
+impl Fees {
+    pub fn new() -> Fees {
+        let (mut buckets, mut bound) = (Vec::new(), 100.0);
+        while bound <= 1e7 {
+            buckets.push(bound);
+            bound *= 1.05;
+        }
+        buckets.push(1e99);
+        let count = buckets.len();
+        Fees {
+            buckets,
+            short: Stats::new(count, 12, 0.962, 1, 0.5),
+            medium: Stats::new(count, 24, 0.9952, 2, 0.1),
+            long: Stats::new(count, 42, 0.99931, 24, 0.1),
+            waiting: HashMap::new(),
+            best: 0,
+            first: 0,
+            blocks: VecDeque::new(),
+        }
+    }
+
+    fn all(&mut self) -> [&mut Stats; 3] {
+        [&mut self.short, &mut self.medium, &mut self.long]
+    }
+
+    fn bucket(&self, rate: f64) -> usize {
+        self.buckets.partition_point(|bound| *bound < rate).min(self.buckets.len() - 1)
+    }
+
+    /// A transaction came when the chain had this height.
+    pub fn came(&mut self, txid: Hash, height: u32, rate: f64) {
+        let bucket = self.bucket(rate);
+        if height == self.best && self.waiting.insert(txid, (height, bucket)).is_none() {
+            for stats in self.all() {
+                let slot = stats.slot(height);
+                stats.waiting[slot][bucket] += 1;
+            }
+        }
+    }
+
+    pub fn left(&mut self, txid: &Hash, is_mined: bool) -> bool {
+        let Some((came, bucket)) = self.waiting.remove(txid) else { return false };
+        let best = self.best;
+        self.all().into_iter().for_each(|stats| stats.left(came, best, bucket, is_mined));
+        true
+    }
+
+    /// With the transactions that were in the pool, of each when it came, its rate and its weight, and with the weight
+    /// of all but the coinbase.
+    pub fn new_block(&mut self, height: u32, txs: &[(Hash, u32, f64, usize)], weight: usize) {
+        // After a reorg, it is as if no block had been so high.
+        if height > self.best {
+            self.best = height;
+            self.all().into_iter().for_each(|stats| stats.new_block(height));
+            for (txid, came, rate, _) in txs {
+                if self.left(txid, true) && height > *came {
+                    let bucket = self.bucket(*rate);
+                    self.all().into_iter().for_each(|stats| stats.mined((height - came) as usize, bucket, *rate));
+                    if self.first == 0 {
+                        self.first = height;
+                    }
+                }
+            }
+        }
+        self.blocks.retain(|block| block.0 < height);
+        if self.blocks.len() == WINDOW {
+            self.blocks.pop_front();
+        }
+        self.blocks.push_back((height, weight, txs.iter().map(|(.., weight)| weight).sum()));
+    }
+
+    /// From the shortest time that has the target. A longer one mustn't say more than a shorter one for less blocks.
+    fn combined(&self, target: usize, share: f64, looks_shorter: bool) -> Option<f64> {
+        let all = [&self.short, &self.medium, &self.long];
+        let at = all.iter().position(|stats| target <= stats.longest())?;
+        let shorter = if looks_shorter { &all[..at] } else { &[] };
+        let others = shorter.iter().filter_map(|stats| stats.estimate(stats.longest(), share, self.best));
+        all[at].estimate(target, share, self.best).into_iter().chain(others).reduce(f64::min)
+    }
+
+    /// A rate and the target that it is for, which may be nearer than the one asked for. Both are 0 without one.
+    fn estimate(&self, target: usize, is_careful: bool) -> (i64, usize) {
+        if target == 0 || target > self.long.longest() {
+            return (0, target);
+        }
+        let span = if self.first == 0 { 0 } else { (self.best - self.first) as usize };
+        let target = target.max(2).min(self.long.longest()).min(span / 2);
+        if target <= 1 {
+            return (0, target);
+        }
+        let parts = [
+            self.combined(target / 2, HALF, true),
+            self.combined(target, FULL, true),
+            self.combined(target * 2, DOUBLE, !is_careful),
+        ];
+        let mut best = parts.into_iter().flatten().reduce(f64::max);
+        if is_careful || best.is_none() {
+            let all = [&self.short, &self.medium, &self.long];
+            let longer = |at: usize| all[at + 1].estimate(target * 2, DOUBLE, self.best);
+            let more = (0..2).filter(|at| target * 2 <= all[*at].longest()).filter_map(longer);
+            best = best.into_iter().chain(more).reduce(f64::max);
+        }
+        (best.map_or(0, |rate| rate.round() as i64), target)
+    }
+}
+
+impl Pool {
+    /// A rate to get into one of the next `target` blocks, and the target that it is for. A careful guess is higher.
+    /// It is the lower of what comes from the past and from the pool, but there is none without a past.
+    pub fn estimate<D: Disk>(&mut self, chain: &Chain<D>, target: usize, is_careful: bool, now: i64) -> Option<(i64, usize)> {
+        let past = self.estimate_from_past(target, is_careful)?;
+        let now = self.estimate_from_pool(chain, is_careful, now);
+        Some(now.filter(|now| now.0 < past.0).unwrap_or(past))
+    }
+
+    pub fn estimate_from_past(&self, target: usize, is_careful: bool) -> Option<(i64, usize)> {
+        Some(self.fees.estimate(target, is_careful)).filter(|(rate, _)| *rate != 0)
+    }
+
+    /// The rate that a half or three quarters of the next block beats.
+    pub fn estimate_from_pool<D: Disk>(&mut self, chain: &Chain<D>, is_careful: bool, now: i64) -> Option<(i64, usize)> {
+        let blocks = &self.fees.blocks;
+        let (all, seen) = blocks.iter().fold((0, 0), |sum, block| (sum.0 + block.1, sum.1 + block.2));
+        if blocks.len() < WINDOW || (all >= MAX_BLOCK_WEIGHT && (seen as f64 / all as f64) < LEAST_SEEN) {
+            return None;
+        }
+        let mut chunks: Vec<Rate> = choose(self, chain).chunks;
+        chunks.sort_by_key(|rate| Reverse(*rate));
+        let wanted = (if is_careful { MAX_BLOCK_WEIGHT / 2 } else { MAX_BLOCK_WEIGHT / 4 * 3 }) as i64;
+        let mut weight = 0;
+        let reached = chunks.into_iter().find(|rate| {
+            weight += rate.size * 4;
+            weight >= wanted
+        });
+        let rate = |rate: Rate| (rate.fee as i128 * 1000 / rate.size as i128) as i64;
+        Some((reached.map_or_else(|| self.min_rate(now), rate), 2))
+    }
+}

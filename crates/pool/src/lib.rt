@@ -1,0 +1,18 @@
+#![dialect(Rust)]
+
+//! The transactions that wait for a block: which may come in, in what order they are worth the most, and what goes when
+//! there are too many. The rules are Core's default policy. Everything here takes untrusted input, and returns instead
+//! of panicking.
+
+mod cluster;
+mod fees;
+pub mod policy;
+mod pool;
+mod template;
+
+pub use cluster::Rate;
+pub use pool::{Entry, Pool, Refusal, Why};
+pub use template::Template;
+
+#[cfg(test)]
+mod tests;
