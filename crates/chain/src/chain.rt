@@ -9,7 +9,7 @@ use crate::check::{sequence_locks_end, Reject, MAX_SIGOPS_COST};
 use crate::coins::{Coin, Coins};
 use crate::network::{height_script, may_repeat, Network};
 use crate::table::Table;
-use crate::work::{add, work_of_bits, Work};
+use crate::work::{add, takes_longer, work_of_bits, Work};
 use base::block::{Block, Header};
 use base::codec::{read_bytes, read_size, write_bytes};
 use base::tx::TxOut;
@@ -40,6 +40,8 @@ const KEPT: u32 = 288;
 const BYTES_FOR_CHANGE: u64 = 80;
 /// A snapshot begins with this. It changes with what follows it.
 const FORMAT: u64 = 0x7261_6274_6300_0002;
+/// So much work has to be on top of a block whose scripts aren't checked, in seconds.
+const TWO_WEEKS: u32 = 14 * 24 * 60 * 60;
 /// How far ahead of the clock a block may be, in seconds.
 const MAX_FUTURE: i64 = 2 * 60 * 60;
 /// How far before its parent the first block with a new difficulty may be (BIP 94).
@@ -853,6 +855,17 @@ impl<D: Disk> Chain<D> {
         }
     }
 
+    /// Whether the scripts of this block may go unchecked, as in Core: it is the block that is assumed valid or before
+    /// it, and the best headers also have it, with enough work in all and more than two weeks of it on top.
+    fn is_assumed_valid(&self, at: usize) -> bool {
+        let (entry, best) = (&self.entries[at], &self.entries[self.leading[self.leading.len() - 1]]);
+        let Some(assumed) = self.network.assumed_valid.and_then(|hash| self.find(&hash)) else { return false };
+        self.leading.get(entry.height as usize) == Some(&at)
+            && self.ancestor(assumed, entry.height) == at
+            && best.work >= self.network.min_work
+            && takes_longer(&entry.work, &best.work, best.header.bits, TWO_WEEKS)
+    }
+
     fn connect_all(&mut self, at: usize, block: &Block, all_spent: &mut Vec<Vec<Coin>>) -> Result<(), Fail> {
         let (height, parent, name) = (self.entries[at].height, self.entries[at].parent, shown(&self.entries[at].hash));
         let ids: Vec<Hash> = block.txs.iter().map(|tx| tx.txid()).collect();
@@ -896,6 +909,9 @@ impl<D: Disk> Chain<D> {
         let made = block.txs[0].outputs.iter().map(|output| output.value).sum::<i64>();
         if made > fees + self.network.subsidy(height) {
             return Err(invalid("bad-cb-amount").into());
+        }
+        if self.is_assumed_valid(at) {
+            return Ok(());
         }
         let spendings: Vec<Spending> = spendings.iter().filter_map(|(tx, spent)| Spending::new(tx, spent)).collect();
         let inputs: Vec<(&Spending, usize)> =

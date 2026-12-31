@@ -18,6 +18,8 @@ build/tree/build/build/node -datadir=FOLDER -connect=127.0.0.1:18444 -port=18555
 
 With `-prune=550` or more, old blocks go once all of them take more MiB than that. With `-txindex=1`, `getrawtransaction` finds every transaction of the chain.
 
+As in Core, scripts and signatures aren't checked up to a block that Core's release names, once the best headers have it with two weeks of work on top. All else is checked. `-assumevalid=0` checks them all, `-assumevalid=HASH` names another block, and regtest has none.
+
 The node takes questions from this computer only, by default on the port of Core's network. Its password is new at each start, in `FOLDER/.cookie`, so Core's own client works too:
 
 ```sh

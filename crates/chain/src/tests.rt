@@ -3,7 +3,7 @@
 use crate::check::{check_witnesses, commitment};
 use crate::signet::is_solved;
 use crate::table::{Table, MOST_FILES};
-use crate::work::{is_enough, work_of};
+use crate::work::{is_enough, takes_longer, work_of};
 use crate::*;
 use base::block::{Block, Header};
 use base::tx::{OutPoint, Tx, TxIn, TxOut, NOWHERE};
@@ -559,6 +559,77 @@ fn seal_header(mut header: Header) -> Header {
 }
 
 /// A chain with the rules of testnet4 but the work of regtest, of so many headers ten minutes apart.
+/// What becomes of a block after 101 others, with so many headers on top of it or, if it says so, of its parent.
+fn judged(block: &Block, on_top: usize, is_beside: bool, change: impl Fn(&mut Network, &[Header])) -> String {
+    let (mut source, _) = grown(REGTEST, 101);
+    let blocks: Vec<Block> = source.best()[1..].iter().map(|at| source.block(*at).unwrap()).collect();
+    let mut headers = vec![block.header];
+    for number in 0..on_top as u32 {
+        let last = if number == 0 && is_beside { blocks[100].header } else { headers[headers.len() - 1] };
+        let next = Header { version: 4, previous: last.hash(), merkle_root: [1; 32], time: last.time + 1, ..last };
+        headers.push(seal_header(next));
+    }
+    let mut network = REGTEST;
+    change(&mut network, &headers);
+    let mut chain = open(network);
+    blocks.iter().for_each(|block| assert_eq!(give(&mut chain, block), GOOD));
+    chain.accept_headers(&headers, DUMPED).unwrap();
+    give(&mut chain, block)
+}
+
+#[test]
+fn only_scripts_of_deep_and_known_blocks_go_unchecked() {
+    let (source, coinbases) = grown(REGTEST, 101);
+    let paying = |value: i64, script: Vec<u8>| {
+        let inputs = vec![TxIn { script, ..spend(&coinbases[1], u32::MAX) }];
+        let tx = Tx { version: 1, inputs, outputs: vec![TxOut { value, script: vec![TRUE] }], lock_time: 0 };
+        child(&source, source.tip(), &[tx])
+    };
+    // OP_RETURN fails.
+    let bad = paying(1, vec![0x6a]);
+    let refused = |found: String| assert!(found.starts_with("block-script-verify-flag-failed"), "{found}");
+    let assume = |place: usize| move |network: &mut Network, headers: &[Header]| network.assumed_valid = Some(headers[place].hash());
+    refused(judged(&bad, 2017, false, |_, _| {}));
+    // Two weeks are 2,016 blocks, and it has to be more.
+    refused(judged(&bad, 2016, false, assume(0)));
+    assert_eq!(judged(&bad, 2017, false, assume(0)), GOOD);
+    assert_eq!(judged(&bad, 2017, false, assume(2017)), GOOD);
+    // An assumed block that is before this one, unknown, or on another branch says nothing of it.
+    refused(judged(&bad, 2017, false, |network, headers| network.assumed_valid = Some(headers[0].previous)));
+    refused(judged(&bad, 2017, false, |network, _| network.assumed_valid = Some([0; 32])));
+    refused(judged(&bad, 2018, true, assume(1)));
+    // The best headers have to have it too, and enough work: 2 for each block, with the first.
+    refused(judged(&bad, 2018, true, assume(0)));
+    let least = |work: u16| move |network: &mut Network, headers: &[Header]| {
+        network.assumed_valid = Some(headers[0].hash());
+        network.min_work[30..].copy_from_slice(&work.to_be_bytes());
+    };
+    assert_eq!(judged(&bad, 2017, false, least(2 * 2120)), GOOD);
+    refused(judged(&bad, 2017, false, least(2 * 2120 + 1)));
+    // All else is checked.
+    assert_eq!(judged(&paying(51 * 100_000_000, Vec::new()), 2017, false, assume(0)), "bad-txns-in-belowout");
+    let mut greedy = child(&source, source.tip(), &[]);
+    greedy.txs[0].outputs[0].value += 1;
+    assert_eq!(judged(&seal(greedy), 2017, false, assume(0)), "bad-cb-amount");
+}
+
+#[test]
+fn time_that_work_takes() {
+    let bits = 0x1d00_ffff;
+    let (one, none) = (work_of_bits(bits), [0; 32]);
+    assert!(takes_longer(&none, &one, bits, 599) && !takes_longer(&none, &one, bits, 600));
+    assert!(takes_longer(&one, &add(&one, &one), bits, 599) && !takes_longer(&one, &one, bits, 0));
+}
+
+#[test]
+fn assumed_blocks_are_those_of_core() {
+    let hashes = [MAIN, TESTNET4, SIGNET].map(|network| shown(&network.assumed_valid.unwrap()));
+    assert_eq!(hashes[0], "00000000000000000000748969ec33043c0e52a763c6dd5193861f559f2c72e3");
+    assert_eq!(hashes[1], "0000000021df65b91665a342e26ceb05e54826ad7d8fcd40316230058fa3b865");
+    assert_eq!(hashes[2], "00000002a5e0ba0498f1e9f4591af0b66b63c654665efe65206fd0ae7bbaf923");
+    assert!(REGTEST.assumed_valid.is_none());
+}
+
 fn headers_only(network: Network, count: usize) -> Chain<Side> {
     let mut chain = open(network);
     let mut headers: Vec<Header> = Vec::new();

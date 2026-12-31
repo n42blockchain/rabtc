@@ -62,6 +62,14 @@ fn complement(number: &Work) -> Work {
     number.map(|byte| !byte)
 }
 
+/// Whether the network takes longer than so many seconds, below 2^24, from this work to that of a later block, at the
+/// rate of that block.
+pub(crate) fn takes_longer(from: &Work, to: &Work, bits: u32, seconds: u32) -> bool {
+    let between = complement(&add(&complement(to), from));
+    // The time is rounded down to whole seconds.
+    scale(&between, 600, 1) >= scale(&work_of_bits(bits), seconds + 1, 1)
+}
+
 /// 2^256 / (target + 1), for a target below 2^255.
 pub(crate) fn work_of(target: &[u8; 32]) -> Work {
     const ONE: Work = {

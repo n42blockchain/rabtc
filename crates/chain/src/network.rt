@@ -4,7 +4,7 @@ use crate::work::{bits_of, scale, target_of, Work};
 use base::address::{self, Prefixes};
 use base::block::{Block, Header};
 use base::tx::{Tx, TxIn, TxOut, NOWHERE};
-use base::unhex;
+use base::{unhex, Hash};
 use script::{flags, push, push_number, OP_CHECKSIG};
 
 const TIMES: &str = "The Times 03/Jan/2009 Chancellor on brink of second bailout for banks";
@@ -20,6 +20,8 @@ pub struct Network {
     pub port: u16,
     /// A chain with less work than this isn't the real one.
     pub min_work: Work,
+    /// Signatures and scripts aren't checked up to this block, once enough work is on top. From Core 32.2.
+    pub assumed_valid: Option<Hash>,
     /// For the check of headers with little work: every how many one is remembered by a bit, and how many wait until
     /// those after them agree. From Core's `headerssync-params.py`.
     pub sync_period: u32,
@@ -60,6 +62,17 @@ const fn work(last: u128) -> Work {
     work
 }
 
+/// A hash as Core's source shows it.
+const fn hash(shown: &str) -> Option<Hash> {
+    let (digits, mut hash, mut at) = (shown.as_bytes(), [0; 32], 0);
+    while at < 64 {
+        let digit = if digits[at] < b'a' { digits[at] - b'0' } else { digits[at] - b'a' + 10 };
+        hash[31 - at / 2] = hash[31 - at / 2] << 4 | digit;
+        at += 1;
+    }
+    Some(hash)
+}
+
 const fn limit(first: [u8; 5], others: u8) -> [u8; 32] {
     let mut limit = [others; 32];
     let mut at = 0;
@@ -76,6 +89,8 @@ pub const MAIN: Network = Network {
     magic: [0xf9, 0xbe, 0xb4, 0xd9],
     port: 8333,
     min_work: work(0x0001_45ec_036a_cc5b_a740_052a_f1a0),
+    // 966,143.
+    assumed_valid: hash("00000000000000000000748969ec33043c0e52a763c6dd5193861f559f2c72e3"),
     sync_period: 649,
     sync_buffer: 15_400,
     easiest: 0x1d00_ffff,
@@ -102,6 +117,8 @@ pub const TESTNET4: Network = Network {
     magic: [0x1c, 0x16, 0x3f, 0x28],
     port: 48_333,
     min_work: work(0x0e34_6a55_8455_ade8_eca9),
+    // 151,604.
+    assumed_valid: hash("0000000021df65b91665a342e26ceb05e54826ad7d8fcd40316230058fa3b865"),
     sync_period: 616,
     sync_buffer: 16_199,
     allows_easy: true,
@@ -118,6 +135,8 @@ pub const SIGNET: Network = Network {
     magic: [0x0a, 0x03, 0xcf, 0x40],
     port: 38_333,
     min_work: work(0x1090_e9dc_1520),
+    // 321,295.
+    assumed_valid: hash("00000002a5e0ba0498f1e9f4591af0b66b63c654665efe65206fd0ae7bbaf923"),
     sync_period: 629,
     sync_buffer: 15_885,
     easiest: 0x1e03_77ae,
@@ -133,6 +152,7 @@ pub const REGTEST: Network = Network {
     magic: [0xfa, 0xbf, 0xb5, 0xda],
     port: 18_444,
     min_work: [0; 32],
+    assumed_valid: None,
     sync_period: 275,
     sync_buffer: 7_017,
     easiest: 0x207f_ffff,

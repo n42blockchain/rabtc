@@ -1,13 +1,13 @@
 #![dialect(Rust)]
 
 //! The node: `node -datadir=FOLDER [-chain=NAME] [-port=NUMBER] [-rpcport=NUMBER] [-prune=MIB]
-//! [-txindex=0|1] [-connect=ADDRESS:PORT]...`, with the names of Core.
+//! [-txindex=0|1] [-assumevalid=HASH|0] [-connect=ADDRESS:PORT]...`, with the names of Core.
 //!
 //! It only calls the addresses that it is told, and takes callers from this computer only. Who may read `.cookie` in
 //! the folder may ask it questions.
 
 use chain::{Chain, Network, MAIN, REGTEST, SIGNET, TESTNET4};
-use base::hex;
+use base::{hex, unhex, Hash};
 use peer::net::{self, Event};
 use peer::Peers;
 use rpc::{answer, call, http, Trouble};
@@ -33,9 +33,16 @@ struct Settings {
     targets: Vec<SocketAddr>,
 }
 
+/// A block's hash as people see it. As in Core, zeros may be left out in front, so 0 is no block.
+fn block_hash(text: &str) -> Option<Hash> {
+    let mut hash = Hash::try_from(unhex(&format!("{text:0>64}"))?).ok()?;
+    hash.reverse();
+    Some(hash)
+}
+
 fn settings(arguments: impl Iterator<Item = String>) -> Result<Settings, String> {
     let (mut folder, mut network, mut port, mut rpc_port) = (None, REGTEST, None, None);
-    let (mut prune, mut has_index, mut targets) = (None, false, Vec::new());
+    let (mut prune, mut has_index, mut assumed, mut targets) = (None, false, None, Vec::new());
     for argument in arguments {
         let wrong = || format!("can't use {argument}");
         let (name, value) = argument.split_once('=').ok_or_else(wrong)?;
@@ -54,6 +61,7 @@ fn settings(arguments: impl Iterator<Item = String>) -> Result<Settings, String>
             "-rpcport" => rpc_port = Some(value.parse().map_err(|_| wrong())?),
             "-prune" => prune = Some(value.parse::<u32>().ok().filter(|size| *size >= LEAST_PRUNE).ok_or_else(wrong)? as u64 * 1024 * 1024),
             "-txindex" if ["0", "1"].contains(&value) => has_index = value == "1",
+            "-assumevalid" => assumed = Some(block_hash(value).ok_or_else(wrong)?),
             "-connect" => targets.push(value.parse().map_err(|_| wrong())?),
             _ => return Err(wrong()),
         }
@@ -61,6 +69,9 @@ fn settings(arguments: impl Iterator<Item = String>) -> Result<Settings, String>
     let folder = folder.ok_or("-datadir is missing")?;
     if prune.is_some() && has_index {
         return Err("Prune mode is incompatible with -txindex.".to_string());
+    }
+    if assumed.is_some() {
+        network.assumed_valid = assumed;
     }
     // In Core it is the one below for each network.
     let rpc_port = rpc_port.unwrap_or(network.port - 1);
