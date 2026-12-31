@@ -8,7 +8,7 @@ use base::block::{Block, Header};
 use base::tx::{OutPoint, Tx, TxIn, TxOut, NOWHERE};
 use base::{hex, sha256d, shown, unhex};
 use script::{push_number, MAX_BLOCK_WEIGHT};
-use store::disk::{Disk, Folder};
+use store::disk::Disk;
 use store::faulty::FaultyDisk;
 use store::log::LogError;
 
@@ -381,4 +381,463 @@ fn power_lost_anywhere_2() {
 #[test]
 fn power_lost_anywhere_3() {
     crashes(3, FaultyDisk::restart_after_power_loss);
+}
+
+/// The time of the first block of regtest.
+const START: i64 = 1_296_688_602;
+const TRUE: u8 = 0x51;
+
+/// A coinbase for this height that pays `value` to anybody.
+fn coinbase(height: u32, value: i64) -> Tx {
+    let mut script = Vec::new();
+    push_number(&mut script, height as i64);
+    script.push(0);
+    pay(vec![TxIn { from: NOWHERE, script, sequence: u32::MAX, witness: Vec::new() }], value)
+}
+
+fn pay(inputs: Vec<TxIn>, value: i64) -> Tx {
+    Tx { version: 2, inputs, outputs: vec![TxOut { value, script: vec![TRUE] }], lock_time: 0 }
+}
+
+fn spend(from: &Tx, sequence: u32) -> TxIn {
+    TxIn { from: OutPoint { txid: from.txid(), index: 0 }, script: Vec::new(), sequence, witness: Vec::new() }
+}
+
+/// Makes the root and the work right.
+fn seal(mut block: Block) -> Block {
+    block.header.merkle_root = block.merkle_root().0;
+    while !is_enough(&block.header.hash(), block.header.bits, &[0xff; 32]) {
+        block.header.nonce += 1;
+    }
+    block
+}
+
+/// A block on top of `parent` with these transactions after the coinbase, a minute later.
+fn child(chain: &Chain<FaultyDisk>, parent: usize, txs: &[Tx]) -> Block {
+    let entry = chain.entry(parent);
+    let mut all = vec![coinbase(entry.height + 1, chain.network().subsidy(entry.height + 1))];
+    all.extend_from_slice(txs);
+    let time = entry.header.time + 60;
+    let bits = chain.next_bits(parent, time);
+    seal(Block { header: Header { version: 4, previous: entry.hash, merkle_root: [0; 32], time, bits, nonce: 0 }, txs: all })
+}
+
+/// Commits to the witnesses with a last output.
+fn commit(mut block: Block) -> Block {
+    block.txs[0].inputs[0].witness = vec![vec![0; 32]];
+    let hash = sha256d(&[block.witness_root(), [0; 32]].concat());
+    let script = [[0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed].as_slice(), &hash].concat();
+    block.txs[0].outputs.push(TxOut { value: 0, script });
+    seal(block)
+}
+
+fn give(chain: &mut Chain<FaultyDisk>, block: &Block) -> String {
+    reason(chain.accept_block(block, true, DUMPED))
+}
+
+const GOOD: &str = "Ok(true)";
+
+/// A chain with this many blocks, whose coinbases it gives by height.
+fn grown(network: Network, count: u32) -> (Chain<FaultyDisk>, Vec<Tx>) {
+    let mut chain = open(network);
+    let mut coinbases = vec![network.genesis().txs[0].clone()];
+    for _ in 0..count {
+        let block = child(&chain, chain.tip(), &[]);
+        assert_eq!(give(&mut chain, &block), GOOD);
+        coinbases.push(block.txs[0].clone());
+    }
+    (chain, coinbases)
+}
+
+#[test]
+fn limits_of_a_header() {
+    let mut chain = open(REGTEST);
+    let first = child(&chain, 0, &[]).header;
+    let at = |time: i64, version: i32| {
+        let header = Header { time: time as u32, version, ..first };
+        seal_header(header)
+    };
+    assert_eq!(reason(chain.accept_headers(&[at(START, 4)], START)), "time-too-old");
+    assert_eq!(chain.accept_headers(&[at(START + 1, 4)], START), Ok(vec![1]));
+    assert_eq!(reason(chain.accept_headers(&[at(START + 7201, 4)], START)), "time-too-new");
+    assert_eq!(chain.accept_headers(&[at(START + 7200, 4)], START), Ok(vec![2]));
+    assert_eq!(chain.accept_headers(&[at(START + 7201, 4)], START + 1), Ok(vec![3]));
+    // With the largest numbers there are, nothing overflows.
+    assert_eq!(reason(chain.accept_headers(&[at(u32::MAX as i64, 4)], 0)), "time-too-new");
+    assert_eq!(chain.accept_headers(&[at(u32::MAX as i64, i32::MAX)], i64::MAX), Ok(vec![4]));
+    assert_eq!(reason(chain.accept_headers(&[at(START + 9, 3)], START)), "bad-version(0x00000003)");
+    assert_eq!(reason(chain.accept_headers(&[at(START + 9, i32::MIN)], START)), "bad-version(0x80000000)");
+    // Each of the three rules begins at its own height.
+    let network = Network { bip34: 2, bip66: 3, bip65: 4, ..REGTEST };
+    let mut chain = open(network);
+    let mut parent = 0;
+    for (height, too_low) in [(1, None), (2, Some(1)), (3, Some(2)), (4, Some(3)), (5, Some(3))] {
+        let header = child(&chain, parent, &[]).header;
+        if let Some(version) = too_low {
+            let bad = seal_header(Header { version, ..header });
+            assert_eq!(reason(chain.accept_headers(&[bad], DUMPED)), format!("bad-version(0x{version:08x})"));
+        }
+        let version = too_low.map_or(i32::MIN, |version| version + 1);
+        parent = chain.accept_headers(&[seal_header(Header { version, ..header })], DUMPED).unwrap()[0];
+        assert_eq!(chain.entry(parent).height, height);
+    }
+    // Of several headers, those before a bad one stay.
+    let good = child(&chain, parent, &[]).header;
+    let bad = Header { previous: good.hash(), time: 1, ..good };
+    assert_eq!(reason(chain.accept_headers(&[good, seal_header(bad)], DUMPED)), "time-too-old");
+    assert_eq!(chain.find(&good.hash()), Some(parent + 1));
+}
+
+fn seal_header(mut header: Header) -> Header {
+    while !is_enough(&header.hash(), header.bits, &[0xff; 32]) {
+        header.nonce += 1;
+    }
+    header
+}
+
+/// A chain with the rules of testnet4 but the work of regtest, of so many headers ten minutes apart.
+fn headers_only(network: Network, count: usize) -> Chain<FaultyDisk> {
+    let mut chain = open(network);
+    let mut headers: Vec<Header> = Vec::new();
+    let mut previous = chain.entry(0).header;
+    for _ in 0..count {
+        let time = previous.time + 600;
+        previous = seal_header(Header { version: 4, previous: previous.hash(), merkle_root: [0; 32], time, ..previous });
+        headers.push(previous);
+    }
+    chain.accept_headers(&headers, DUMPED).unwrap();
+    chain
+}
+
+#[test]
+fn rules_of_testnet4() {
+    let network = Network { bip94: true, ..REGTEST };
+    let mut chain = headers_only(network, 143);
+    let last = chain.entry(143).header;
+    for (time, expected) in [(last.time - 601, "time-timewarp-attack"), (last.time - 600, "Ok([144])")] {
+        let header = Header { previous: last.hash(), time, ..last };
+        assert_eq!(reason(chain.accept_headers(&[seal_header(header)], DUMPED)), expected);
+    }
+    // Only there, and only with this rule.
+    let mut chain = headers_only(network, 142);
+    let last = chain.entry(142).header;
+    let early = Header { previous: last.hash(), time: last.time - 601, ..last };
+    assert_eq!(chain.accept_headers(&[seal_header(early)], DUMPED), Ok(vec![143]));
+    let mut chain = headers_only(REGTEST, 143);
+    let last = chain.entry(143).header;
+    let early = Header { previous: last.hash(), time: last.time - 601, ..last };
+    assert_eq!(chain.accept_headers(&[seal_header(early)], DUMPED), Ok(vec![144]));
+}
+
+#[test]
+fn easy_blocks() {
+    // The headers of testnet4 up to its first change of difficulty.
+    let bytes = read("testnet4.headers");
+    let headers: Vec<Header> = bytes.chunks(80).map(|bytes| Header::read(&mut prim::Reader::new(bytes)).unwrap()).collect();
+    let mut chain = open(TESTNET4);
+    chain.accept_headers(&headers, DUMPED).unwrap();
+    let easy = TESTNET4.easiest;
+    let hard = |at: &usize| headers[*at].bits != easy && (at + 1) % 2016 != 0;
+    let at = (2016..headers.len()).find(hard).unwrap();
+    let time = headers[at].time;
+    assert_eq!(chain.next_bits(at, time + 1200), headers[at].bits);
+    assert_eq!(chain.next_bits(at, time + 1201), easy);
+    // After an easy one, the last other bits count again.
+    let after = (at..headers.len() - 1).find(|at| headers[*at].bits == easy && headers[at - 1].bits != easy);
+    if let Some(after) = after {
+        assert_eq!(chain.next_bits(after, headers[after].time + 1), headers[after - 1].bits);
+    }
+    let strict = Network { allows_easy: false, ..TESTNET4 };
+    let mut chain = open(strict);
+    chain.accept_headers(&headers[..5], DUMPED).unwrap();
+    assert_eq!(chain.next_bits(4, u32::MAX), easy);
+}
+
+#[test]
+fn values_of_a_block() {
+    let (mut chain, coinbases) = grown(REGTEST, 100);
+    let whole = coinbases[1].outputs[0].value;
+    // The coinbase of block 1 is ripe at 101 and that of block 2 at 102.
+    let early = child(&chain, chain.tip(), &[pay(vec![spend(&coinbases[2], 0)], whole)]);
+    assert_eq!(give(&mut chain, &early), "bad-txns-premature-spend-of-coinbase");
+    assert_eq!(give(&mut chain, &early), "duplicate-invalid");
+    let too_much = child(&chain, chain.tip(), &[pay(vec![spend(&coinbases[1], 0)], whole + 1)]);
+    assert_eq!(give(&mut chain, &too_much), "bad-txns-in-belowout");
+    for (more, expected) in [(1001, "bad-cb-amount"), (1000, GOOD)] {
+        let mut block = child(&chain, chain.tip(), &[pay(vec![spend(&coinbases[1], 0)], whole - 1000)]);
+        block.txs[0].outputs[0].value += more;
+        assert_eq!(give(&mut chain, &seal(block)), expected);
+    }
+    // The halving at 150.
+    let (mut chain, _) = grown(REGTEST, 149);
+    for (value, expected) in [(25 * COIN + 1, "bad-cb-amount"), (25 * COIN, GOOD)] {
+        let mut block = child(&chain, chain.tip(), &[]);
+        block.txs[0].outputs[0].value = value;
+        assert_eq!(give(&mut chain, &seal(block)), expected);
+    }
+}
+
+#[test]
+fn sums_of_coins() {
+    let coin = |value, is_coinbase| Coin { output: TxOut { value, script: Vec::new() }, height: 5, is_coinbase };
+    let max = 21_000_000 * COIN;
+    let tx = pay(Vec::new(), 7);
+    assert_eq!(check_inputs(&tx, &[coin(7, false)], 5), Ok(0));
+    assert_eq!(check_inputs(&tx, &[coin(6, false)], 5), Err("bad-txns-in-belowout"));
+    assert_eq!(check_inputs(&tx, &[coin(max - 1, false), coin(1, false)], 5), Ok(max - 7));
+    for values in [vec![max, 1], vec![max + 1], vec![-1], vec![i64::MAX], vec![i64::MIN], vec![max, i64::MAX]] {
+        let spent: Vec<Coin> = values.into_iter().map(|value| coin(value, false)).collect();
+        assert_eq!(check_inputs(&tx, &spent, 5), Err("bad-txns-inputvalues-outofrange"));
+    }
+    assert_eq!(check_inputs(&tx, &[coin(7, true)], 104), Err("bad-txns-premature-spend-of-coinbase"));
+    assert_eq!(check_inputs(&tx, &[coin(7, true)], 105), Ok(0));
+    assert_eq!(check_inputs(&tx, &[coin(7, true)], 0), Err("bad-txns-premature-spend-of-coinbase"));
+}
+
+#[test]
+fn locks() {
+    // Absolute ones: a height, or a time.
+    let mut tx = pay(vec![spend(&coinbase(1, 1), 0)], 1);
+    for (lock_time, height, time, expected) in [
+        (0, 0, 0, true),
+        (10, 10, 1 << 40, false),
+        (10, 11, 0, true),
+        (499_999_999, 499_999_999, 1 << 40, false),
+        (500_000_000, u32::MAX, 500_000_000, false),
+        (500_000_000, 0, 500_000_001, true),
+        (u32::MAX, u32::MAX, u32::MAX as i64, false),
+    ] {
+        tx.lock_time = lock_time;
+        assert_eq!(is_final(&tx, height, time), expected, "{lock_time}");
+    }
+    tx.inputs[0].sequence = u32::MAX;
+    assert!(is_final(&tx, 0, 0));
+
+    // Relative ones.
+    let coin = Coin { output: TxOut { value: 1, script: Vec::new() }, height: 50, is_coinbase: false };
+    let ends = |version: u32, sequence: u32| {
+        let tx = Tx { version, inputs: vec![spend(&coinbase(1, 1), sequence)], outputs: Vec::new(), lock_time: 0 };
+        sequence_locks_end(&tx, &[coin.clone()], |height| {
+            assert_eq!(height, 50);
+            1000
+        })
+    };
+    assert_eq!(ends(2, 7), (56, -1));
+    assert_eq!(ends(u32::MAX, 7), (56, -1));
+    assert_eq!(ends(1, 7), (-1, -1));
+    assert_eq!(ends(2, 0), (49, -1));
+    assert_eq!(ends(2, 0x0040_0007), (-1, 1000 + 7 * 512 - 1));
+    assert_eq!(ends(2, 0x8000_0007), (-1, -1));
+    assert_eq!(ends(2, 0x7fbf_ffff), (50 + 0xffff - 1, -1));
+}
+
+#[test]
+fn locks_in_blocks() {
+    let (mut chain, coinbases) = grown(Network { csv: 105, ..REGTEST }, 103);
+    let whole = coinbases[1].outputs[0].value;
+    // Without BIP 68, the relative lock of a coin that is 103 blocks old doesn't count.
+    let block = child(&chain, chain.tip(), &[pay(vec![spend(&coinbases[1], 104)], whole)]);
+    assert_eq!(give(&mut chain, &block), GOOD);
+    // It is 103 blocks old at 105 as well.
+    for (sequence, expected) in [(104, "bad-txns-nonfinal"), (103, GOOD)] {
+        let block = child(&chain, chain.tip(), &[pay(vec![spend(&coinbases[2], sequence)], whole)]);
+        assert_eq!(give(&mut chain, &block), expected);
+    }
+    // The median time before block 3 is that of block 1, and before 106 that of block 100.
+    let passed = (100 - 1) * 60 / 512;
+    for (count, expected) in [(passed + 1, "bad-txns-nonfinal"), (passed, GOOD)] {
+        let block = child(&chain, chain.tip(), &[pay(vec![spend(&coinbases[3], 1 << 22 | count)], whole)]);
+        assert_eq!(give(&mut chain, &block), expected);
+    }
+    // An absolute lock counts up to the median time too, but before BIP 113 up to the time of the block.
+    let median = chain.median_time(chain.tip()) as u32;
+    for (lock_time, expected) in [(median, "bad-txns-nonfinal"), (median - 1, GOOD), (108, "bad-txns-nonfinal"), (107, GOOD)] {
+        let height = chain.best().len();
+        let mut tx = pay(vec![spend(&coinbases[height - 103], 0)], whole);
+        tx.lock_time = lock_time;
+        let block = child(&chain, chain.tip(), &[tx]);
+        assert_eq!(give(&mut chain, &block), expected, "{lock_time}");
+    }
+    let (mut chain, coinbases) = grown(Network { csv: 500, ..REGTEST }, 100);
+    let time = chain.entry(chain.tip()).header.time + 60;
+    for (lock_time, expected) in [(time, "bad-txns-nonfinal"), (time - 1, GOOD)] {
+        let mut tx = pay(vec![spend(&coinbases[1], 0)], whole);
+        tx.lock_time = lock_time;
+        let block = child(&chain, chain.tip(), &[tx]);
+        assert_eq!(give(&mut chain, &block), expected);
+    }
+}
+
+#[test]
+fn witnesses_of_a_block() {
+    let (mut chain, coinbases) = grown(Network { segwit: 102, ..REGTEST }, 100);
+    let whole = coinbases[1].outputs[0].value;
+    let with = |chain: &Chain<FaultyDisk>, from: &Tx| {
+        let mut tx = pay(vec![spend(from, 0)], whole);
+        tx.outputs[0].script = [[0x00, 0x20].as_slice(), &base::sha256d(b"")].concat();
+        tx.inputs[0].witness = vec![vec![1]];
+        child(chain, chain.tip(), &[tx])
+    };
+    // Before segwit there may be none, and a commitment means nothing.
+    let block = commit(with(&chain, &coinbases[1]));
+    assert_eq!(give(&mut chain, &block), "unexpected-witness");
+    let mut block = block;
+    block.txs[0].inputs[0].witness.clear();
+    block.txs[1].inputs[0].witness.clear();
+    assert_eq!(give(&mut chain, &block), GOOD);
+
+    let plain = child(&chain, chain.tip(), &[]);
+    let good = commit(plain.clone());
+    let refused = |chain: &mut Chain<FaultyDisk>, change: &dyn Fn(&mut Block), expected: &str| {
+        let mut block = good.clone();
+        change(&mut block);
+        assert_eq!(give(chain, &block), expected);
+    };
+    refused(&mut chain, &|block| block.txs[0].inputs[0].witness[0][5] = 1, "bad-witness-merkle-match");
+    refused(&mut chain, &|block| block.txs[0].inputs[0].witness[0].push(0), "bad-witness-nonce-size");
+    refused(&mut chain, &|block| block.txs[0].inputs[0].witness.push(vec![0; 32]), "bad-witness-nonce-size");
+    refused(&mut chain, &|block| block.txs[0].inputs[0].witness.clear(), "bad-witness-nonce-size");
+    // None of these copies stands in the way of the good one, as the id is the same.
+    assert_eq!(give(&mut chain, &good), GOOD);
+    let block = with(&chain, &coinbases[2]);
+    assert_eq!(give(&mut chain, &block), "unexpected-witness");
+    // The last commitment counts, and one byte less makes it none.
+    let mut block = commit(child(&chain, chain.tip(), &[]));
+    block.txs[0].outputs.push(TxOut { value: 0, script: [[0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed].as_slice(), &[7; 32]].concat() });
+    assert_eq!(give(&mut chain, &seal(block.clone())), "bad-witness-merkle-match");
+    block.txs[0].outputs[2].script.pop();
+    assert_eq!(give(&mut chain, &seal(block)), GOOD);
+}
+
+#[test]
+fn weight_of_a_block() {
+    let mut chain = open(REGTEST);
+    let size_with = |script: usize, witness: usize| {
+        let mut block = child(&chain, 0, &[]);
+        block.txs[0].outputs[0].script = vec![0x6a; script];
+        let mut tx = pay(vec![spend(&coinbase(1, 1), 0)], 1);
+        tx.inputs[0].witness = vec![vec![0; witness]];
+        block.txs.push(tx);
+        commit(block)
+    };
+    // A script byte weighs four, and a byte of a witness one.
+    let base = size_with(900_000, 300_000).weight();
+    let witness = 300_000 + MAX_BLOCK_WEIGHT - base;
+    let blocks: Vec<Block> = [witness + 1, witness].into_iter().map(|witness| size_with(900_000, witness)).collect();
+    assert_eq!(blocks[1].weight(), MAX_BLOCK_WEIGHT);
+    assert_eq!(blocks[1].weight(), blocks[1].stripped_size() * 3 + blocks[1].encode().len());
+    assert_eq!(give(&mut chain, &blocks[0]), "bad-blk-weight");
+    // This one gets as far as its coins, which don't exist.
+    assert_eq!(give(&mut chain, &blocks[1]), "bad-txns-inputs-missingorspent");
+}
+
+#[test]
+fn blocks_out_of_order() {
+    let (source, _) = grown(REGTEST, 8);
+    let blocks: Vec<Block> = source.best()[1..].iter().map(|at| source.block(*at).unwrap()).collect();
+    let headers: Vec<Header> = blocks.iter().map(|block| block.header).collect();
+    let disk = FaultyDisk::new(1);
+    let mut chain = Chain::open(disk.clone(), REGTEST, 700).unwrap();
+    assert_eq!(give(&mut chain, &blocks[3]), "prev-blk-not-found");
+    chain.accept_headers(&headers, DUMPED).unwrap();
+    for at in [7, 3, 1, 2, 5] {
+        assert_eq!(give(&mut chain, &blocks[at]), GOOD);
+        assert_eq!(chain.tip(), 0);
+        assert_eq!(give(&mut chain, &blocks[at]), "Ok(false)");
+        // What waits survives, in the log and in a snapshot.
+        drop(chain);
+        chain = Chain::open(disk.clone(), REGTEST, 700).unwrap();
+    }
+    assert_eq!(give(&mut chain, &blocks[0]), GOOD);
+    assert_eq!(chain.best().len(), 5);
+    assert_eq!(give(&mut chain, &blocks[4]), GOOD);
+    assert_eq!(chain.best().len(), 7);
+    assert_eq!(give(&mut chain, &blocks[6]), GOOD);
+    assert!(state(&chain) == state(&source));
+}
+
+#[test]
+fn blocks_that_nobody_asked_for() {
+    let (mut source, _) = grown(REGTEST, 290);
+    let blocks: Vec<Block> = source.best()[1..].iter().map(|at| source.block(*at).unwrap()).collect();
+    let headers: Vec<Header> = blocks.iter().map(|block| block.header).collect();
+    let mut chain = open(REGTEST);
+    chain.accept_headers(&headers, DUMPED).unwrap();
+    // 288 blocks ahead of the tip is near enough.
+    assert_eq!(chain.accept_block(&blocks[288], false, DUMPED), Ok(false));
+    assert_eq!(chain.accept_block(&blocks[287], false, DUMPED), Ok(true));
+    // Less work than the tip has is no use, but as much is.
+    let old = child(&source, 288, &[]);
+    let side = |mut block: Block| {
+        block.header.time += 1;
+        seal(block)
+    };
+    assert_eq!(source.accept_block(&side(old), false, DUMPED), Ok(false));
+    let equal = side(child(&source, 289, &[]));
+    assert_eq!(source.accept_block(&equal, false, DUMPED), Ok(true));
+    assert_eq!(source.tip(), 290);
+}
+
+#[test]
+fn a_bad_block_spoils_what_follows_it() {
+    let (mut chain, _) = grown(REGTEST, 3);
+    let mut bad = child(&chain, 1, &[]);
+    bad.txs[0].outputs[0].value += 1;
+    let bad = seal(bad);
+    assert_eq!(give(&mut chain, &bad), GOOD);
+    // It isn't checked before its chain is the best.
+    let at = chain.find(&bad.header.hash()).unwrap();
+    let next = child(&chain, at, &[]);
+    assert_eq!(give(&mut chain, &next), GOOD);
+    let next_at = chain.find(&next.header.hash()).unwrap();
+    let last = child(&chain, next_at, &[]);
+    assert_eq!(give(&mut chain, &last), "bad-cb-amount");
+    assert_eq!(chain.tip(), 3);
+    for block in [&bad, &next, &last] {
+        assert_eq!(give(&mut chain, block), "duplicate-invalid");
+    }
+    let after = child(&chain, chain.find(&last.header.hash()).unwrap(), &[]);
+    assert_eq!(give(&mut chain, &after), "bad-prevblk");
+}
+
+#[test]
+fn many_spent_coins() {
+    // 500 coins of nearly 10,000 bytes each, which is more than a record holds.
+    let (mut chain, coinbases) = grown(REGTEST, 105);
+    let piece = [[0x4d, 0x08, 0x02].as_slice(), &[0; 520], &[0x75]].concat();
+    let script = [piece.repeat(19), vec![TRUE]].concat();
+    let mut inputs = Vec::new();
+    for height in 1..=5 {
+        let mut many = pay(vec![spend(&coinbases[height], 0)], 0);
+        many.outputs = vec![TxOut { value: 0, script: script.clone() }; 100];
+        let txid = many.txid();
+        let block = child(&chain, chain.tip(), &[many]);
+        assert_eq!(give(&mut chain, &block), GOOD);
+        for index in 0..100 {
+            inputs.push(TxIn { from: OutPoint { txid, index }, script: Vec::new(), sequence: 0, witness: Vec::new() });
+        }
+    }
+    let before = chain.coins().len();
+    let block = child(&chain, chain.tip(), &[pay(inputs, 0)]);
+    assert_eq!(give(&mut chain, &block), GOOD);
+    assert_eq!(chain.coins().len(), before - 500 + 2);
+    // A better chain on the side brings them back.
+    let mut side = child(&chain, chain.find(&block.header.previous).unwrap(), &[]);
+    side.header.time += 1;
+    let side = seal(side);
+    assert_eq!(give(&mut chain, &side), GOOD);
+    let next = child(&chain, chain.find(&side.header.hash()).unwrap(), &[]);
+    assert_eq!(give(&mut chain, &next), GOOD);
+    assert_eq!(chain.coins().len(), before + 2);
+    assert!(chain.coins().iter().filter(|(_, coin)| coin.output.script == script).count() == 500);
+}
+
+#[test]
+fn another_network() {
+    let disk = FaultyDisk::new(1);
+    drop(Chain::open(disk.clone(), REGTEST, 1).unwrap());
+    assert!(matches!(Chain::open(disk, SIGNET, 1), Err(LogError::Corrupt(_))));
+    let disk = FaultyDisk::new(1);
+    drop(Chain::open(disk.clone(), REGTEST, 1 << 20).unwrap());
+    assert!(matches!(Chain::open(disk, SIGNET, 1 << 20), Err(LogError::Corrupt(_))));
 }
