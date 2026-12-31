@@ -1,0 +1,68 @@
+#![dialect(Rust)]
+
+//! The node: `node -datadir=FOLDER [-chain=NAME] [-port=NUMBER] [-connect=ADDRESS:PORT]...`, with the names of Core.
+//!
+//! It only calls the addresses that it is told, and takes callers from this computer only.
+
+use chain::{Chain, Network, MAIN, REGTEST, SIGNET, TESTNET4};
+use peer::{net, Peers};
+use std::io::Read;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use store::disk::{DiskError, Folder};
+
+/// A snapshot of the coins follows so many bytes of the log.
+const SNAPSHOT_EVERY: u64 = 256 << 20;
+
+struct Settings {
+    folder: String,
+    network: Network,
+    port: u16,
+    targets: Vec<SocketAddr>,
+}
+
+fn settings(arguments: impl Iterator<Item = String>) -> Result<Settings, String> {
+    let (mut folder, mut network, mut port, mut targets) = (None, REGTEST, None, Vec::new());
+    for argument in arguments {
+        let wrong = || format!("can't use {argument}");
+        let (name, value) = argument.split_once('=').ok_or_else(wrong)?;
+        match name {
+            "-datadir" => folder = Some(value.to_string()),
+            "-chain" => {
+                network = match value {
+                    "main" => MAIN,
+                    "testnet4" => TESTNET4,
+                    "signet" => SIGNET,
+                    "regtest" => REGTEST,
+                    _ => return Err(wrong()),
+                }
+            }
+            "-port" => port = Some(value.parse().map_err(|_| wrong())?),
+            "-connect" => targets.push(value.parse().map_err(|_| wrong())?),
+            _ => return Err(wrong()),
+        }
+    }
+    Ok(Settings { folder: folder.ok_or("-datadir is missing")?, network, port: port.unwrap_or(network.port), targets })
+}
+
+fn run() -> Result<(), String> {
+    let settings = settings(std::env::args().skip(1))?;
+    match Folder::create(&settings.folder) {
+        Ok(()) | Err(DiskError::Exists) => {}
+        Err(error) => return Err(format!("{}: {error:?}", settings.folder)),
+    }
+    let folder = Folder::open(&settings.folder).map_err(|error| format!("{}: {error:?}", settings.folder))?;
+    let chain = Chain::open(folder, settings.network, SNAPSHOT_EVERY).map_err(|error| format!("{error:?}"))?;
+    let mut seed = [0; 32];
+    std::fs::File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut seed)).map_err(|error| error.to_string())?;
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, settings.port));
+    let listener = TcpListener::bind(address).map_err(|error| format!("{address}: {error}"))?;
+    let error = net::run(Peers::new(chain, seed), Some(listener), &settings.targets);
+    Err(format!("the disk failed: {error:?}"))
+}
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("error: {error}");
+        std::process::exit(1);
+    }
+}
