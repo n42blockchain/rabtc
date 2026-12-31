@@ -558,7 +558,6 @@ fn seal_header(mut header: Header) -> Header {
     header
 }
 
-/// A chain with the rules of testnet4 but the work of regtest, of so many headers ten minutes apart.
 /// What becomes of a block after 101 others, with so many headers on top of it or, if it says so, of its parent.
 fn judged(block: &Block, on_top: usize, is_beside: bool, change: impl Fn(&mut Network, &[Header])) -> String {
     let (mut source, _) = grown(REGTEST, 101);
@@ -630,6 +629,7 @@ fn assumed_blocks_are_those_of_core() {
     assert!(REGTEST.assumed_valid.is_none());
 }
 
+/// A chain with the rules of testnet4 but the work of regtest, of so many headers ten minutes apart.
 fn headers_only(network: Network, count: usize) -> Chain<Side> {
     let mut chain = open(network);
     let mut headers: Vec<Header> = Vec::new();
