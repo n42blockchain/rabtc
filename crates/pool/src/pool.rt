@@ -297,6 +297,10 @@ impl Pool {
         self.spenders.contains_key(output)
     }
 
+    pub fn spender(&self, output: &OutPoint) -> Option<&Entry> {
+        self.get(self.spenders.get(output)?)
+    }
+
     /// Those of its parents that are here.
     pub fn parents(&self, tx: &Tx) -> Vec<Hash> {
         let ids: BTreeSet<Hash> = tx.inputs.iter().map(|input| input.from.txid).collect();
