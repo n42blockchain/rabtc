@@ -156,6 +156,16 @@ impl Pool {
         self.chunks.values().flatten()
     }
 
+    /// Puts these ids in the same order, without those that aren't here.
+    pub fn sort(&self, ids: &mut Vec<Hash>) {
+        ids.retain(|id| self.entries.contains_key(id));
+        ids.sort_by_cached_key(|id| {
+            let place = self.entries[id].place;
+            (place, self.chunks[&place].iter().position(|other| other == id))
+        });
+        ids.dedup();
+    }
+
     /// Those of its parents that are here.
     pub fn parents(&self, tx: &Tx) -> Vec<Hash> {
         let ids: BTreeSet<Hash> = tx.inputs.iter().map(|input| input.from.txid).collect();
