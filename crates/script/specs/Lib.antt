@@ -1,0 +1,10 @@
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use List, [], pos, ℤ, ⊤, ◌*◌, ◌+ℤ◌, ◌∷◌, ◌≤ℤ◌
+from Rattle.base.types use tx-TxOut
+
+-- `CheckTransaction` of Core: each output, and the sum up to each, is from 0 to 21 million coins.
+abbrev pub amounts_fit : ℤ → List tx-TxOut → Type 0
+amounts_fit _ [] = ⊤
+amounts_fit before (output ∷ rest) =
+  (pos 0 ≤ℤ output.value) × (output.value ≤ℤ pos (21000000 * 100000000)) ×
+  (before +ℤ output.value ≤ℤ pos (21000000 * 100000000)) × amounts_fit (before +ℤ output.value) rest

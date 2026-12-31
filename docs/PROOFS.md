@@ -11,8 +11,9 @@ no use after free and no data race. That is what Rattle's Rust dialect proves wi
 
 - `Network::subsidy`: what a block may make is that of Core's `GetBlockSubsidy` for each height and each interval, and never more
   than 50 coins. An interval of 0 would panic, and no network has one.
+- `check_transaction`: in what passes, each output and the sum up to each is from 0 to 21 million coins, as `CheckTransaction` asks.
 
-**Not proved**: that anything is correct, but for the contracts below, and that the code doesn't panic, end or run for ever. The
+**Not proved**: that anything is correct, but for the contracts above, and that the code doesn't panic, end or run for ever. The
 tests and the runs beside Core speak for that.
 
 **Trusted**: what [Rattle's threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) lists.

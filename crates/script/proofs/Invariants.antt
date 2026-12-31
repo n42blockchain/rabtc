@@ -1,0 +1,11 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use pos
+from Rattle.script.crate.given use check-check_transaction-given
+from Rattle.script.specs use amounts_fit
+
+abbrev pub check-check_transaction {𝓁} : check-check_transaction-given {𝓁, _}
+check-check_transaction = record {
+  loop-output = λ now. amounts_fit now.total now.output-iterator → amounts_fit (pos 0) now.tx.now.outputs;
+}

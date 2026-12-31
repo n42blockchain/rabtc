@@ -11,7 +11,9 @@ pub const MAX_BLOCK_WEIGHT: usize = 4_000_000;
 pub const MAX_MONEY: i64 = 21_000_000 * 100_000_000;
 
 /// The checks that need nothing but the transaction. The error is Core's name for it.
-pub fn check_transaction(tx: &Tx) -> Result<(), &'static str> {
+pub fn check_transaction(tx: &Tx) -> Result<(), &'static str>
+    ensures amounts { result ≡ Ok tt → specs.amounts_fit (pos 0) tx.now.outputs }
+{
     if tx.inputs.is_empty() {
         return Err("bad-txns-vin-empty");
     }
