@@ -3,3 +3,4 @@ prim lib
 crypto lib
 secp lib crypto
 base lib prim crypto secp
+script lib prim crypto secp base

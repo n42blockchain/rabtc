@@ -1,0 +1,536 @@
+//! The machine that runs a script.
+
+use crate::code::*;
+use crate::{flags, Error, Input, Leaf};
+use base::key::{has_low_s, verify_ecdsa, verify_schnorr};
+use base::{hash160, sha256d, Hash};
+use crypto::{ripemd160, sha1, sha256};
+
+pub(crate) const MAX_ELEMENT: usize = 520;
+pub(crate) const MAX_STACK: usize = 1000;
+const MAX_SCRIPT: usize = 10_000;
+const MAX_OPS: usize = 201;
+/// From here on, a lock time is one of the clock and not a height.
+const FIRST_TIME: i64 = 500_000_000;
+const SEQUENCE_DISABLED: u32 = 1 << 31;
+const SEQUENCE_IS_TIME: u32 = 1 << 22;
+const SEQUENCE_VALUE: u32 = 0xffff;
+/// What each signature takes from the weight that a tapscript has (BIP 342).
+const SIGNATURE_WEIGHT: i64 = 50;
+
+pub(crate) type Stack = Vec<Vec<u8>>;
+
+/// The rules that a script runs under. Taproot without a leaf is a signature for the output's own key, which runs none.
+pub(crate) enum Version {
+    Base,
+    V0,
+    Taproot { annex: Option<Hash>, leaf: Option<Hash>, weight_left: i64 },
+}
+
+pub(crate) struct Machine<'a, 'b> {
+    pub(crate) input: &'b mut Input<'a>,
+    rules: u32,
+    version: Version,
+    /// The number of the last OP_CODESEPARATOR that ran, among all operations.
+    separator: u32,
+}
+
+pub(crate) fn is_true(element: &[u8]) -> bool {
+    match element.split_last() {
+        Some((last, others)) => *last & 0x7f != 0 || others.iter().any(|byte| *byte != 0),
+        None => false,
+    }
+}
+
+fn from_bool(value: bool) -> Vec<u8> {
+    if value { vec![1] } else { Vec::new() }
+}
+
+/// Little-endian, with the sign in the highest bit.
+fn from_number(value: i64) -> Vec<u8> {
+    let mut bytes = value.unsigned_abs().to_le_bytes().to_vec();
+    while bytes.last() == Some(&0) {
+        bytes.pop();
+    }
+    if bytes.last().is_some_and(|last| last & 0x80 != 0) {
+        bytes.push(0);
+    }
+    if let (true, Some(last)) = (value < 0, bytes.last_mut()) {
+        *last |= 0x80;
+    }
+    bytes
+}
+
+/// `longest` is at most 5, so that no sum or difference of two numbers can overflow.
+fn to_number(bytes: &[u8], is_minimal: bool, longest: usize) -> Result<i64, Error> {
+    if bytes.len() > longest {
+        return Err(Error::ScriptNum);
+    }
+    let Some((last, others)) = bytes.split_last() else { return Ok(0) };
+    if is_minimal && last & 0x7f == 0 && others.last().is_none_or(|byte| byte & 0x80 == 0) {
+        return Err(Error::ScriptNum);
+    }
+    let size = others.iter().rev().fold((last & 0x7f) as i64, |number, byte| number << 8 | *byte as i64);
+    Ok(if last & 0x80 != 0 { -size } else { size })
+}
+
+fn need(stack: &Stack, count: usize) -> Result<(), Error> {
+    if stack.len() < count { Err(Error::InvalidStackOperation) } else { Ok(()) }
+}
+
+fn pop(stack: &mut Stack) -> Result<Vec<u8>, Error> {
+    stack.pop().ok_or(Error::InvalidStackOperation)
+}
+
+/// The top one if `depth` is 1.
+fn peek(stack: &Stack, depth: usize) -> Result<&Vec<u8>, Error> {
+    stack.len().checked_sub(depth).and_then(|at| stack.get(at)).ok_or(Error::InvalidStackOperation)
+}
+
+fn is_minimal_push(op: u8, data: &[u8]) -> bool {
+    match data {
+        [] => op == 0,
+        [1..=16 | 0x81] => false,
+        _ if data.len() <= 75 => op as usize == data.len(),
+        _ if data.len() <= 255 => op == OP_PUSHDATA1,
+        _ => op == OP_PUSHDATA2,
+    }
+}
+
+/// The form of BIP 66, with the byte for the kind of hash.
+fn is_strict_der(signature: &[u8]) -> bool {
+    let is_positive = |number: &[u8]| match number {
+        [] => false,
+        [0, second, ..] => second & 0x80 != 0,
+        [first, ..] => first & 0x80 == 0,
+    };
+    let size = signature.len();
+    let [0x30, whole, 2, r_size, rest @ ..] = signature else { return false };
+    let Some((r, [2, s_size, s @ .., _])) = rest.split_at_checked(*r_size as usize) else { return false };
+    (9..=73).contains(&size)
+        && *whole as usize == size - 3
+        && *s_size as usize == s.len()
+        && is_positive(r)
+        && is_positive(s)
+}
+
+impl<'a, 'b> Machine<'a, 'b> {
+    pub(crate) fn new(input: &'b mut Input<'a>, rules: u32, version: Version) -> Machine<'a, 'b> {
+        Machine { input, rules, version, separator: u32::MAX }
+    }
+
+    fn has(&self, flag: u32) -> bool {
+        self.rules & flag != 0
+    }
+
+    fn number(&self, bytes: &[u8]) -> Result<i64, Error> {
+        to_number(bytes, self.has(flags::MINIMALDATA), 4)
+    }
+
+    pub(crate) fn run(&mut self, stack: &mut Stack, script: &[u8]) -> Result<(), Error> {
+        let is_base = matches!(self.version, Version::Base);
+        let is_v0 = matches!(self.version, Version::V0);
+        let is_tapscript = !is_base && !is_v0;
+        if !is_tapscript && script.len() > MAX_SCRIPT {
+            return Err(Error::ScriptSize);
+        }
+        // `code` is what signatures sign: all after the last OP_CODESEPARATOR.
+        let (mut rest, mut code) = (script, script);
+        let mut other = Stack::new();
+        // How many OP_IF are open, and the first of them whose branch doesn't run. Others inside can't change that.
+        let (mut depth, mut skipped_from) = (0usize, None);
+        let (mut ops, mut position) = (0, 0u32);
+        self.separator = u32::MAX;
+        while !rest.is_empty() {
+            let runs = skipped_from.is_none();
+            let (op, data) = next_op(&mut rest).ok_or(Error::BadOpcode)?;
+            if data.len() > MAX_ELEMENT {
+                return Err(Error::PushSize);
+            }
+            if !is_tapscript && op > OP_16 {
+                ops += 1;
+                if ops > MAX_OPS {
+                    return Err(Error::OpCount);
+                }
+            }
+            if matches!(op, OP_CAT..=OP_RIGHT | OP_INVERT..=OP_XOR | OP_2MUL | OP_2DIV | OP_MUL..=OP_RSHIFT) {
+                return Err(Error::DisabledOpcode);
+            }
+            if op == OP_CODESEPARATOR && is_base && self.has(flags::CONST_SCRIPTCODE) {
+                return Err(Error::OpCodeSeparator);
+            }
+            match op {
+                _ if !runs && !(OP_IF..=OP_ENDIF).contains(&op) => {}
+                0..=OP_PUSHDATA4 => {
+                    if self.has(flags::MINIMALDATA) && !is_minimal_push(op, data) {
+                        return Err(Error::MinimalData);
+                    }
+                    stack.push(data.to_vec());
+                }
+                OP_1NEGATE | 0x51..=OP_16 => stack.push(from_number(op as i64 - 0x50)),
+                OP_NOP => {}
+                OP_CHECKLOCKTIMEVERIFY if self.has(flags::CHECKLOCKTIMEVERIFY) => {
+                    self.check_lock_time(peek(stack, 1)?)?;
+                }
+                OP_CHECKSEQUENCEVERIFY if self.has(flags::CHECKSEQUENCEVERIFY) => {
+                    self.check_sequence(peek(stack, 1)?)?;
+                }
+                OP_CHECKLOCKTIMEVERIFY | OP_CHECKSEQUENCEVERIFY => {}
+                OP_NOP1 | OP_NOP4..=OP_NOP10 => {
+                    if self.has(flags::DISCOURAGE_UPGRADABLE_NOPS) {
+                        return Err(Error::DiscourageUpgradableNops);
+                    }
+                }
+                OP_IF | OP_NOTIF => {
+                    if runs {
+                        let value = pop(stack)?;
+                        let is_minimal = matches!(value.as_slice(), [] | [1]);
+                        if is_tapscript && !is_minimal {
+                            return Err(Error::TapscriptMinimalIf);
+                        }
+                        if is_v0 && self.has(flags::MINIMALIF) && !is_minimal {
+                            return Err(Error::MinimalIf);
+                        }
+                        if is_true(&value) == (op == OP_NOTIF) {
+                            skipped_from = Some(depth);
+                        }
+                    }
+                    depth += 1;
+                }
+                OP_ELSE | OP_ENDIF => {
+                    let last = depth.checked_sub(1).ok_or(Error::UnbalancedConditional)?;
+                    if skipped_from == Some(last) {
+                        skipped_from = None;
+                    } else if op == OP_ELSE && runs {
+                        skipped_from = Some(last);
+                    }
+                    if op == OP_ENDIF {
+                        depth = last;
+                    }
+                }
+                OP_VERIFY => {
+                    if !is_true(&pop(stack)?) {
+                        return Err(Error::Verify);
+                    }
+                }
+                OP_RETURN => return Err(Error::OpReturn),
+                OP_TOALTSTACK => other.push(pop(stack)?),
+                OP_FROMALTSTACK => stack.push(other.pop().ok_or(Error::InvalidAltstackOperation)?),
+                OP_2DROP => {
+                    need(stack, 2)?;
+                    stack.truncate(stack.len() - 2);
+                }
+                OP_2DUP | OP_3DUP => {
+                    let count = if op == OP_2DUP { 2 } else { 3 };
+                    need(stack, count)?;
+                    stack.extend_from_within(stack.len() - count..);
+                }
+                OP_2OVER => {
+                    need(stack, 4)?;
+                    let end = stack.len();
+                    stack.extend_from_within(end - 4..end - 2);
+                }
+                OP_2ROT | OP_2SWAP => {
+                    let count = if op == OP_2ROT { 6 } else { 4 };
+                    need(stack, count)?;
+                    let from = stack.len() - count;
+                    stack[from..].rotate_left(2);
+                }
+                OP_IFDUP => {
+                    let top = peek(stack, 1)?;
+                    if is_true(top) {
+                        stack.push(top.clone());
+                    }
+                }
+                OP_DEPTH => stack.push(from_number(stack.len() as i64)),
+                OP_DROP => drop(pop(stack)?),
+                OP_DUP => stack.push(peek(stack, 1)?.clone()),
+                OP_OVER => stack.push(peek(stack, 2)?.clone()),
+                OP_NIP => {
+                    need(stack, 2)?;
+                    stack.swap_remove(stack.len() - 2);
+                }
+                OP_PICK | OP_ROLL => {
+                    need(stack, 2)?;
+                    let depth = self.number(&pop(stack)?)?;
+                    let Some(at) = usize::try_from(depth).ok().and_then(|depth| stack.len().checked_sub(depth + 1))
+                    else {
+                        return Err(Error::InvalidStackOperation);
+                    };
+                    let element = if op == OP_ROLL { stack.remove(at) } else { stack[at].clone() };
+                    stack.push(element);
+                }
+                OP_ROT | OP_SWAP => {
+                    let count = if op == OP_ROT { 3 } else { 2 };
+                    need(stack, count)?;
+                    let from = stack.len() - count;
+                    stack[from..].rotate_left(1);
+                }
+                OP_TUCK => {
+                    need(stack, 2)?;
+                    stack.insert(stack.len() - 2, stack[stack.len() - 1].clone());
+                }
+                OP_SIZE => stack.push(from_number(peek(stack, 1)?.len() as i64)),
+                OP_EQUAL | OP_EQUALVERIFY => {
+                    need(stack, 2)?;
+                    let is_equal = pop(stack)? == pop(stack)?;
+                    finish(stack, is_equal, op == OP_EQUALVERIFY, Error::EqualVerify)?;
+                }
+                OP_1ADD | OP_1SUB | OP_NEGATE | OP_ABS | OP_NOT | OP_0NOTEQUAL => {
+                    let a = self.number(&pop(stack)?)?;
+                    stack.push(from_number(match op {
+                        OP_1ADD => a + 1,
+                        OP_1SUB => a - 1,
+                        OP_NEGATE => -a,
+                        OP_ABS => a.abs(),
+                        OP_NOT => (a == 0) as i64,
+                        _ => (a != 0) as i64,
+                    }));
+                }
+                OP_ADD | OP_SUB | OP_BOOLAND..=OP_MAX => {
+                    need(stack, 2)?;
+                    let b = self.number(&pop(stack)?)?;
+                    let a = self.number(&pop(stack)?)?;
+                    let result = match op {
+                        OP_ADD => a + b,
+                        OP_SUB => a - b,
+                        OP_BOOLAND => (a != 0 && b != 0) as i64,
+                        OP_BOOLOR => (a != 0 || b != 0) as i64,
+                        OP_NUMEQUAL | OP_NUMEQUALVERIFY => (a == b) as i64,
+                        OP_NUMNOTEQUAL => (a != b) as i64,
+                        OP_LESSTHAN => (a < b) as i64,
+                        OP_GREATERTHAN => (a > b) as i64,
+                        OP_LESSTHANOREQUAL => (a <= b) as i64,
+                        OP_GREATERTHANOREQUAL => (a >= b) as i64,
+                        OP_MIN => a.min(b),
+                        _ => a.max(b),
+                    };
+                    if op != OP_NUMEQUALVERIFY {
+                        stack.push(from_number(result));
+                    } else if result == 0 {
+                        return Err(Error::NumEqualVerify);
+                    }
+                }
+                OP_WITHIN => {
+                    need(stack, 3)?;
+                    let end = self.number(&pop(stack)?)?;
+                    let start = self.number(&pop(stack)?)?;
+                    let value = self.number(&pop(stack)?)?;
+                    stack.push(from_bool((start..end).contains(&value)));
+                }
+                OP_RIPEMD160 | OP_SHA1 | OP_SHA256 | OP_HASH160 | OP_HASH256 => {
+                    let element = pop(stack)?;
+                    stack.push(match op {
+                        OP_RIPEMD160 => ripemd160(&element).to_vec(),
+                        OP_SHA1 => sha1(&element).to_vec(),
+                        OP_SHA256 => sha256(&element).to_vec(),
+                        OP_HASH160 => hash160(&element).to_vec(),
+                        _ => sha256d(&element).to_vec(),
+                    });
+                }
+                OP_CODESEPARATOR => {
+                    code = rest;
+                    self.separator = position;
+                }
+                OP_CHECKSIG | OP_CHECKSIGVERIFY => {
+                    need(stack, 2)?;
+                    let key = pop(stack)?;
+                    let signature = pop(stack)?;
+                    let is_good = self.check_signature(&signature, &key, code)?;
+                    finish(stack, is_good, op == OP_CHECKSIGVERIFY, Error::CheckSigVerify)?;
+                }
+                OP_CHECKSIGADD if is_tapscript => {
+                    need(stack, 3)?;
+                    let key = pop(stack)?;
+                    let number = self.number(&pop(stack)?)?;
+                    let signature = pop(stack)?;
+                    let is_good = self.check_signature(&signature, &key, code)?;
+                    stack.push(from_number(number + is_good as i64));
+                }
+                OP_CHECKMULTISIG | OP_CHECKMULTISIGVERIFY => {
+                    if is_tapscript {
+                        return Err(Error::TapscriptCheckMultisig);
+                    }
+                    let keys = self.pop_many(stack, MAX_KEYS, Error::PubkeyCount, &mut ops)?;
+                    let signatures = self.pop_many(stack, keys.len(), Error::SigCount, &mut 0)?;
+                    // One more than needed, by a mistake in the first version.
+                    let dummy = pop(stack)?;
+                    let is_good = self.check_many(&signatures, &keys, code)?;
+                    if self.has(flags::NULLDUMMY) && !dummy.is_empty() {
+                        return Err(Error::SigNullDummy);
+                    }
+                    finish(stack, is_good, op == OP_CHECKMULTISIGVERIFY, Error::CheckMultisigVerify)?;
+                }
+                _ => return Err(Error::BadOpcode),
+            }
+            if stack.len() + other.len() > MAX_STACK {
+                return Err(Error::StackSize);
+            }
+            position += 1;
+        }
+        if depth > 0 { Err(Error::UnbalancedConditional) } else { Ok(()) }
+    }
+
+    /// A number on the top, and as many elements below it, which `ops` counts too.
+    fn pop_many(&self, stack: &mut Stack, most: usize, too_many: Error, ops: &mut usize) -> Result<Stack, Error> {
+        let count = self.number(&pop(stack)?)?;
+        let count = usize::try_from(count).ok().filter(|count| *count <= most).ok_or(too_many)?;
+        *ops += count;
+        if *ops > MAX_OPS {
+            return Err(Error::OpCount);
+        }
+        need(stack, count)?;
+        Ok(stack.split_off(stack.len() - count))
+    }
+
+    /// Whether the signature is good. The errors are for what fails the whole script.
+    fn check_signature(&mut self, signature: &[u8], key: &[u8], code: &[u8]) -> Result<bool, Error> {
+        if let Version::Taproot { weight_left, .. } = &mut self.version {
+            if !signature.is_empty() {
+                *weight_left -= SIGNATURE_WEIGHT;
+                if *weight_left < 0 {
+                    return Err(Error::TapscriptValidationWeight);
+                }
+            }
+            match key.len() {
+                0 => return Err(Error::TapscriptEmptyPubkey),
+                32 if !signature.is_empty() => self.check_schnorr(signature, key)?,
+                32 => {}
+                _ if self.has(flags::DISCOURAGE_UPGRADABLE_PUBKEYTYPE) => {
+                    return Err(Error::DiscourageUpgradablePubkeyType);
+                }
+                _ => {}
+            }
+            return Ok(!signature.is_empty());
+        }
+        let code = self.code_without(code, &[signature])?;
+        let is_good = self.check_ecdsa(signature, key, &code)?;
+        if !is_good && self.has(flags::NULLFAIL) && !signature.is_empty() {
+            return Err(Error::NullFail);
+        }
+        Ok(is_good)
+    }
+
+    /// Whether each signature is one of a key, in the same order. Both are taken from the end, and which of them are
+    /// looked at is part of the rules, as a bad form of one fails the script.
+    fn check_many(&mut self, signatures: &[Vec<u8>], keys: &[Vec<u8>], code: &[u8]) -> Result<bool, Error> {
+        let in_turn: Vec<&[u8]> = signatures.iter().rev().map(|signature| signature.as_slice()).collect();
+        let code = self.code_without(code, &in_turn)?;
+        let (mut signatures_left, mut keys_left) = (signatures.len(), keys.len());
+        while signatures_left > 0 && signatures_left <= keys_left {
+            if self.check_ecdsa(&signatures[signatures_left - 1], &keys[keys_left - 1], &code)? {
+                signatures_left -= 1;
+            }
+            keys_left -= 1;
+        }
+        let is_good = signatures_left == 0;
+        if !is_good && self.has(flags::NULLFAIL) && signatures.iter().any(|signature| !signature.is_empty()) {
+            return Err(Error::NullFail);
+        }
+        Ok(is_good)
+    }
+
+    /// What signatures sign had them taken out before BIP 143, although none can sign itself.
+    fn code_without(&self, code: &[u8], signatures: &[&[u8]]) -> Result<Vec<u8>, Error> {
+        let mut code = code.to_vec();
+        if matches!(self.version, Version::Base) {
+            for signature in signatures {
+                let mut pushed = Vec::new();
+                push(&mut pushed, signature);
+                if let Some(kept) = without(&code, &pushed) {
+                    if self.has(flags::CONST_SCRIPTCODE) {
+                        return Err(Error::SigFindAndDelete);
+                    }
+                    code = kept;
+                }
+            }
+        }
+        Ok(code)
+    }
+
+    fn check_ecdsa(&mut self, signature: &[u8], key: &[u8], code: &[u8]) -> Result<bool, Error> {
+        let is_v0 = matches!(self.version, Version::V0);
+        let last = signature.split_last();
+        if let Some((kind, bytes)) = last {
+            if self.has(flags::DERSIG | flags::LOW_S | flags::STRICTENC) && !is_strict_der(signature) {
+                return Err(Error::SigDer);
+            }
+            if self.has(flags::LOW_S) && !has_low_s(bytes) {
+                return Err(Error::SigHighS);
+            }
+            if self.has(flags::STRICTENC) && !(1..=3).contains(&(kind & 0x7f)) {
+                return Err(Error::SigHashtype);
+            }
+        }
+        let is_compressed = key.len() == 33 && matches!(key[0], 2 | 3);
+        if self.has(flags::STRICTENC) && !is_compressed && !(key.len() == 65 && key[0] == 4) {
+            return Err(Error::PubkeyType);
+        }
+        if self.has(flags::WITNESS_PUBKEYTYPE) && is_v0 && !is_compressed {
+            return Err(Error::WitnessPubkeyType);
+        }
+        let Some((kind, bytes)) = last else { return Ok(false) };
+        let hash = self.input.ecdsa_hash(code, *kind as u32, is_v0);
+        Ok(verify_ecdsa(key, &hash, bytes))
+    }
+
+    /// `key` has 32 bytes.
+    pub(crate) fn check_schnorr(&mut self, signature: &[u8], key: &[u8]) -> Result<(), Error> {
+        let (bytes, kind) = match signature.split_at_checked(64) {
+            Some((bytes, [])) => (bytes, 0),
+            Some((_, [0])) => return Err(Error::SchnorrSigHashtype),
+            Some((bytes, [kind])) => (bytes, *kind),
+            _ => return Err(Error::SchnorrSigSize),
+        };
+        let Version::Taproot { annex, leaf, .. } = &self.version else { return Err(Error::SchnorrSig) };
+        let leaf = leaf.map(|hash| Leaf { hash, separator: self.separator });
+        let hash =
+            self.input.taproot_hash(kind, annex.as_ref(), leaf.as_ref()).ok_or(Error::SchnorrSigHashtype)?;
+        let (Ok(key), Ok(bytes)) = (key.try_into(), bytes.try_into()) else { return Err(Error::SchnorrSig) };
+        if verify_schnorr(key, &hash, bytes) { Ok(()) } else { Err(Error::SchnorrSig) }
+    }
+
+    /// BIP 65.
+    fn check_lock_time(&self, element: &[u8]) -> Result<(), Error> {
+        let wanted = to_number(element, self.has(flags::MINIMALDATA), 5)?;
+        if wanted < 0 {
+            return Err(Error::NegativeLocktime);
+        }
+        let tx = self.input.spending.tx;
+        let actual = tx.lock_time as i64;
+        let is_met = (actual < FIRST_TIME) == (wanted < FIRST_TIME)
+            && wanted <= actual
+            && tx.inputs[self.input.index].sequence != u32::MAX;
+        if is_met { Ok(()) } else { Err(Error::UnsatisfiedLocktime) }
+    }
+
+    /// BIP 112.
+    fn check_sequence(&self, element: &[u8]) -> Result<(), Error> {
+        let wanted = to_number(element, self.has(flags::MINIMALDATA), 5)?;
+        if wanted < 0 {
+            return Err(Error::NegativeLocktime);
+        }
+        // Only the lower half means anything, although the number may have 39 bits.
+        let wanted = wanted as u32;
+        if wanted & SEQUENCE_DISABLED != 0 {
+            return Ok(());
+        }
+        let tx = self.input.spending.tx;
+        let actual = tx.inputs[self.input.index].sequence;
+        let is_met = tx.version >= 2
+            && actual & SEQUENCE_DISABLED == 0
+            && actual & SEQUENCE_IS_TIME == wanted & SEQUENCE_IS_TIME
+            && wanted & SEQUENCE_VALUE <= actual & SEQUENCE_VALUE;
+        if is_met { Ok(()) } else { Err(Error::UnsatisfiedLocktime) }
+    }
+}
+
+/// Pushes the verdict, or fails for a bad one if the operation is of the sort that verifies.
+fn finish(stack: &mut Stack, is_good: bool, verifies: bool, error: Error) -> Result<(), Error> {
+    if !verifies {
+        stack.push(from_bool(is_good));
+    } else if !is_good {
+        return Err(error);
+    }
+    Ok(())
+}

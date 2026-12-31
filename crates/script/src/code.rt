@@ -1,0 +1,127 @@
+//! The bytes of a script: its operations, and what can be told without running it.
+
+macro_rules! opcodes {
+    ($($name:ident = $value:literal,)*) => {
+        $(pub(crate) const $name: u8 = $value;)*
+
+        /// Core's name. Those that only push bytes or a small number have none, apart from `OP_16`.
+        pub fn opcode_name(op: u8) -> Option<&'static str> {
+            match op {
+                $($value => Some(stringify!($name)),)*
+                _ => None,
+            }
+        }
+    };
+}
+
+opcodes! {
+    OP_PUSHDATA1 = 0x4c, OP_PUSHDATA2 = 0x4d, OP_PUSHDATA4 = 0x4e, OP_1NEGATE = 0x4f, OP_RESERVED = 0x50,
+    OP_16 = 0x60, OP_NOP = 0x61, OP_VER = 0x62, OP_IF = 0x63, OP_NOTIF = 0x64, OP_VERIF = 0x65, OP_VERNOTIF = 0x66,
+    OP_ELSE = 0x67, OP_ENDIF = 0x68, OP_VERIFY = 0x69, OP_RETURN = 0x6a, OP_TOALTSTACK = 0x6b, OP_FROMALTSTACK = 0x6c,
+    OP_2DROP = 0x6d, OP_2DUP = 0x6e, OP_3DUP = 0x6f, OP_2OVER = 0x70, OP_2ROT = 0x71, OP_2SWAP = 0x72,
+    OP_IFDUP = 0x73, OP_DEPTH = 0x74, OP_DROP = 0x75, OP_DUP = 0x76, OP_NIP = 0x77, OP_OVER = 0x78, OP_PICK = 0x79,
+    OP_ROLL = 0x7a, OP_ROT = 0x7b, OP_SWAP = 0x7c, OP_TUCK = 0x7d, OP_CAT = 0x7e, OP_SUBSTR = 0x7f, OP_LEFT = 0x80,
+    OP_RIGHT = 0x81, OP_SIZE = 0x82, OP_INVERT = 0x83, OP_AND = 0x84, OP_OR = 0x85, OP_XOR = 0x86, OP_EQUAL = 0x87,
+    OP_EQUALVERIFY = 0x88, OP_RESERVED1 = 0x89, OP_RESERVED2 = 0x8a, OP_1ADD = 0x8b, OP_1SUB = 0x8c, OP_2MUL = 0x8d,
+    OP_2DIV = 0x8e, OP_NEGATE = 0x8f, OP_ABS = 0x90, OP_NOT = 0x91, OP_0NOTEQUAL = 0x92, OP_ADD = 0x93, OP_SUB = 0x94,
+    OP_MUL = 0x95, OP_DIV = 0x96, OP_MOD = 0x97, OP_LSHIFT = 0x98, OP_RSHIFT = 0x99, OP_BOOLAND = 0x9a,
+    OP_BOOLOR = 0x9b, OP_NUMEQUAL = 0x9c, OP_NUMEQUALVERIFY = 0x9d, OP_NUMNOTEQUAL = 0x9e, OP_LESSTHAN = 0x9f,
+    OP_GREATERTHAN = 0xa0, OP_LESSTHANOREQUAL = 0xa1, OP_GREATERTHANOREQUAL = 0xa2, OP_MIN = 0xa3, OP_MAX = 0xa4,
+    OP_WITHIN = 0xa5, OP_RIPEMD160 = 0xa6, OP_SHA1 = 0xa7, OP_SHA256 = 0xa8, OP_HASH160 = 0xa9, OP_HASH256 = 0xaa,
+    OP_CODESEPARATOR = 0xab, OP_CHECKSIG = 0xac, OP_CHECKSIGVERIFY = 0xad, OP_CHECKMULTISIG = 0xae,
+    OP_CHECKMULTISIGVERIFY = 0xaf, OP_NOP1 = 0xb0, OP_CHECKLOCKTIMEVERIFY = 0xb1, OP_CHECKSEQUENCEVERIFY = 0xb2,
+    OP_NOP4 = 0xb3, OP_NOP5 = 0xb4, OP_NOP6 = 0xb5, OP_NOP7 = 0xb6, OP_NOP8 = 0xb7, OP_NOP9 = 0xb8, OP_NOP10 = 0xb9,
+    OP_CHECKSIGADD = 0xba,
+}
+
+pub(crate) const MAX_KEYS: usize = 20;
+
+/// Takes the next operation from the front, with the bytes that it pushes. `None` if the script ends in the middle of
+/// it, or before it.
+pub(crate) fn next_op<'a>(rest: &mut &'a [u8]) -> Option<(u8, &'a [u8])> {
+    let (op, after) = rest.split_first()?;
+    let of_size = match *op {
+        OP_PUSHDATA1 => 1,
+        OP_PUSHDATA2 => 2,
+        OP_PUSHDATA4 => 4,
+        _ => 0,
+    };
+    let (size, after) = after.split_at_checked(of_size)?;
+    let size = match *op {
+        op if op < OP_PUSHDATA1 => op as usize,
+        _ => size.iter().rev().fold(0, |size, byte| size << 8 | *byte as usize),
+    };
+    let (data, after) = after.split_at_checked(size)?;
+    *rest = after;
+    Some((*op, data))
+}
+
+/// Appends the operation that pushes these bytes, as Core writes it: by their number alone, so that one byte is never
+/// pushed by an operation for a small number.
+pub fn push(script: &mut Vec<u8>, data: &[u8]) {
+    let size = (data.len() as u32).to_le_bytes();
+    match data.len() {
+        0..=75 => script.push(size[0]),
+        76..=0xff => script.extend([OP_PUSHDATA1, size[0]]),
+        0x100..=0xffff => script.extend([OP_PUSHDATA2, size[0], size[1]]),
+        _ => {
+            script.push(OP_PUSHDATA4);
+            script.extend(size);
+        }
+    }
+    script.extend_from_slice(data);
+}
+
+/// The bytes that the last operation pushes, if all operations push something. An operation for a small number counts
+/// as one, but its bytes as none. This is what BIP 16 takes for a script before running anything.
+pub(crate) fn last_push(script: &[u8]) -> Option<&[u8]> {
+    let (mut rest, mut last) = (script, &[][..]);
+    while !rest.is_empty() {
+        let (op, data) = next_op(&mut rest)?;
+        if op > OP_16 {
+            return None;
+        }
+        last = data;
+    }
+    Some(last)
+}
+
+pub(crate) fn is_p2sh(script: &[u8]) -> bool {
+    script.len() == 23 && script[..2] == [OP_HASH160, 20] && script[22] == OP_EQUAL
+}
+
+/// How many signatures the script may check. If `is_exact`, a number of keys that stands before an operation for many
+/// signatures counts, and not the most that there may be.
+pub fn count_sigops(script: &[u8], is_exact: bool) -> usize {
+    let (mut rest, mut last, mut count) = (script, 0, 0);
+    while let Some((op, _)) = next_op(&mut rest) {
+        count += match op {
+            OP_CHECKSIG | OP_CHECKSIGVERIFY => 1,
+            OP_CHECKMULTISIG | OP_CHECKMULTISIGVERIFY if is_exact && (0x51..=OP_16).contains(&last) => {
+                last as usize - 0x50
+            }
+            OP_CHECKMULTISIG | OP_CHECKMULTISIGVERIFY => MAX_KEYS,
+            _ => 0,
+        };
+        last = op;
+    }
+    count
+}
+
+/// Removes these bytes wherever they stand at the start of an operation, also again and again, as the first version of
+/// Bitcoin did. `None` if they stand nowhere. There has to be at least one.
+pub(crate) fn without(script: &[u8], what: &[u8]) -> Option<Vec<u8>> {
+    let (mut rest, mut kept) = (script, Vec::new());
+    loop {
+        while let Some(after) = rest.strip_prefix(what) {
+            rest = after;
+        }
+        let start = rest;
+        if next_op(&mut rest).is_none() {
+            kept.extend_from_slice(start);
+            break;
+        }
+        kept.extend_from_slice(&start[..start.len() - rest.len()]);
+    }
+    if kept.len() == script.len() { None } else { Some(kept) }
+}

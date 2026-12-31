@@ -1,0 +1,72 @@
+//! What can be told of a transaction without the chain.
+
+use crate::code::{count_sigops, is_p2sh, last_push};
+use crate::flags;
+use base::address::witness_program;
+use base::tx::{Tx, TxOut, NOWHERE};
+use std::collections::BTreeSet;
+
+pub const MAX_BLOCK_WEIGHT: usize = 4_000_000;
+/// In satoshis.
+pub const MAX_MONEY: i64 = 21_000_000 * 100_000_000;
+
+/// The checks that need nothing but the transaction. The error is Core's name for it.
+pub fn check_transaction(tx: &Tx) -> Result<(), &'static str> {
+    if tx.inputs.is_empty() {
+        return Err("bad-txns-vin-empty");
+    }
+    if tx.outputs.is_empty() {
+        return Err("bad-txns-vout-empty");
+    }
+    if tx.encode_without_witness().len() * 4 > MAX_BLOCK_WEIGHT {
+        return Err("bad-txns-oversize");
+    }
+    let mut total = 0;
+    for output in &tx.outputs {
+        if output.value < 0 {
+            return Err("bad-txns-vout-negative");
+        }
+        if output.value > MAX_MONEY {
+            return Err("bad-txns-vout-toolarge");
+        }
+        total += output.value;
+        if total > MAX_MONEY {
+            return Err("bad-txns-txouttotal-toolarge");
+        }
+    }
+    let mut seen = BTreeSet::new();
+    if !tx.inputs.iter().all(|input| seen.insert(input.from)) {
+        return Err("bad-txns-inputs-duplicate");
+    }
+    if tx.is_coinbase() {
+        if !(2..=100).contains(&tx.inputs[0].script.len()) {
+            return Err("bad-cb-length");
+        }
+    } else if seen.contains(&NOWHERE) {
+        return Err("bad-txns-prevout-null");
+    }
+    Ok(())
+}
+
+/// What the transaction adds to the limit of signatures in a block, where each outside a witness counts for four
+/// (BIP 141). `spent` has the output for each input, and nothing for a coinbase.
+pub fn sigop_cost(tx: &Tx, spent: &[TxOut], rules: u32) -> usize {
+    let scripts = tx.inputs.iter().map(|input| &input.script).chain(tx.outputs.iter().map(|output| &output.script));
+    let mut cost = scripts.map(|script| count_sigops(script, false) * 4).sum();
+    for (input, output) in tx.inputs.iter().zip(spent) {
+        let inner = if is_p2sh(&output.script) { last_push(&input.script) } else { None };
+        if rules & flags::P2SH != 0 {
+            cost += inner.map_or(0, |script| count_sigops(script, true) * 4);
+        }
+        if rules & flags::WITNESS != 0 {
+            cost += match witness_program(inner.unwrap_or(&output.script)) {
+                Some((0, program)) if program.len() == 20 => 1,
+                Some((0, program)) if program.len() == 32 => {
+                    input.witness.last().map_or(0, |script| count_sigops(script, true))
+                }
+                _ => 0,
+            };
+        }
+    }
+    cost
+}

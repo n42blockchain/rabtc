@@ -1,0 +1,576 @@
+//! The vectors are in testdata/, whose README says where each file is from. Tests run in the folder above it.
+
+use crate::code::{without, OP_CODESEPARATOR};
+use crate::run::is_true;
+use crate::{check_transaction, count_sigops, flags, opcode_name, push, sigop_cost, verify};
+use crate::{Error, Input, Spending, MAX_MONEY};
+use base::codec::write_bytes;
+use base::json::{parse, Json};
+use base::key::tweak;
+use base::tx::{OutPoint, Tx, TxIn, TxOut, NOWHERE};
+use base::{hash160, hex, shown, tagged, unhex};
+use crypto::sha256;
+use prim::Writer;
+use std::collections::HashMap;
+
+const FLAGS: [(&str, u32); 21] = [
+    ("P2SH", flags::P2SH),
+    ("STRICTENC", flags::STRICTENC),
+    ("DERSIG", flags::DERSIG),
+    ("LOW_S", flags::LOW_S),
+    ("NULLDUMMY", flags::NULLDUMMY),
+    ("SIGPUSHONLY", flags::SIGPUSHONLY),
+    ("MINIMALDATA", flags::MINIMALDATA),
+    ("DISCOURAGE_UPGRADABLE_NOPS", flags::DISCOURAGE_UPGRADABLE_NOPS),
+    ("CLEANSTACK", flags::CLEANSTACK),
+    ("CHECKLOCKTIMEVERIFY", flags::CHECKLOCKTIMEVERIFY),
+    ("CHECKSEQUENCEVERIFY", flags::CHECKSEQUENCEVERIFY),
+    ("WITNESS", flags::WITNESS),
+    ("DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM", flags::DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM),
+    ("MINIMALIF", flags::MINIMALIF),
+    ("NULLFAIL", flags::NULLFAIL),
+    ("WITNESS_PUBKEYTYPE", flags::WITNESS_PUBKEYTYPE),
+    ("CONST_SCRIPTCODE", flags::CONST_SCRIPTCODE),
+    ("TAPROOT", flags::TAPROOT),
+    ("DISCOURAGE_UPGRADABLE_TAPROOT_VERSION", flags::DISCOURAGE_UPGRADABLE_TAPROOT_VERSION),
+    ("DISCOURAGE_OP_SUCCESS", flags::DISCOURAGE_OP_SUCCESS),
+    ("DISCOURAGE_UPGRADABLE_PUBKEYTYPE", flags::DISCOURAGE_UPGRADABLE_PUBKEYTYPE),
+];
+const ALL: u32 = (1 << 21) - 1;
+
+fn vectors(name: &str) -> Vec<Json> {
+    let text = std::fs::read_to_string(format!("testdata/{name}")).unwrap();
+    parse(&text).unwrap().list().unwrap().to_vec()
+}
+
+fn text(value: &Json) -> &str {
+    value.text().unwrap()
+}
+
+/// With their number in front.
+fn sized(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Writer::new();
+    write_bytes(&mut out, bytes);
+    out.finish()
+}
+
+fn member<'a>(value: &'a Json, path: &[&str]) -> &'a Json {
+    path.iter().fold(value, |value, name| value.get(name).unwrap())
+}
+
+fn read_flags(names: &str) -> u32 {
+    let names = names.split(',').filter(|name| !name.is_empty() && *name != "NONE");
+    names.map(|name| FLAGS.iter().find(|(known, _)| *known == name).unwrap().1).sum()
+}
+
+/// Core's `ParseScript`.
+fn script(source: &str) -> Vec<u8> {
+    let mut script = Vec::new();
+    for word in source.split_whitespace() {
+        if let Ok(number) = word.parse::<i64>() {
+            match number {
+                0 => script.push(0),
+                -1 | 1..=16 => script.push((number + 0x50) as u8),
+                _ => {
+                    let mut bytes = number.unsigned_abs().to_le_bytes().to_vec();
+                    while bytes.last() == Some(&0) {
+                        bytes.pop();
+                    }
+                    if bytes[bytes.len() - 1] & 0x80 != 0 {
+                        bytes.push(0);
+                    }
+                    if number < 0 {
+                        *bytes.last_mut().unwrap() |= 0x80;
+                    }
+                    push(&mut script, &bytes);
+                }
+            }
+        } else if let Some(bytes) = word.strip_prefix("0x") {
+            script.extend(unhex(bytes).unwrap());
+        } else if let Some(quoted) = word.strip_prefix('\'') {
+            push(&mut script, quoted.strip_suffix('\'').unwrap().as_bytes());
+        } else {
+            let is_it = |op: &u8| {
+                (*op == 0x50 || *op > 0x60)
+                    && opcode_name(*op).is_some_and(|name| name == word || &name[3..] == word)
+            };
+            script.push((0..=0xba).find(is_it).unwrap_or_else(|| panic!("{word}")));
+        }
+    }
+    script
+}
+
+/// Core's `BuildCreditingTransaction` and `BuildSpendingTransaction`.
+fn spend(input_script: Vec<u8>, output: TxOut, witness: Vec<Vec<u8>>, rules: u32) -> Result<(), Error> {
+    let one = |from: OutPoint, script: Vec<u8>, witness, output: TxOut| Tx {
+        version: 1,
+        inputs: vec![TxIn { from, script, sequence: u32::MAX, witness }],
+        outputs: vec![output],
+        lock_time: 0,
+    };
+    let credit = one(NOWHERE, vec![0, 0], Vec::new(), output.clone());
+    let change = TxOut { value: output.value, script: Vec::new() };
+    let tx = one(OutPoint { txid: credit.txid(), index: 0 }, input_script, witness, change);
+    run(&tx, &[output], 0, rules)
+}
+
+fn run(tx: &Tx, spent: &[TxOut], index: usize, rules: u32) -> Result<(), Error> {
+    verify(&mut Input::new(&Spending::new(tx, spent).unwrap(), index).unwrap(), rules)
+}
+
+#[test]
+fn script_tests() {
+    // The x of the key 1, which Core's test takes for the inner one.
+    let inner = unhex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798").unwrap();
+    let mut count = 0;
+    for row in &vectors("script_tests.json") {
+        let mut row = row.list().unwrap();
+        let (mut witness, mut value, mut key) = (Vec::<Vec<u8>>::new(), 0, None);
+        if let Some(Json::List(list)) = row.first() {
+            let (amount, elements) = list.split_last().unwrap();
+            let Json::Number(amount) = amount else { panic!() };
+            value = (amount.parse::<f64>().unwrap() * 1e8).round() as i64;
+            for element in elements {
+                let element = text(element);
+                if let Some(source) = element.strip_prefix("#SCRIPT#") {
+                    witness.push(script(source));
+                } else if element == "#CONTROLBLOCK#" {
+                    let mut leaf = sized(witness.last().unwrap());
+                    leaf.insert(0, 0xc0);
+                    let root = tagged("TapLeaf", &[&leaf]);
+                    let (output, is_odd) = tweak(inner.as_slice().try_into().unwrap(), Some(&root)).unwrap();
+                    witness.push([&[0xc0 | is_odd as u8], inner.as_slice()].concat());
+                    key = Some(output);
+                } else {
+                    witness.push(unhex(element).unwrap());
+                }
+            }
+            row = &row[1..];
+        }
+        if row.len() < 4 {
+            assert_eq!(row.len(), 1);
+            continue;
+        }
+        let output = match text(&row[1]) {
+            "0x51 0x20 #TAPROOTOUTPUT#" => [&[0x51, 0x20], key.unwrap().as_slice()].concat(),
+            source => script(source),
+        };
+        let mut rules = read_flags(text(&row[2]));
+        if rules & flags::CLEANSTACK != 0 {
+            rules |= flags::P2SH | flags::WITNESS;
+        }
+        let found = match spend(script(text(&row[0])), TxOut { value, script: output }, witness, rules) {
+            Ok(()) => "OK".to_string(),
+            Err(error) => format!("{error:?}").to_uppercase(),
+        };
+        assert_eq!(found, text(&row[3]).replace('_', ""), "{row:?}");
+        count += 1;
+    }
+    assert_eq!(count, 1237);
+}
+
+fn trim(mut rules: u32) -> u32 {
+    if rules & flags::P2SH == 0 {
+        rules &= !flags::WITNESS;
+    }
+    if rules & flags::WITNESS == 0 { rules & !flags::CLEANSTACK } else { rules }
+}
+
+fn fill(mut rules: u32) -> u32 {
+    if rules & flags::CLEANSTACK != 0 {
+        rules |= flags::WITNESS;
+    }
+    if rules & flags::WITNESS != 0 { rules | flags::P2SH } else { rules }
+}
+
+/// The transactions of a file, with what they spend and the flags in the last column.
+fn transactions(name: &str) -> Vec<(Tx, Vec<TxOut>, String)> {
+    let mut list = Vec::new();
+    for row in &vectors(name) {
+        let row = row.list().unwrap();
+        if row.len() == 1 {
+            continue;
+        }
+        let mut outputs = HashMap::new();
+        for output in row[0].list().unwrap() {
+            let output = output.list().unwrap();
+            let index = output[1].integer().unwrap() as u32;
+            let value = output.get(3).map_or(0, |value| value.integer().unwrap());
+            outputs.insert((text(&output[0]).to_string(), index), TxOut { value, script: script(text(&output[2])) });
+        }
+        let tx = Tx::decode(&unhex(text(&row[1])).unwrap()).unwrap();
+        // Core looks for an output only when it runs the script, and some of those that break a rule before have none.
+        let none = TxOut { value: 0, script: Vec::new() };
+        let find = |from: &OutPoint| outputs.get(&(shown(&from.txid), from.index)).unwrap_or(&none).clone();
+        let spent = tx.inputs.iter().map(|input| find(&input.from)).collect();
+        list.push((tx, spent, text(&row[2]).to_string()));
+    }
+    list
+}
+
+/// A xorshift, for sets of flags.
+fn next(state: &mut u64) -> u32 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    (*state >> 20) as u32 & ALL
+}
+
+fn passes(tx: &Tx, spent: &[TxOut], rules: u32) -> bool {
+    (0..spent.len()).all(|index| run(tx, spent, index, rules).is_ok())
+}
+
+#[test]
+fn tx_valid() {
+    let (list, mut state) = (transactions("tx_valid.json"), 1);
+    assert_eq!(list.len(), 121);
+    for (tx, spent, names) in &list {
+        assert_eq!(check_transaction(tx), Ok(()), "{}", tx.encode().len());
+        // Here the flags are those that must be off.
+        let off = read_flags(names);
+        assert_eq!(!off & ALL, fill(!off & ALL));
+        assert!(passes(tx, spent, !off & ALL), "{names} {}", shown(&tx.txid()));
+        for (name, flag) in FLAGS {
+            assert!(passes(tx, spent, trim(!(off | flag) & ALL)), "{name} {}", shown(&tx.txid()));
+            assert!(passes(tx, spent, trim(!(off | next(&mut state)) & ALL)), "{}", shown(&tx.txid()));
+            let fewer = trim(off & !flag);
+            assert!(fewer == off || !passes(tx, spent, !fewer & ALL), "{name} {}", shown(&tx.txid()));
+        }
+    }
+}
+
+#[test]
+fn tx_invalid() {
+    let (list, mut state) = (transactions("tx_invalid.json"), 1);
+    assert_eq!(list.len(), 93);
+    for (tx, spent, names) in &list {
+        if names == "BADTX" {
+            assert!(check_transaction(tx).is_err(), "{}", shown(&tx.txid()));
+            continue;
+        }
+        assert_eq!(check_transaction(tx), Ok(()));
+        let on = read_flags(names);
+        assert_eq!(on, fill(on));
+        assert!(!passes(tx, spent, on), "{names} {}", shown(&tx.txid()));
+        for (name, flag) in FLAGS {
+            assert!(!passes(tx, spent, fill(on | flag)), "{name} {}", shown(&tx.txid()));
+            assert!(!passes(tx, spent, fill(on | next(&mut state))), "{}", shown(&tx.txid()));
+            let fewer = trim(on & !flag);
+            assert!(fewer == on || passes(tx, spent, fewer), "{name} {}", shown(&tx.txid()));
+        }
+    }
+}
+
+#[test]
+fn first_signature_hash() {
+    let rows = vectors("sighash.json");
+    for row in &rows[1..] {
+        let row = row.list().unwrap();
+        let tx = Tx::decode(&unhex(text(&row[0])).unwrap()).unwrap();
+        assert_eq!(check_transaction(&tx), Ok(()));
+        let spent = vec![TxOut { value: 0, script: Vec::new() }; tx.inputs.len()];
+        let spending = Spending::new(&tx, &spent).unwrap();
+        let mut input = Input::new(&spending, row[2].integer().unwrap() as usize).unwrap();
+        let (code, kind) = (unhex(text(&row[1])).unwrap(), row[3].integer().unwrap() as u32);
+        // The second answer is the one that was kept.
+        for _ in 0..2 {
+            assert_eq!(shown(&input.ecdsa_hash(&code, kind, false)), text(&row[4]));
+        }
+    }
+    assert_eq!(rows.len(), 501);
+}
+
+#[test]
+fn spending_by_key_of_bip341() {
+    let source = std::fs::read_to_string("testdata/bip341_wallet_vectors.json").unwrap();
+    let source = parse(&source).unwrap();
+    let mut count = 0;
+    for case in member(&source, &["keyPathSpending"]).list().unwrap() {
+        let mut tx = Tx::decode(&unhex(text(member(case, &["given", "rawUnsignedTx"]))).unwrap()).unwrap();
+        let spent: Vec<TxOut> = member(case, &["given", "utxosSpent"]).list().unwrap().iter().map(|output| TxOut {
+            value: member(output, &["amountSats"]).integer().unwrap(),
+            script: unhex(text(member(output, &["scriptPubKey"]))).unwrap(),
+        }).collect();
+        for input in member(case, &["inputSpending"]).list().unwrap() {
+            let index = member(input, &["given", "txinIndex"]).integer().unwrap() as usize;
+            let kind = member(input, &["given", "hashType"]).integer().unwrap() as u8;
+            let spending = Spending::new(&tx, &spent).unwrap();
+            let hash = Input::new(&spending, index).unwrap().taproot_hash(kind, None, None).unwrap();
+            assert_eq!(hex(&hash), text(member(input, &["intermediary", "sigHash"])));
+            let witness = member(input, &["expected", "witness"]).list().unwrap();
+            tx.inputs[index].witness = witness.iter().map(|item| unhex(text(item)).unwrap()).collect();
+            assert_eq!(run(&tx, &spent, index, ALL), Ok(()));
+            tx.inputs[index].witness[0][5] ^= 1;
+            assert_eq!(run(&tx, &spent, index, ALL), Err(Error::SchnorrSig));
+            tx.inputs[index].witness[0].push(0);
+            let error = if kind == 0 { Error::SchnorrSigHashtype } else { Error::SchnorrSigSize };
+            assert_eq!(run(&tx, &spent, index, ALL), Err(error));
+            count += 1;
+        }
+    }
+    assert_eq!(count, 7);
+}
+
+/// Edges that the vectors leave out.
+#[test]
+fn edges_of_forms() {
+    // Signatures of 73 and of 74 bytes, whose form is right but for the length. The numbers are out of range.
+    let signature = |size: u8| {
+        let body = [&[2, 32], [1u8; 32].as_slice(), &[2, size - 39], &vec![1u8; size as usize - 39]].concat();
+        [&[0x30, size - 3], body.as_slice(), &[1]].concat()
+    };
+    for (size, expected) in [(73, Ok(())), (74, Err(Error::SigDer))] {
+        let mut input = Vec::new();
+        push(&mut input, &signature(size));
+        let key = "0x21 0x0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798 CHECKSIG NOT";
+        assert_eq!(signature(size).len(), size as usize);
+        assert_eq!(spend(input, TxOut { value: 0, script: script(key) }, Vec::new(), flags::DERSIG), expected);
+    }
+    // Behind the hash of a script, Taproot and the output for fees mean nothing yet.
+    for program in [[&[0x51, 32], [1u8; 32].as_slice()].concat(), vec![0x51, 2, 0x4e, 0x73]] {
+        let output = TxOut { value: 0, script: [&[0xa9, 20], hash160(&program).as_slice(), &[0x87]].concat() };
+        let mut input = Vec::new();
+        push(&mut input, &program);
+        let later = flags::DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM;
+        assert_eq!(spend(input.clone(), output.clone(), vec![vec![1]], ALL & !later), Ok(()));
+        let found = spend(input, output, vec![vec![1]], ALL);
+        assert_eq!(found, Err(Error::DiscourageUpgradableWitnessProgram));
+    }
+}
+
+/// Spends an output whose only leaf is this script, with these elements before it.
+fn tapscript(
+    leaf_version: u8,
+    source: &[u8],
+    elements: Vec<Vec<u8>>,
+    annex: Option<Vec<u8>>,
+    rules: u32,
+) -> Result<(), Error> {
+    let inner = unhex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798").unwrap();
+    let mut leaf = sized(source);
+    leaf.insert(0, leaf_version);
+    let other = [7u8; 32];
+    let leaf = tagged("TapLeaf", &[&leaf]);
+    let root = tagged("TapBranch", &[&leaf.min(other), &leaf.max(other)]);
+    let (key, is_odd) = tweak(inner.as_slice().try_into().unwrap(), Some(&root)).unwrap();
+    let mut witness = elements;
+    witness.push(source.to_vec());
+    witness.push([&[leaf_version | is_odd as u8], inner.as_slice(), &other].concat());
+    witness.extend(annex);
+    spend(Vec::new(), TxOut { value: 1, script: [&[0x51, 0x20], key.as_slice()].concat() }, witness, rules)
+}
+
+#[test]
+fn rules_of_tapscript() {
+    let run = |source: &str, elements: Vec<Vec<u8>>, rules| tapscript(0xc0, &script(source), elements, None, rules);
+    let key = "0x20 0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    let odd_key = "0x21 0x0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    let none = Vec::new;
+    assert_eq!(run("1", none(), ALL), Ok(()));
+    assert_eq!(run("1 1", none(), ALL), Err(Error::CleanStack));
+    assert_eq!(run("0", none(), ALL), Err(Error::EvalFalse));
+    // An annex takes no part, apart from the hash and the weight.
+    assert_eq!(tapscript(0xc0, &[0x51], none(), Some(vec![0x50, 1]), ALL), Ok(()));
+    // Operations for later rules win over all else, once the parts before them can be read.
+    let later = flags::DISCOURAGE_OP_SUCCESS;
+    assert_eq!(run("RETURN 0xbb 0x4c", vec![vec![0; 521]], ALL & !later), Ok(()));
+    assert_eq!(run("RETURN 0xbb", none(), ALL), Err(Error::DiscourageOpSuccess));
+    assert_eq!(run("1 0x4c", none(), ALL), Err(Error::BadOpcode));
+    for op in 0u8..=255 {
+        let is_later = matches!(op, 80 | 98 | 126..=129 | 131..=134 | 137 | 138 | 141 | 142 | 149..=153 | 187..=254);
+        let found = tapscript(0xc0, &[&[0x6a, op], [0u8; 80].as_slice()].concat(), none(), None, ALL);
+        let expected = if is_later { Error::DiscourageOpSuccess } else { Error::OpReturn };
+        assert_eq!(found, Err(expected), "{op}");
+    }
+    // Limits: elements, the stack, and no longer the script or its operations.
+    assert_eq!(run("DROP 1", vec![vec![0; 520]], ALL), Ok(()));
+    assert_eq!(run("DROP 1", vec![vec![0; 521]], ALL), Err(Error::PushSize));
+    assert_eq!(run("1", vec![vec![]; 1001], ALL), Err(Error::StackSize));
+    assert_eq!(run(&"2DROP ".repeat(499), vec![vec![1]; 1000], ALL), Err(Error::CleanStack));
+    assert_eq!(run(&format!("{}1", "NOP ".repeat(20_000)), none(), ALL), Ok(()));
+    // Branches.
+    assert_eq!(run("IF 1 ELSE 1 ENDIF", vec![vec![1]], ALL), Ok(()));
+    assert_eq!(run("IF 1 ELSE 1 ENDIF", vec![vec![2]], ALL), Err(Error::TapscriptMinimalIf));
+    // Signatures.
+    assert_eq!(run("0 0 0 CHECKMULTISIG", none(), ALL), Err(Error::TapscriptCheckMultisig));
+    assert_eq!(run("0 CHECKSIG", vec![vec![]], ALL), Err(Error::TapscriptEmptyPubkey));
+    assert_eq!(run(&format!("{key} CHECKSIG NOT"), vec![vec![]], ALL), Ok(()));
+    assert_eq!(run(&format!("{key} CHECKSIG"), vec![vec![0; 63]], ALL), Err(Error::SchnorrSigSize));
+    assert_eq!(run(&format!("{key} CHECKSIG"), vec![vec![1; 64]], ALL), Err(Error::SchnorrSig));
+    assert_eq!(run(&format!("{key} CHECKSIG"), vec![vec![4; 65]], ALL), Err(Error::SchnorrSigHashtype));
+    let no_kind = [[1u8; 64].as_slice(), &[0x80]].concat();
+    assert_eq!(run(&format!("{key} CHECKSIG"), vec![no_kind], ALL), Err(Error::SchnorrSigHashtype));
+    assert_eq!(run(&format!("5 {key} CHECKSIGADD 5 EQUAL"), vec![vec![]], ALL), Ok(()));
+    let unknown = flags::DISCOURAGE_UPGRADABLE_PUBKEYTYPE;
+    assert_eq!(run(&format!("5 {odd_key} CHECKSIGADD 6 EQUAL"), vec![vec![1]], ALL & !unknown), Ok(()));
+    assert_eq!(run(&format!("{odd_key} CHECKSIG"), vec![vec![1]], ALL), Err(Error::DiscourageUpgradablePubkeyType));
+    // Each signature costs 50. With n of them, the witness has 106 + 2n bytes, an annex adds its own and one, and 50
+    // are a gift.
+    let checks = |count: usize, annex: usize| {
+        let source = format!("{odd_key} {} 2DROP 1", "2DUP CHECKSIGVERIFY ".repeat(count));
+        let annex = (annex > 0).then(|| vec![0x50; annex]);
+        tapscript(0xc0, &script(&source), vec![vec![1]], annex, ALL & !unknown)
+    };
+    assert_eq!((checks(3, 0), checks(4, 0)), (Ok(()), Err(Error::TapscriptValidationWeight)));
+    assert_eq!((checks(4, 35), checks(4, 34)), (Ok(()), Err(Error::TapscriptValidationWeight)));
+    // Leaves of a later version, and a control block that doesn't fit.
+    let version = flags::DISCOURAGE_UPGRADABLE_TAPROOT_VERSION;
+    assert_eq!(tapscript(0xc2, &[0x6a], none(), None, ALL & !version), Ok(()));
+    assert_eq!(tapscript(0xc2, &[0x6a], none(), None, ALL), Err(Error::DiscourageUpgradableTaprootVersion));
+    let output = TxOut { value: 0, script: [&[0x51, 0x20], [1u8; 32].as_slice()].concat() };
+    for size in [0, 1, 32, 34, 64, 33 + 32 * 129] {
+        let witness = vec![vec![0x51], vec![0xc0; size]];
+        assert_eq!(spend(Vec::new(), output.clone(), witness, ALL), Err(Error::TaprootWrongControlSize));
+    }
+    for size in [33, 65, 33 + 32 * 128] {
+        let witness = vec![vec![0x51], vec![0xc0; size]];
+        assert_eq!(spend(Vec::new(), output.clone(), witness, ALL), Err(Error::WitnessProgramMismatch));
+    }
+    assert_eq!(spend(Vec::new(), output, Vec::new(), ALL), Err(Error::WitnessProgramWitnessEmpty));
+}
+
+#[test]
+fn lone_transactions() {
+    let output = |value| TxOut { value, script: Vec::new() };
+    let input = |byte, script| TxIn {
+        from: OutPoint { txid: [byte; 32], index: 0 },
+        script,
+        sequence: 0,
+        witness: Vec::new(),
+    };
+    let good = Tx { version: 1, inputs: vec![input(1, Vec::new())], outputs: vec![output(0)], lock_time: 0 };
+    assert_eq!(check_transaction(&good), Ok(()));
+    let changed = |change: &dyn Fn(&mut Tx)| {
+        let mut tx = good.clone();
+        change(&mut tx);
+        check_transaction(&tx)
+    };
+    assert_eq!(changed(&|tx| tx.inputs.clear()), Err("bad-txns-vin-empty"));
+    assert_eq!(changed(&|tx| tx.outputs.clear()), Err("bad-txns-vout-empty"));
+    // 60 bytes are the rest, and 4 more are for the size of so long a script.
+    assert_eq!(changed(&|tx| tx.outputs[0].script = vec![0; 1_000_000 - 64]), Ok(()));
+    assert_eq!(changed(&|tx| tx.outputs[0].script = vec![0; 1_000_000 - 63]), Err("bad-txns-oversize"));
+    assert_eq!(changed(&|tx| tx.outputs[0].value = -1), Err("bad-txns-vout-negative"));
+    assert_eq!(changed(&|tx| tx.outputs[0].value = MAX_MONEY), Ok(()));
+    assert_eq!(changed(&|tx| tx.outputs[0].value = MAX_MONEY + 1), Err("bad-txns-vout-toolarge"));
+    let two = |tx: &mut Tx| tx.outputs = vec![output(MAX_MONEY), output(1)];
+    assert_eq!(changed(&two), Err("bad-txns-txouttotal-toolarge"));
+    let twice = |tx: &mut Tx| tx.inputs = vec![input(1, Vec::new()), input(2, Vec::new()), input(1, Vec::new())];
+    assert_eq!(changed(&twice), Err("bad-txns-inputs-duplicate"));
+    for (size, expected) in [(1, Err("bad-cb-length")), (2, Ok(())), (100, Ok(())), (101, Err("bad-cb-length"))] {
+        assert_eq!(changed(&|tx| tx.inputs[0] = TxIn { from: NOWHERE, ..input(0, vec![0; size]) }), expected);
+    }
+    let nowhere = |tx: &mut Tx| tx.inputs.push(TxIn { from: NOWHERE, ..input(0, Vec::new()) });
+    assert_eq!(changed(&nowhere), Err("bad-txns-prevout-null"));
+}
+
+/// As `GetTxSigOpCost` in Core's `sigopcount_tests.cpp`.
+#[test]
+fn costs_of_sigops() {
+    let many = script("1 0 0 2 CHECKMULTISIGVERIFY");
+    assert_eq!((count_sigops(&many, true), count_sigops(&many, false)), (2, 20));
+    assert_eq!(count_sigops(&script("CHECKSIG 0x02 0xac CHECKSIG"), true), 1);
+    let cost = |input_script: Vec<u8>, output: Vec<u8>, witness: Vec<Vec<u8>>, rules| {
+        let from = OutPoint { txid: [1; 32], index: 0 };
+        let inputs = vec![TxIn { from, script: input_script, sequence: 0, witness }];
+        let tx = Tx { version: 1, inputs, outputs: vec![TxOut { value: 0, script: vec![0xac] }], lock_time: 0 };
+        sigop_cost(&tx, &[TxOut { value: 0, script: output }], rules) - 4
+    };
+    let pushed = |script: &[u8]| {
+        let mut out = Vec::new();
+        push(&mut out, script);
+        out
+    };
+    let p2sh = |script: &[u8]| [&[0xa9, 20], hash160(script).as_slice(), &[0x87]].concat();
+    let both = flags::P2SH | flags::WITNESS;
+    // Operations in the spent output count nowhere, and those of the input's script do.
+    assert_eq!(cost(Vec::new(), many.clone(), Vec::new(), both), 0);
+    assert_eq!(cost(many.clone(), Vec::new(), Vec::new(), both), 80);
+    assert_eq!(cost(pushed(&many), p2sh(&many), Vec::new(), both), 8);
+    assert_eq!(cost(pushed(&many), p2sh(&many), Vec::new(), 0), 0);
+    assert_eq!(cost([&[0x61], pushed(&many).as_slice()].concat(), p2sh(&many), Vec::new(), both), 0);
+    assert_eq!(cost([&[0x60], pushed(&many).as_slice()].concat(), p2sh(&many), Vec::new(), both), 8);
+    let by_key = [&[0, 20], [0u8; 20].as_slice()].concat();
+    let by_script = [&[0, 32], sha256(&many).as_slice()].concat();
+    let witness = vec![vec![], many.clone()];
+    assert_eq!(cost(Vec::new(), by_key.clone(), Vec::new(), both), 1);
+    assert_eq!(cost(Vec::new(), by_key.clone(), Vec::new(), flags::P2SH), 0);
+    assert_eq!(cost(Vec::new(), [&[0x51], &by_key[1..]].concat(), Vec::new(), both), 0);
+    assert_eq!(cost(pushed(&by_key), p2sh(&by_key), Vec::new(), both), 1);
+    assert_eq!(cost(Vec::new(), by_script.clone(), witness.clone(), both), 2);
+    assert_eq!(cost(pushed(&by_script), p2sh(&by_script), witness, both), 2);
+}
+
+/// Some of `script_FindAndDelete` in Core's `script_tests.cpp`.
+#[test]
+fn finds_and_deletes() {
+    let check = |script: &str, what: &str, expected: Option<&str>| {
+        let found = without(&unhex(script).unwrap(), &unhex(what).unwrap());
+        assert_eq!(found, expected.map(|kept| unhex(kept).unwrap()), "{script} {what}");
+    };
+    check("515253", "52", Some("5153"));
+    check("535153535453", "53", Some("5154"));
+    check("0302ff03", "0302ff03", Some(""));
+    check("0302ff030302ff03", "0302ff03", Some(""));
+    check("0302ff030302ff03", "02", None);
+    check("0302ff030302ff03", "ff", None);
+    check("0302ff030302ff03", "03", Some("02ff0302ff03"));
+    check("02feed5169", "feed51", None);
+    check("02feed5169", "02feed51", Some("69"));
+    check("516902feed5169", "feed51", None);
+    check("516902feed5169", "02feed51", Some("516969"));
+    check("00005151", "0051", Some("0051"));
+    check("000051005151", "0051", Some("0051"));
+    check("0003feed", "03feed", Some("00"));
+    check("0003feed", "00", Some("03feed"));
+}
+
+/// Random operations under random rules must end in an answer, and more rules must never let more pass.
+#[test]
+fn random_scripts_end() {
+    let (mut state, mut passed) = (1u64, 0);
+    for round in 0..60_000u32 {
+        let mut random = |size: u32| {
+            let length = next(&mut state) % size;
+            (0..length).map(|_| match next(&mut state) % 8 {
+                0 => next(&mut state) as u8,
+                1..=3 => 0x4f + (next(&mut state) % 8) as u8,
+                4 => (next(&mut state) % 3) as u8,
+                _ => 0x61 + (next(&mut state) % 0x5a) as u8,
+            }).collect::<Vec<u8>>()
+        };
+        let (one, two, three) = (random(20), random(30), random(4));
+        let (few, more) = (next(&mut state), next(&mut state));
+        let (few, more) = (trim(few), trim(few | more));
+        let witness_script = |script: &[u8]| [&[0, 32], sha256(script).as_slice()].concat();
+        let test = |rules| match round % 4 {
+            0 => spend(one.clone(), TxOut { value: 0, script: two.clone() }, Vec::new(), rules),
+            1 => {
+                let output = [&[0xa9, 20], hash160(&two).as_slice(), &[0x87]].concat();
+                let mut input = one.iter().filter(|op| **op == 0 || (0x51..=0x60).contains(*op)).copied().collect();
+                push(&mut input, &two);
+                spend(input, TxOut { value: 0, script: output }, Vec::new(), rules)
+            }
+            2 => {
+                let output = TxOut { value: 0, script: witness_script(&two) };
+                spend(Vec::new(), output, vec![three.clone(), one.clone(), two.clone()], rules)
+            }
+            _ => tapscript(0xc0, &two, vec![three.clone(), one.clone()], None, rules),
+        };
+        let (with_few, with_more) = (test(few), test(more));
+        assert!(with_few.is_ok() || with_more.is_err(), "{} {} {few} {more}", hex(&one), hex(&two));
+        passed += with_few.is_ok() as u32;
+    }
+    assert!(passed > 1000, "{passed}");
+}
+
+#[test]
+fn truth_of_elements() {
+    for element in ["", "00", "0080", "80"] {
+        assert!(!is_true(&unhex(element).unwrap()), "{element}");
+    }
+    for element in ["8000", "01"] {
+        assert!(is_true(&unhex(element).unwrap()), "{element}");
+    }
+    assert_eq!(opcode_name(OP_CODESEPARATOR), Some("OP_CODESEPARATOR"));
+}

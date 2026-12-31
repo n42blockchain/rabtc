@@ -1,0 +1,208 @@
+//! The hashes that signatures sign: the first one, that of BIP 143 and that of BIP 341.
+
+use crate::code::{next_op, OP_CODESEPARATOR};
+use base::codec::{write_bytes, write_size};
+use base::tx::{Tx, TxOut};
+use base::{sha256d, tagged, Hash};
+use crypto::sha256;
+use prim::Writer;
+use std::sync::OnceLock;
+
+const NONE: u32 = 2;
+const SINGLE: u32 = 3;
+const ANYONE_CAN_PAY: u32 = 0x80;
+
+/// The parts that the hashes of all inputs share, so that the work grows with the transaction and not with its square.
+struct Shared {
+    prevouts: Hash,
+    sequences: Hash,
+    outputs: Hash,
+    amounts: Hash,
+    scripts: Hash,
+}
+
+/// A transaction with the outputs that it spends.
+pub struct Spending<'a> {
+    pub tx: &'a Tx,
+    pub spent: &'a [TxOut],
+    shared: OnceLock<Shared>,
+}
+
+fn hash_of(write: impl FnOnce(&mut Writer)) -> Hash {
+    let mut out = Writer::new();
+    write(&mut out);
+    sha256(&out.finish())
+}
+
+impl<'a> Spending<'a> {
+    /// `None` unless there is one output for each input.
+    pub fn new(tx: &'a Tx, spent: &'a [TxOut]) -> Option<Spending<'a>> {
+        (tx.inputs.len() == spent.len()).then(|| Spending { tx, spent, shared: OnceLock::new() })
+    }
+
+    fn shared(&self) -> &Shared {
+        let (inputs, spent) = (&self.tx.inputs, self.spent);
+        self.shared.get_or_init(|| Shared {
+            prevouts: hash_of(|out| inputs.iter().for_each(|input| input.from.write(out))),
+            sequences: hash_of(|out| inputs.iter().for_each(|input| out.u32(input.sequence))),
+            outputs: hash_of(|out| self.tx.outputs.iter().for_each(|output| output.write(out))),
+            amounts: hash_of(|out| spent.iter().for_each(|output| out.u64(output.value as u64))),
+            scripts: hash_of(|out| spent.iter().for_each(|output| write_bytes(out, &output.script))),
+        })
+    }
+}
+
+/// What BIP 342 adds to the hash: the leaf that runs, and where its last OP_CODESEPARATOR stood.
+pub struct Leaf {
+    pub hash: Hash,
+    pub separator: u32,
+}
+
+/// One input, with what its signatures have in common. Many of them may sign the same.
+pub struct Input<'a> {
+    pub spending: &'a Spending<'a>,
+    pub index: usize,
+    last: Option<(u32, Vec<u8>, Hash)>,
+    output: OnceLock<Hash>,
+}
+
+impl<'a> Input<'a> {
+    /// `None` if there is no such input.
+    pub fn new(spending: &'a Spending<'a>, index: usize) -> Option<Input<'a>> {
+        (index < spending.spent.len()).then(|| Input { spending, index, last: None, output: OnceLock::new() })
+    }
+
+    /// The hash for ECDSA, of BIP 143 if `is_v0`. An input never needs both sorts.
+    pub fn ecdsa_hash(&mut self, code: &[u8], kind: u32, is_v0: bool) -> Hash {
+        if let Some((last_kind, last_code, hash)) = &self.last {
+            if *last_kind == kind && last_code == code {
+                return *hash;
+            }
+        }
+        let hash = if is_v0 { self.v0_hash(code, kind) } else { self.first_hash(code, kind) };
+        self.last = Some((kind, code.to_vec(), hash));
+        hash
+    }
+
+    fn first_hash(&self, code: &[u8], kind: u32) -> Hash {
+        let tx = self.spending.tx;
+        let (is_none, is_single) = (kind & 0x1f == NONE, kind & 0x1f == SINGLE);
+        if is_single && self.index >= tx.outputs.len() {
+            // The number one, which a mistake in the first version made a rule.
+            let mut one = [0u8; 32];
+            one[0] = 1;
+            return one;
+        }
+        let mut out = Writer::new();
+        out.u32(tx.version);
+        let inputs = if kind & ANYONE_CAN_PAY != 0 { self.index..self.index + 1 } else { 0..tx.inputs.len() };
+        write_size(&mut out, inputs.len());
+        for at in inputs {
+            let is_ours = at == self.index;
+            tx.inputs[at].from.write(&mut out);
+            write_bytes(&mut out, &if is_ours { without_separators(code) } else { Vec::new() });
+            out.u32(if !is_ours && (is_none || is_single) { 0 } else { tx.inputs[at].sequence });
+        }
+        let outputs = if is_none { 0 } else if is_single { self.index + 1 } else { tx.outputs.len() };
+        write_size(&mut out, outputs);
+        for (at, output) in tx.outputs[..outputs].iter().enumerate() {
+            if is_single && at != self.index {
+                TxOut { value: -1, script: Vec::new() }.write(&mut out);
+            } else {
+                output.write(&mut out);
+            }
+        }
+        out.u32(tx.lock_time);
+        out.u32(kind);
+        sha256d(&out.finish())
+    }
+
+    fn v0_hash(&self, code: &[u8], kind: u32) -> Hash {
+        let tx = self.spending.tx;
+        let (input, shared) = (&tx.inputs[self.index], self.spending.shared());
+        let is_alone = kind & ANYONE_CAN_PAY != 0;
+        let is_all = !matches!(kind & 0x1f, NONE | SINGLE);
+        let outputs = match self.output_hash() {
+            _ if is_all => sha256(&shared.outputs),
+            Some(hash) if kind & 0x1f == SINGLE => sha256(&hash),
+            _ => [0; 32],
+        };
+        let mut out = Writer::new();
+        out.u32(tx.version);
+        out.fixed(&if is_alone { [0; 32] } else { sha256(&shared.prevouts) });
+        out.fixed(&if is_alone || !is_all { [0; 32] } else { sha256(&shared.sequences) });
+        input.from.write(&mut out);
+        write_bytes(&mut out, code);
+        out.u64(self.spending.spent[self.index].value as u64);
+        out.u32(input.sequence);
+        out.fixed(&outputs);
+        out.u32(tx.lock_time);
+        out.u32(kind);
+        sha256d(&out.finish())
+    }
+
+    /// Of the output with the same index as this input, if there is one.
+    fn output_hash(&self) -> Option<Hash> {
+        let output = self.spending.tx.outputs.get(self.index)?;
+        Some(*self.output.get_or_init(|| hash_of(|out| output.write(out))))
+    }
+
+    /// The hash for Schnorr, for the output's own key if there is no leaf. `None` if there is no such kind of hash, or
+    /// no output for it to sign.
+    pub fn taproot_hash(&self, kind: u8, annex: Option<&Hash>, leaf: Option<&Leaf>) -> Option<Hash> {
+        if !matches!(kind, 0..=3 | 0x81..=0x83) {
+            return None;
+        }
+        let (tx, shared) = (self.spending.tx, self.spending.shared());
+        let (input, is_alone, of_outputs) = (&tx.inputs[self.index], kind & 0x80 != 0, kind as u32 & 3);
+        let mut out = Writer::new();
+        out.fixed(&[0, kind]);
+        out.u32(tx.version);
+        out.u32(tx.lock_time);
+        if !is_alone {
+            for hash in [&shared.prevouts, &shared.amounts, &shared.scripts, &shared.sequences] {
+                out.fixed(hash);
+            }
+        }
+        if !matches!(of_outputs, NONE | SINGLE) {
+            out.fixed(&shared.outputs);
+        }
+        out.u8(leaf.is_some() as u8 * 2 + annex.is_some() as u8);
+        if is_alone {
+            input.from.write(&mut out);
+            self.spending.spent[self.index].write(&mut out);
+            out.u32(input.sequence);
+        } else {
+            out.u32(self.index as u32);
+        }
+        if let Some(annex) = annex {
+            out.fixed(annex);
+        }
+        if of_outputs == SINGLE {
+            out.fixed(&self.output_hash()?);
+        }
+        if let Some(leaf) = leaf {
+            out.fixed(&leaf.hash);
+            out.u8(0);
+            out.u32(leaf.separator);
+        }
+        Some(tagged("TapSighash", &[&out.finish()]))
+    }
+}
+
+/// A script that ends in the middle of an operation gets another hash here than in Core. It fails when it comes there,
+/// whatever the signature said.
+fn without_separators(code: &[u8]) -> Vec<u8> {
+    let (mut rest, mut kept) = (code, Vec::with_capacity(code.len()));
+    loop {
+        let start = rest;
+        match next_op(&mut rest) {
+            Some((OP_CODESEPARATOR, _)) => {}
+            Some(_) => kept.extend_from_slice(&start[..start.len() - rest.len()]),
+            None => {
+                kept.extend_from_slice(start);
+                return kept;
+            }
+        }
+    }
+}
