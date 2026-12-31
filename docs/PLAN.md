@@ -5,7 +5,7 @@ The aim is the behaviour of Bitcoin Core's node in as little Rattle as possible.
 | Stage | Crate | What | Lines, without tests | How it is shown |
 |---|---|---|---|---|
 | 1 | `base` | Encoding, transactions, blocks, merkle roots, ECDSA, Schnorr, Taproot tweaks, addresses, JSON | 900, done | Core's vectors for Base58, addresses and blocks, BIP 173/350, BIP 340, BIP 341, and answers of libsecp256k1 to damaged signatures |
-| 2 | `script` | Interpreter with all consensus flags, the three signature hashes, checks of a lone transaction | 1,200 | `script_tests`, `tx_valid`, `tx_invalid` and `sighash` of Core, all of each, and the spending vectors of BIP 341 |
+| 2 | `script` | Interpreter with all consensus flags, the three signature hashes, checks of a lone transaction | 1,200, done | `script_tests`, `tx_valid`, `tx_invalid` and `sighash` of Core, all of each, the spending vectors of BIP 341, and 11,580 spends that Core's own test of Taproot made beside a node on regtest, of which 674 are in the repository |
 | 3 | `chain` | Headers, difficulty, activation heights, limits, UTXO set with undo, reorgs, storage | 1,500 | Real headers across retargets on each network, blocks that break one rule each, `kill -9` in a loop, then the same blocks to a Core on regtest |
 | 4 | `peer` | Handshake, headers first, blocks, inventory, limits for each peer | 1,300 | Two nodes of ours, then one beside Core on regtest, with reorgs; malformed and oversized messages |
 | 5 | `pool` | Mempool, policy, replacement, fee estimate, block templates | 1,300 | The same transactions to Core's `testmempoolaccept` and to ours, with the same verdicts; Core accepts our blocks |
@@ -30,3 +30,4 @@ Not used: its JSON, which refuses negative numbers and brings the BLS crate alon
 
 - The build is unproved: the Rust dialect checks indices and overflow while running, and an error there ends the process. So no input from outside may reach one. Proofs come after the behaviour is right.
 - Testnet4 and signet need the owner's word before the first connection, as mainnet does. Until then their rules are tested with recorded headers.
+- An input whose many signatures each sign with another kind of hash makes us hash the transaction for each. Core keeps SHA-256 half done for this, which `crypto` can't copy yet. The verdict is the same, only later.
