@@ -28,10 +28,68 @@ impl Json {
         if let Json::List(list) = self { Some(list) } else { None }
     }
 
+    pub fn object(members: Vec<(&str, Json)>) -> Json {
+        Json::Object(members.into_iter().map(|(name, value)| (name.to_string(), value)).collect())
+    }
+
+    pub fn number(number: impl std::fmt::Display) -> Json {
+        Json::Number(number.to_string())
+    }
+
+    /// Core writes it like this, without any spaces.
+    pub fn write(&self, out: &mut String) {
+        match self {
+            Json::Null => out.push_str("null"),
+            Json::Bool(is_true) => out.push_str(if *is_true { "true" } else { "false" }),
+            Json::Number(number) => out.push_str(number),
+            Json::Text(text) => write_text(text, out),
+            Json::List(list) => {
+                out.push('[');
+                for (at, value) in list.iter().enumerate() {
+                    if at > 0 {
+                        out.push(',');
+                    }
+                    value.write(out);
+                }
+                out.push(']');
+            }
+            Json::Object(members) => {
+                out.push('{');
+                for (at, (name, value)) in members.iter().enumerate() {
+                    if at > 0 {
+                        out.push(',');
+                    }
+                    write_text(name, out);
+                    out.push(':');
+                    value.write(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+
     /// Only if it was written as a whole number.
     pub fn integer(&self) -> Option<i64> {
         if let Json::Number(number) = self { number.parse().ok() } else { None }
     }
+}
+
+fn write_text(text: &str, out: &mut String) {
+    out.push('"');
+    for letter in text.chars() {
+        match letter {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\0'..='\x1f' | '\x7f' => out.push_str(&format!("\\u{:04x}", letter as u32)),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
 }
 
 /// `None` if the text isn't one value of JSON.
