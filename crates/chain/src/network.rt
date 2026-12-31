@@ -1,6 +1,7 @@
 //! What differs between the networks, from Core's `kernel/chainparams.cpp`.
 
 use crate::work::{bits_of, scale, target_of, Work};
+use base::address::{self, Prefixes};
 use base::block::{Block, Header};
 use base::tx::{Tx, TxIn, TxOut, NOWHERE};
 use base::unhex;
@@ -11,6 +12,9 @@ const TIMES_KEY: &str = "04678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e
 
 #[derive(Clone, Copy, Debug)]
 pub struct Network {
+    /// Core's name for it, and how its addresses begin.
+    pub name: &'static str,
+    pub prefixes: Prefixes,
     /// How its messages between nodes begin, and the port of a node.
     pub magic: [u8; 4],
     pub port: u16,
@@ -38,7 +42,7 @@ pub struct Network {
     pub(crate) csv: u32,
     pub(crate) segwit: u32,
     /// The script that the solution of each block has to meet (BIP 325).
-    pub(crate) challenge: Option<&'static str>,
+    pub challenge: Option<&'static str>,
     /// Its time, bits and nonce.
     pub(crate) genesis: [u32; 3],
     pub(crate) genesis_text: &'static str,
@@ -67,6 +71,8 @@ const fn limit(first: [u8; 5], others: u8) -> [u8; 32] {
 }
 
 pub const MAIN: Network = Network {
+    name: "main",
+    prefixes: address::MAIN,
     magic: [0xf9, 0xbe, 0xb4, 0xd9],
     port: 8333,
     min_work: work(0x0001_45ec_036a_cc5b_a740_052a_f1a0),
@@ -91,6 +97,8 @@ pub const MAIN: Network = Network {
 };
 
 pub const TESTNET4: Network = Network {
+    name: "testnet4",
+    prefixes: address::TEST,
     magic: [0x1c, 0x16, 0x3f, 0x28],
     port: 48_333,
     min_work: work(0x0e34_6a55_8455_ade8_eca9),
@@ -105,6 +113,8 @@ pub const TESTNET4: Network = Network {
 };
 
 pub const SIGNET: Network = Network {
+    name: "signet",
+    prefixes: address::TEST,
     magic: [0x0a, 0x03, 0xcf, 0x40],
     port: 38_333,
     min_work: work(0x1090_e9dc_1520),
@@ -118,6 +128,8 @@ pub const SIGNET: Network = Network {
 };
 
 pub const REGTEST: Network = Network {
+    name: "regtest",
+    prefixes: address::REGTEST,
     magic: [0xfa, 0xbf, 0xb5, 0xda],
     port: 18_444,
     min_work: [0; 32],

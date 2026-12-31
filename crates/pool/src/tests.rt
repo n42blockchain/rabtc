@@ -66,7 +66,7 @@ fn replay(name: &str) {
             "E" => {
                 let (target, is_careful) = (words[1].parse().unwrap(), words[2] == "conservative");
                 let ours = match words[5] {
-                    "block_policy" => pool.estimate_from_past(target, is_careful),
+                    "block_policy" => Some(pool.estimate_from_past(target, is_careful)).filter(|past| past.0 != 0),
                     "mempool_policy" => pool.estimate_from_pool(&chain, is_careful, now),
                     _ => pool.estimate(&chain, target, is_careful, now),
                 };

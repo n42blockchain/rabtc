@@ -248,13 +248,14 @@ impl Pool {
     /// A rate to get into one of the next `target` blocks, and the target that it is for. A careful guess is higher.
     /// It is the lower of what comes from the past and from the pool, but there is none without a past.
     pub fn estimate<D: Disk>(&mut self, chain: &Chain<D>, target: usize, is_careful: bool, now: i64) -> Option<(i64, usize)> {
-        let past = self.estimate_from_past(target, is_careful)?;
+        let past = Some(self.estimate_from_past(target, is_careful)).filter(|past| past.0 != 0)?;
         let now = self.estimate_from_pool(chain, is_careful, now);
         Some(now.filter(|now| now.0 < past.0).unwrap_or(past))
     }
 
-    pub fn estimate_from_past(&self, target: usize, is_careful: bool) -> Option<(i64, usize)> {
-        Some(self.fees.estimate(target, is_careful)).filter(|(rate, _)| *rate != 0)
+    /// The rate is 0 if too little is known.
+    pub fn estimate_from_past(&self, target: usize, is_careful: bool) -> (i64, usize) {
+        self.fees.estimate(target, is_careful)
     }
 
     /// The rate that a half or three quarters of the next block beats.

@@ -82,7 +82,7 @@ fn is_minimal_push(op: u8, data: &[u8]) -> bool {
 }
 
 /// The form of BIP 66, with the byte for the kind of hash.
-fn is_strict_der(signature: &[u8]) -> bool {
+pub fn is_strict_der(signature: &[u8]) -> bool {
     let is_positive = |number: &[u8]| match number {
         [] => false,
         [0, second, ..] => second & 0x80 != 0,

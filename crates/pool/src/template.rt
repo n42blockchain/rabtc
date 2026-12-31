@@ -23,6 +23,8 @@ pub struct Template {
     pub block: Block,
     /// Of each transaction after the coinbase: the fee and what it adds to the limit of signatures.
     pub costs: Vec<(i64, usize)>,
+    /// The block may not be older.
+    pub min_time: i64,
 }
 
 pub(crate) struct Choice {
@@ -86,14 +88,14 @@ impl Pool {
         txs.insert(0, Tx { version: 2, inputs: vec![input], outputs, lock_time: height - 1 });
 
         let interval = chain.network().interval();
-        let mut time = now.max(chain.median_time(chain.tip()) + 1);
+        let mut min_time = chain.median_time(chain.tip()) + 1;
         if height % interval == 0 {
-            time = time.max(parent.header.time as i64 - MAX_TIMEWARP);
+            min_time = min_time.max(parent.header.time as i64 - MAX_TIMEWARP);
         } else if height % interval == interval - 1 {
             // So that a period never seems to end before it began.
-            time = time.max(chain.entry(chain.best()[(height + 1 - interval) as usize]).header.time as i64);
+            min_time = min_time.max(chain.entry(chain.best()[(height + 1 - interval) as usize]).header.time as i64);
         }
-        let time = time.min(u32::MAX as i64) as u32;
+        let time = now.max(min_time).min(u32::MAX as i64) as u32;
         let bits = chain.next_bits(chain.tip(), time);
         let header = Header { version: 0x2000_0000, previous: parent.hash, merkle_root: [0; 32], time, bits, nonce: 0 };
         let mut block = Block { header, txs };
@@ -101,6 +103,6 @@ impl Pool {
         let script = [[0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed].as_slice(), &commitment].concat();
         block.txs[0].outputs.push(TxOut { value: 0, script });
         block.header.merkle_root = block.merkle_root().0;
-        Template { block, costs }
+        Template { block, costs, min_time }
     }
 }

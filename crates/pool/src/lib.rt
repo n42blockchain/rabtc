@@ -11,7 +11,7 @@ mod pool;
 mod template;
 
 pub use cluster::Rate;
-pub use pool::{Entry, Plan, Pool, Refusal, Why, MIN_RATE};
+pub use pool::{Entry, Plan, Pool, Refusal, Why, LIMIT, MIN_RATE};
 pub use template::Template;
 
 #[cfg(test)]

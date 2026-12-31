@@ -271,6 +271,11 @@ impl<D: Disk> Chain<D> {
         &self.network
     }
 
+    /// How many headers are known. Their numbers are those below.
+    pub fn count(&self) -> usize {
+        self.entries.len()
+    }
+
     pub fn coins(&self) -> &Coins {
         &self.coins
     }
@@ -641,6 +646,14 @@ impl<D: Disk> Chain<D> {
     fn disconnect(&mut self) -> Result<(), LogError> {
         let at = self.tip();
         let block = self.block(at)?;
+        let spent = self.spent(at, &block)?;
+        self.coins.undo(&block.txs, spent);
+        self.best.pop();
+        Ok(())
+    }
+
+    /// The coins that each transaction of this block spent, once it was in the best chain and isn't the first.
+    pub fn spent(&self, at: usize, block: &Block) -> Result<Vec<Vec<Coin>>, LogError> {
         let (mut bytes, mut number) = (Vec::new(), self.entries[at].spent);
         loop {
             let record = self.log.read(number)?;
@@ -659,10 +672,7 @@ impl<D: Disk> Chain<D> {
             }
             Ok(spent)
         };
-        let spent = read().map_err(|_: DecodeError| corrupt("spent coins can't be read"))?;
-        self.coins.undo(&block.txs, spent);
-        self.best.pop();
-        Ok(())
+        read().map_err(|_: DecodeError| corrupt("spent coins can't be read"))
     }
 
     /// Checks a child of the tip against the coins and changes them. It gives the coins that each transaction spent. If

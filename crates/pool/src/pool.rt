@@ -17,7 +17,7 @@ pub const MIN_RATE: i64 = 100;
 /// Transactions leave after two weeks, in seconds.
 const EXPIRY: i64 = 336 * 60 * 60;
 /// How much memory the pool may take.
-const LIMIT: usize = 300_000_000;
+pub const LIMIT: usize = 300_000_000;
 /// The least rate falls to half in so many seconds.
 const HALF_LIFE: f64 = 12.0 * 60.0 * 60.0;
 const MAX_REPLACED_CLUSTERS: usize = 100;
@@ -48,6 +48,11 @@ impl Entry {
     /// For the order in the pool.
     fn rate(&self) -> Rate {
         Rate { fee: self.fee, size: adjusted_weight(self.weight, self.sigops) as i64 }
+    }
+
+    /// What its chunk pays, for so much weight.
+    pub fn chunk(&self) -> Rate {
+        self.place.0 .0
     }
 
     /// The size that counts for the fee, in virtual bytes.
@@ -144,6 +149,11 @@ impl Pool {
 
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// About how much memory all of them take.
+    pub fn memory(&self) -> usize {
+        self.memory
     }
 
     /// The number that the next transaction gets.
