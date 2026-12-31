@@ -5,10 +5,10 @@ use crate::peers::{Peers, Trouble, MINUTE, SECOND};
 use crate::wire::{write_items, Item, MSG_TX, MSG_WTX, WITNESS};
 use base::block::Block;
 use base::tx::Tx;
-use base::Hash;
+use base::{sha256d, Hash};
 use chain::Fail;
 use pool::policy::fee_at;
-use pool::{Answer, Rate, Refusal, Why};
+use pool::{Answer, Rate, Refusal, Verdict, Why};
 use prim::Reader;
 use script::MAX_MONEY;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -79,15 +79,26 @@ pub(crate) struct Orphan {
     /// The ids of the parents that are missing, in order, and who was asked for them.
     missing: Vec<Hash>,
     asked: BTreeSet<u64>,
+    /// The later it came, the higher.
+    turn: u64,
+}
+
+/// A name for a parent with its child.
+fn pair_id(parent: &Hash, child: &Hash) -> Hash {
+    sha256d(&[parent.as_slice(), child].concat())
 }
 
 #[derive(Default)]
 pub(crate) struct Relay {
     pub(crate) hints: Hints,
     refused: Recent,
+    /// Those that pay too little by themselves, and pairs of parent and child that weren't taken.
+    cheap: Recent,
     mined: Recent,
     /// By their ids with witnesses.
     pub(crate) orphans: BTreeMap<Hash, Orphan>,
+    /// How many orphans there have been.
+    turns: u64,
     /// Orphans to be tried again.
     pub(crate) retry: BTreeSet<Hash>,
     /// Ids that nobody was told of yet.
@@ -120,7 +131,7 @@ impl<D: Disk> Peers<D> {
                 parents.retain(|txid| !self.has_tx(txid, false));
                 self.want(id, &parents, false, now);
             }
-        } else if !self.has_tx(&hash, is_wtxid) {
+        } else if !self.has_tx(&hash, is_wtxid) && !self.relay.cheap.has(&hash) {
             self.want(id, &[hash], is_wtxid, now);
         }
     }
@@ -164,6 +175,32 @@ impl<D: Disk> Peers<D> {
         Ok(())
     }
 
+    /// Gives a parent that pays too little to the pool, with the last child that this peer knows. Only one, and no pair
+    /// twice, so that a transaction from a peer costs no more than the check of two.
+    fn try_pair(&mut self, parent: Tx, id: u64, now: i64) -> Result<(), LogError> {
+        let (txid, wtxid) = (parent.txid(), parent.wtxid());
+        let relay = &self.relay;
+        let is_child = |(child, orphan): &(&Hash, &Orphan)| {
+            orphan.asked.contains(&id)
+                && orphan.tx.inputs.iter().any(|input| input.from.txid == txid)
+                && !relay.cheap.has(&pair_id(&wtxid, child))
+        };
+        let Some((child_id, orphan)) = relay.orphans.iter().filter(is_child).max_by_key(|(_, orphan)| orphan.turn) else { return Ok(()) };
+        let (child_id, pair) = (*child_id, [parent, orphan.tx.clone()]);
+        let answer = self.pool.admit_package(&self.chain, &pair, now / SECOND, None)?;
+        if answer.reason.is_some() {
+            self.relay.cheap.add(&pair_id(&wtxid, &child_id), MAX_RECENT);
+        }
+        for (tx, verdict) in pair.into_iter().zip(answer.verdicts) {
+            match verdict {
+                Verdict::New { .. } => self.accepted(tx.txid(), tx.wtxid()),
+                Verdict::Refused(refusal) => self.not_taken(tx, refusal.why, None, now)?,
+                Verdict::Old { .. } | Verdict::Other(_) => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Gives the transaction to the pool. If it is new, `from` says who gave it.
     fn try_tx(&mut self, tx: Tx, from: Option<u64>, now: i64) -> Result<(), LogError> {
         let (txid, wtxid) = (tx.txid(), tx.wtxid());
@@ -174,18 +211,28 @@ impl<D: Disk> Peers<D> {
             }
             Err(refusal) => refusal.why,
         };
+        self.not_taken(tx, why, from, now)
+    }
+
+    /// If it was new, `from` says who gave it.
+    fn not_taken(&mut self, tx: Tx, why: Why, from: Option<u64>, now: i64) -> Result<(), LogError> {
+        let (txid, wtxid) = (tx.txid(), tx.wtxid());
         match (why, from) {
             (Why::Disk(error), _) => return Err(error),
             (Why::Missing, None) => return Ok(()),
             (Why::Missing, Some(id)) => {
-                let is_hopeless = tx.inputs.iter().any(|input| self.relay.refused.has(&input.from.txid));
+                // One parent may be too cheap by itself, but a pair can't have two.
+                let ids: BTreeSet<Hash> = tx.inputs.iter().map(|input| input.from.txid).collect();
+                let cheap = ids.iter().filter(|id| self.relay.cheap.has(id) && self.pool.get(id).is_none()).count();
+                let is_hopeless = cheap > 1 || ids.iter().any(|id| self.relay.refused.has(id));
                 let parents = self.missing_parents(&tx)?;
                 if is_hopeless {
                     self.relay.refused.add(&txid, MAX_RECENT);
                     self.relay.refused.add(&wtxid, MAX_RECENT);
                 } else if self.relay.hints.count(id) + parents.len() <= MAX_HINTS {
                     self.want(id, &parents, false, now);
-                    self.keep_orphan(wtxid, Orphan { tx, from: id, missing: parents, asked: [id].into() });
+                    self.relay.turns += 1;
+                    self.keep_orphan(wtxid, Orphan { tx, from: id, missing: parents, asked: [id].into(), turn: self.relay.turns });
                 } else {
                     return Ok(());
                 }
@@ -203,7 +250,13 @@ impl<D: Disk> Peers<D> {
                 self.relay.hints.forget(&txid);
                 self.relay.orphans.remove(&wtxid);
             }
-            (Why::Fee | Why::Other, _) => {
+            (Why::Fee, _) => {
+                self.relay.cheap.add(&wtxid, MAX_RECENT);
+                self.relay.orphans.remove(&wtxid);
+                self.relay.hints.forget(&wtxid);
+                return from.map_or(Ok(()), |id| self.try_pair(tx, id, now));
+            }
+            (Why::Other, _) => {
                 self.relay.refused.add(&wtxid, MAX_RECENT);
                 self.relay.orphans.remove(&wtxid);
             }
@@ -313,7 +366,7 @@ impl<D: Disk> Peers<D> {
 
     /// What was refused may be good now, and what is in these new blocks isn't wanted any more.
     pub(crate) fn relay_new_tip(&mut self, new: &[usize], is_reorg: bool) -> Result<(), LogError> {
-        self.relay.refused = Recent::default();
+        (self.relay.refused, self.relay.cheap) = (Recent::default(), Recent::default());
         if is_reorg {
             self.relay.mined = Recent::default();
         }
