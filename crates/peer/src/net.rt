@@ -1,0 +1,192 @@
+//! The sockets. Each peer has a thread that reads and one that writes, and one loop decides everything.
+
+use crate::peers::{Order, Peers};
+use crate::wire::{read_head, HEAD};
+use base::{sha256d, shown};
+use std::collections::{BTreeMap, HashSet};
+use std::io::{Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use store::disk::Disk;
+use store::log::LogError;
+
+/// As many as Core has, which keeps 11 of its 200 for those that it calls itself.
+const MAX_INBOUND: usize = 189;
+const TICK: Duration = Duration::from_millis(100);
+const CALL_TIME: Duration = Duration::from_secs(5);
+const PIECE: usize = 64 << 10;
+
+enum Event {
+    Caller(TcpStream),
+    /// A call of ours was answered, or not.
+    Called(SocketAddr, Option<TcpStream>),
+    Message(u64, String, Vec<u8>),
+    Sent(u64, usize),
+    Gone(u64),
+}
+
+struct Link {
+    stream: TcpStream,
+    target: Option<SocketAddr>,
+    out: Sender<Vec<u8>>,
+    /// Lets the next message come.
+    go: Sender<()>,
+    is_waiting: bool,
+}
+
+pub fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as i64)
+}
+
+/// Serves callers, and keeps a connection to each of the targets. It only returns if the disk fails.
+pub fn run<D: Disk>(mut peers: Peers<D>, listener: Option<TcpListener>, targets: &[SocketAddr]) -> LogError {
+    let (events, inbox) = channel();
+    if let Some(listener) = listener {
+        let events = events.clone();
+        thread::spawn(move || accept(listener, events));
+    }
+    let magic = peers.chain.network().magic;
+    let mut links: BTreeMap<u64, Link> = BTreeMap::new();
+    let (mut last_id, mut calling, mut next_call) = (0, HashSet::new(), Instant::now());
+    let (mut next_tick, mut tip) = (Instant::now(), usize::MAX);
+    loop {
+        let result = match inbox.recv_timeout(next_tick.saturating_duration_since(Instant::now())) {
+            Ok(Event::Caller(stream)) => {
+                if peers.count(true) < MAX_INBOUND {
+                    last_id += 1;
+                    if let Ok(link) = start(magic, last_id, stream, None, &events) {
+                        links.insert(last_id, link);
+                        peers.connected(last_id, true, now());
+                    }
+                }
+                Ok(())
+            }
+            Ok(Event::Called(target, stream)) => {
+                calling.remove(&target);
+                last_id += 1;
+                if let Some(link) = stream.and_then(|stream| start(magic, last_id, stream, Some(target), &events).ok()) {
+                    links.insert(last_id, link);
+                    peers.connected(last_id, false, now());
+                }
+                Ok(())
+            }
+            Ok(Event::Message(id, command, payload)) => {
+                if let Some(link) = links.get_mut(&id) {
+                    link.is_waiting = true;
+                }
+                peers.received(id, &command, &payload, now())
+            }
+            Ok(Event::Sent(id, bytes)) => peers.sent(id, bytes),
+            Ok(Event::Gone(id)) => {
+                peers.gone(id);
+                links.remove(&id);
+                Ok(())
+            }
+            Err(_) => Ok(()),
+        };
+        if let Err(error) = result {
+            return error;
+        }
+        if Instant::now() >= next_tick {
+            next_tick = Instant::now() + TICK;
+            peers.tick(now());
+        }
+        if Instant::now() >= next_call {
+            next_call = Instant::now() + CALL_TIME;
+            for target in targets {
+                if links.values().all(|link| link.target != Some(*target)) && calling.insert(*target) {
+                    let (events, target) = (events.clone(), *target);
+                    thread::spawn(move || events.send(Event::Called(target, TcpStream::connect_timeout(&target, CALL_TIME).ok())));
+                }
+            }
+        }
+        for order in peers.orders() {
+            match order {
+                Order::Send(id, bytes) => {
+                    if let Some(link) = links.get(&id) {
+                        // If its thread has ended, we will hear of that.
+                        let _ = link.out.send(bytes);
+                    }
+                }
+                Order::Drop(id, reason) => {
+                    println!("peer {id} dropped: {reason}");
+                    if let Some(link) = links.remove(&id) {
+                        let _ = link.stream.shutdown(Shutdown::Both);
+                    }
+                }
+            }
+        }
+        for (id, link) in links.iter_mut().filter(|(_, link)| link.is_waiting) {
+            if peers.is_ready(*id) {
+                link.is_waiting = false;
+                let _ = link.go.send(());
+            }
+        }
+        if peers.chain.tip() != tip {
+            tip = peers.chain.tip();
+            let entry = peers.chain.entry(tip);
+            println!("tip {} {}", entry.height, shown(&entry.hash));
+        }
+    }
+}
+
+fn accept(listener: TcpListener, events: Sender<Event>) {
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if events.send(Event::Caller(stream)).is_err() {
+                    return;
+                }
+            }
+            // Such as too many open files, which may pass.
+            Err(_) => thread::sleep(TICK),
+        }
+    }
+}
+
+fn start(magic: [u8; 4], id: u64, stream: TcpStream, target: Option<SocketAddr>, events: &Sender<Event>) -> std::io::Result<Link> {
+    let (out, letters) = channel::<Vec<u8>>();
+    let (go, gate) = channel();
+    let (mut from, mut to) = (stream.try_clone()?, stream.try_clone()?);
+    stream.set_nodelay(true)?;
+    let (reading, writing) = (events.clone(), events.clone());
+    // The first message may come at once.
+    let _ = go.send(());
+    thread::Builder::new().spawn(move || {
+        let _ = read(magic, id, &mut from, &gate, &reading);
+        let _ = from.shutdown(Shutdown::Both);
+        let _ = reading.send(Event::Gone(id));
+    })?;
+    thread::Builder::new().spawn(move || {
+        while let Ok(bytes) = letters.recv() {
+            if to.write_all(&bytes).is_err() || writing.send(Event::Sent(id, bytes.len())).is_err() {
+                let _ = to.shutdown(Shutdown::Both);
+                return;
+            }
+        }
+    })?;
+    Ok(Link { stream, target, out, go, is_waiting: false })
+}
+
+/// Reads messages until the connection ends or makes no sense.
+fn read(magic: [u8; 4], id: u64, from: &mut TcpStream, gate: &Receiver<()>, events: &Sender<Event>) -> Option<()> {
+    loop {
+        let mut head = [0; HEAD];
+        from.read_exact(&mut head).ok()?;
+        let head = read_head(magic, &head)?;
+        // The memory grows with what has come, not with what was announced.
+        let mut payload = Vec::new();
+        while payload.len() < head.size {
+            let start = payload.len();
+            payload.resize(head.size.min(start + PIECE), 0);
+            from.read_exact(&mut payload[start..]).ok()?;
+        }
+        if head.command.is_empty() || sha256d(&payload)[..4] != head.checksum {
+            continue;
+        }
+        gate.recv().ok()?;
+        events.send(Event::Message(id, head.command, payload)).ok()?;
+    }
+}

@@ -1,0 +1,786 @@
+//! What to say to each peer, and what to make of what it says.
+
+use crate::headers::LowWork;
+use crate::wire::{message, read_item, read_locator, write_items, write_locator, Item, Version};
+use crate::wire::{AGENT, MSG_BLOCK, MSG_TX, MSG_WTX, NODE_NETWORK, NODE_WITNESS, VERSION, WITNESS};
+use base::block::{Block, Header};
+use base::codec::{read_list, read_size, write_size};
+use base::{sha256d, Hash};
+use chain::{add, is_enough, work_of_bits, Chain, Fail, Work};
+use prim::{DecodeError, Reader, Writer};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use store::disk::Disk;
+use store::log::LogError;
+
+const MAX_HEADERS: usize = 2000;
+const MAX_ITEMS: usize = 50_000;
+/// How many blocks we ask of one peer at a time, and how far ahead of those we have.
+const MAX_IN_FLIGHT: usize = 16;
+const WINDOW: u32 = 1024;
+/// A peer with more new blocks than this to hear of has to ask by itself.
+const MAX_NEWS: usize = 8;
+/// A peer that hasn't taken so many bytes of ours gets no answers for now.
+const MAX_QUEUED: usize = 1_000_000;
+
+// All times are in milliseconds.
+const SECOND: i64 = 1000;
+const MINUTE: i64 = 60 * SECOND;
+const DAY: i64 = 24 * 60 * MINUTE;
+const HANDSHAKE: i64 = MINUTE;
+const PING_EVERY: i64 = 2 * MINUTE;
+const PING_ANSWER: i64 = 20 * MINUTE;
+const HEADERS_ANSWER: i64 = 2 * MINUTE;
+const HEADERS_ALL: i64 = 15 * MINUTE;
+const BLOCK_TIME: i64 = 10 * MINUTE;
+const STALLING: (i64, i64) = (2 * SECOND, 64 * SECOND);
+/// A block that left the best chain is given for so long.
+const OLD: i64 = 30 * DAY;
+
+/// What the owner of the sockets has to do.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Order {
+    Send(u64, Vec<u8>),
+    /// Close the connection, for this reason.
+    Drop(u64, String),
+}
+
+/// Why a message had no effect, or its sender has to go.
+enum Trouble {
+    /// Core drops a message that it can't read, without a word.
+    Unreadable,
+    Disk(LogError),
+}
+
+impl From<DecodeError> for Trouble {
+    fn from(_: DecodeError) -> Trouble {
+        Trouble::Unreadable
+    }
+}
+
+impl From<LogError> for Trouble {
+    fn from(error: LogError) -> Trouble {
+        Trouble::Disk(error)
+    }
+}
+
+#[derive(Default)]
+struct Peer {
+    is_inbound: bool,
+    since: i64,
+    version: Option<Version>,
+    /// It has said verack, so everything else may follow.
+    is_ready: bool,
+    ping: Option<u64>,
+    ping_time: i64,
+    /// Since when it owes us headers.
+    asked: Option<i64>,
+    /// The best block that it has, and one that we don't know.
+    best: Option<usize>,
+    unknown: Option<Hash>,
+    /// The last header that we told it.
+    told: Option<usize>,
+    /// Up to here, its chain is here too.
+    common: usize,
+    /// Until when the headers up to now have to be here, if it is asked for all.
+    syncing: Option<i64>,
+    low_work: Option<LowWork>,
+    was_asked_for_news: bool,
+    wants_headers: bool,
+    knows_we_want_headers: bool,
+    news: Vec<usize>,
+    in_flight: Vec<usize>,
+    /// Since when the first of those is due.
+    due_since: i64,
+    /// Since when it alone holds up the others.
+    stalling: Option<i64>,
+    wanted: VecDeque<Item>,
+    queued: usize,
+}
+
+impl Peer {
+    fn has_blocks(&self) -> bool {
+        let both = NODE_NETWORK | NODE_WITNESS;
+        self.version.as_ref().is_some_and(|version| version.services & both == both)
+    }
+}
+
+pub struct Peers<D> {
+    pub chain: Chain<D>,
+    peers: BTreeMap<u64, Peer>,
+    in_flight: HashMap<usize, u64>,
+    /// Once the chain has caught up with the clock, this stays.
+    has_synced: bool,
+    stalling: i64,
+    /// The last block whose news made us ask a peer that we don't sync from.
+    last_news: Hash,
+    seed: [u8; 32],
+    count: u64,
+    /// By this we know a connection to ourselves.
+    nonce: u64,
+    orders: Vec<Order>,
+}
+
+impl<D: Disk> Peers<D> {
+    /// `seed` has to be random and secret.
+    pub fn new(chain: Chain<D>, seed: [u8; 32]) -> Peers<D> {
+        let mut peers = Peers {
+            chain,
+            peers: BTreeMap::new(),
+            in_flight: HashMap::new(),
+            has_synced: false,
+            stalling: STALLING.0,
+            last_news: [0; 32],
+            seed,
+            count: 0,
+            nonce: 0,
+            orders: Vec::new(),
+        };
+        peers.nonce = peers.random();
+        peers
+    }
+
+    fn secret(&mut self) -> [u8; 32] {
+        self.count += 1;
+        sha256d(&[self.seed.as_slice(), &self.count.to_le_bytes()].concat())
+    }
+
+    fn random(&mut self) -> u64 {
+        let secret = self.secret();
+        u64::from_le_bytes(std::array::from_fn(|at| secret[at]))
+    }
+
+    /// What has to be done after the last calls.
+    pub fn orders(&mut self) -> Vec<Order> {
+        std::mem::take(&mut self.orders)
+    }
+
+    pub fn count(&self, is_inbound: bool) -> usize {
+        self.peers.values().filter(|peer| peer.is_inbound == is_inbound).count()
+    }
+
+    fn send(&mut self, id: u64, command: &str, payload: &[u8]) {
+        if let Some(peer) = self.peers.get_mut(&id) {
+            let bytes = message(self.chain.network().magic, command, payload);
+            peer.queued += bytes.len();
+            self.orders.push(Order::Send(id, bytes));
+        }
+    }
+
+    fn drop(&mut self, id: u64, reason: &str) {
+        if self.gone(id) {
+            self.orders.push(Order::Drop(id, reason.to_string()));
+        }
+    }
+
+    /// As in Core, a peer that the owner chose stays whatever it does.
+    fn punish(&mut self, id: u64, reason: &str) {
+        if self.peers.get(&id).is_some_and(|peer| peer.is_inbound) {
+            self.drop(id, reason);
+        }
+    }
+
+    /// There is a new connection. `now` is always the clock's time in milliseconds.
+    pub fn connected(&mut self, id: u64, is_inbound: bool, now: i64) {
+        self.peers.insert(id, Peer { is_inbound, since: now, ..Peer::default() });
+        if !is_inbound {
+            self.send_version(id, now);
+        }
+    }
+
+    /// The connection has ended. It says whether there was one.
+    pub fn gone(&mut self, id: u64) -> bool {
+        self.in_flight.retain(|_, from| *from != id);
+        self.peers.remove(&id).is_some()
+    }
+
+    /// So many bytes have left for this peer.
+    pub fn sent(&mut self, id: u64, bytes: usize) -> Result<(), LogError> {
+        if let Some(peer) = self.peers.get_mut(&id) {
+            peer.queued = peer.queued.saturating_sub(bytes);
+        }
+        self.serve(id)
+    }
+
+    /// Whether the next message of this peer may come. It waits until the peer has taken the answers to the last.
+    pub fn is_ready(&self, id: u64) -> bool {
+        self.peers.get(&id).is_none_or(|peer| peer.wanted.is_empty() && peer.queued < MAX_QUEUED)
+    }
+
+    /// Time has passed. This wants to be called several times each second.
+    pub fn tick(&mut self, now: i64) {
+        let ids: Vec<u64> = self.peers.keys().copied().collect();
+        ids.into_iter().for_each(|id| self.act(id, now));
+    }
+
+    /// A message has come. An error is one of the disk, and the process has to end.
+    pub fn received(&mut self, id: u64, command: &str, payload: &[u8], now: i64) -> Result<(), LogError> {
+        let tip = self.chain.tip();
+        match self.handle(id, command, &mut Reader::new(payload), now) {
+            Ok(()) | Err(Trouble::Unreadable) => {}
+            Err(Trouble::Disk(error)) => return Err(error),
+        }
+        self.serve(id)?;
+        if self.chain.tip() != tip {
+            self.new_tip(tip, now);
+            self.tick(now);
+        } else {
+            self.act(id, now);
+        }
+        Ok(())
+    }
+
+    fn handle(&mut self, id: u64, command: &str, input: &mut Reader, now: i64) -> Result<(), Trouble> {
+        let Some(peer) = self.peers.get_mut(&id) else { return Ok(()) };
+        if command == "version" {
+            return self.version(id, input, now);
+        }
+        // Before the version there may be nothing else, and before the verack only what belongs to the handshake.
+        if peer.version.is_none() || !(peer.is_ready || command == "verack") {
+            return Ok(());
+        }
+        match command {
+            "verack" => peer.is_ready = true,
+            "sendheaders" => peer.wants_headers = true,
+            "ping" => {
+                let nonce = input.u64()?;
+                self.send(id, "pong", &nonce.to_le_bytes());
+            }
+            "pong" => {
+                let nonce = input.u64()?;
+                if peer.ping == Some(nonce) {
+                    peer.ping = None;
+                }
+            }
+            "inv" => self.news(id, input, now)?,
+            "getdata" => {
+                let items = read_list(input, read_item)?;
+                if items.len() > MAX_ITEMS {
+                    self.punish(id, "getdata with too many items");
+                } else {
+                    peer.wanted.extend(items);
+                }
+            }
+            "getheaders" => self.give_headers(id, input)?,
+            "headers" => self.headers(id, input, now)?,
+            "block" => self.block(id, input, now)?,
+            // We don't offer these services, so nobody may ask for them.
+            "filterload" | "filteradd" | "filterclear" | "mempool" => self.drop(id, "asks for Bloom filters"),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn send_version(&mut self, id: u64, now: i64) {
+        let version = Version {
+            version: VERSION,
+            services: NODE_NETWORK | NODE_WITNESS,
+            time: now / SECOND,
+            nonce: self.nonce,
+            agent: AGENT.to_string(),
+            height: self.chain.best().len() as u32 - 1,
+            relay: false,
+        };
+        self.send(id, "version", &version.encode());
+    }
+
+    fn version(&mut self, id: u64, input: &mut Reader, now: i64) -> Result<(), Trouble> {
+        let Some(peer) = self.peers.get_mut(&id) else { return Ok(()) };
+        if peer.version.is_some() {
+            return Ok(());
+        }
+        let version = Version::read(input)?;
+        // The first version that asks for headers, which Core has as its oldest too.
+        if version.version < 31_800 {
+            self.drop(id, "too old a version");
+            return Ok(());
+        }
+        if peer.is_inbound && version.nonce == self.nonce {
+            self.drop(id, "connected to ourselves");
+            return Ok(());
+        }
+        peer.version = Some(version);
+        if peer.is_inbound {
+            self.send_version(id, now);
+        }
+        self.send(id, "verack", &[]);
+        Ok(())
+    }
+
+    /// Whether the chain is still far behind the clock.
+    fn is_syncing(&mut self, now: i64) -> bool {
+        let tip = self.chain.entry(self.chain.tip());
+        let is_late = tip.work < self.chain.network().min_work || (tip.header.time as i64) * SECOND < now - DAY;
+        self.has_synced |= !is_late;
+        !self.has_synced
+    }
+
+    fn ask_headers(&mut self, id: u64, locator: &[Hash], now: i64) -> bool {
+        let Some(peer) = self.peers.get_mut(&id) else { return false };
+        if peer.asked.is_some_and(|since| now - since <= HEADERS_ANSWER) {
+            return false;
+        }
+        peer.asked = Some(now);
+        self.send(id, "getheaders", &write_locator(locator));
+        true
+    }
+
+    fn leading(&self) -> usize {
+        let leading = self.chain.leading();
+        leading[leading.len() - 1]
+    }
+
+    /// The peer has this block.
+    fn has(&mut self, id: u64, hash: Option<Hash>) {
+        let Some(peer) = self.peers.get_mut(&id) else { return };
+        for hash in [peer.unknown.take(), hash].into_iter().flatten() {
+            match self.chain.find(&hash) {
+                Some(at) => {
+                    let work = |at: usize| self.chain.entry(at).work;
+                    if peer.best.is_none_or(|best| work(at) >= work(best)) {
+                        peer.best = Some(at);
+                    }
+                }
+                None => peer.unknown = Some(hash),
+            }
+        }
+    }
+
+    fn news(&mut self, id: u64, input: &mut Reader, now: i64) -> Result<(), Trouble> {
+        let items = read_list(input, read_item)?;
+        if items.len() > MAX_ITEMS {
+            self.punish(id, "inv with too many items");
+            return Ok(());
+        }
+        let mut last = None;
+        for (_, hash) in items.into_iter().filter(|(kind, _)| kind & !WITNESS == MSG_BLOCK) {
+            self.has(id, Some(hash));
+            if self.chain.find(&hash).is_none() {
+                last = Some(hash);
+            }
+        }
+        // Whoever tells of blocks this way has more to tell, whose headers have to come first.
+        let (Some(hash), Some(peer)) = (last, self.peers.get_mut(&id)) else { return Ok(()) };
+        if peer.syncing.is_none() {
+            if peer.was_asked_for_news || hash == self.last_news {
+                return Ok(());
+            }
+            peer.was_asked_for_news = true;
+            self.last_news = hash;
+        }
+        let locator = self.chain.locator(self.leading());
+        self.ask_headers(id, &locator, now);
+        Ok(())
+    }
+
+    fn give_headers(&mut self, id: u64, input: &mut Reader) -> Result<(), Trouble> {
+        let (locator, stop) = read_locator(input)?;
+        let Some(locator) = locator else {
+            self.drop(id, "too long a locator");
+            return Ok(());
+        };
+        let (chain, tip) = (&self.chain, self.chain.tip());
+        let mut given: Vec<usize> = Vec::new();
+        if chain.entry(tip).work >= chain.network().min_work {
+            if locator.is_empty() {
+                let Some(at) = chain.find(&stop).filter(|at| self.may_give(*at)) else { return Ok(()) };
+                given.push(at);
+            } else {
+                let first = chain.entry(chain.fork_of(&locator)).height as usize + 1;
+                for at in chain.best().iter().skip(first).take(MAX_HEADERS) {
+                    given.push(*at);
+                    if chain.entry(*at).hash == stop {
+                        break;
+                    }
+                }
+            }
+            if let Some(peer) = self.peers.get_mut(&id) {
+                peer.told = Some(given.last().copied().unwrap_or(tip));
+            }
+        }
+        self.send_headers(id, &given);
+        Ok(())
+    }
+
+    fn send_headers(&mut self, id: u64, given: &[usize]) {
+        let mut out = Writer::new();
+        write_size(&mut out, given.len());
+        for at in given {
+            self.chain.entry(*at).header.write(&mut out);
+            // How many transactions follow.
+            out.u8(0);
+        }
+        self.send(id, "headers", &out.finish());
+    }
+
+    /// Whether we give out this block. One that was never checked, or that left the best chain long ago, would tell
+    /// strangers who we are.
+    fn may_give(&self, at: usize) -> bool {
+        let entry = self.chain.entry(at);
+        let age = self.chain.entry(self.leading()).header.time as i64 - entry.header.time as i64;
+        self.chain.is_in_best(at) || (entry.was_in_best() && !entry.is_failed && age * SECOND < OLD)
+    }
+
+    /// Answers what the peer wants, as long as it takes the answers.
+    fn serve(&mut self, id: u64) -> Result<(), LogError> {
+        let mut missing = Vec::new();
+        while let Some(peer) = self.peers.get_mut(&id).filter(|peer| peer.queued < MAX_QUEUED) {
+            let Some((kind, hash)) = peer.wanted.pop_front() else { break };
+            match kind & !WITNESS {
+                MSG_BLOCK => {
+                    if let Some(at) = self.chain.find(&hash).filter(|at| self.may_give(*at)) {
+                        let block = self.chain.block(at)?;
+                        let has_witness = kind & WITNESS != 0;
+                        let bytes = if has_witness { block.encode() } else { block.encode_without_witness() };
+                        self.send(id, "block", &bytes);
+                    }
+                }
+                MSG_TX | MSG_WTX => missing.push((kind, hash)),
+                _ => {}
+            }
+        }
+        if !missing.is_empty() {
+            self.send(id, "notfound", &write_items(&missing));
+        }
+        Ok(())
+    }
+
+    /// The work that a chain needs for us to store its headers: that of ours a day ago, or the network's least.
+    fn enough(&self) -> Work {
+        let (network, best) = (self.chain.network(), self.chain.best());
+        let near = self.chain.entry(best[best.len().saturating_sub(145)]).work;
+        near.max(network.min_work)
+    }
+
+    fn headers(&mut self, id: u64, input: &mut Reader, now: i64) -> Result<(), Trouble> {
+        let count = read_size(input)?;
+        if count > MAX_HEADERS {
+            self.punish(id, "too many headers");
+            return Ok(());
+        }
+        let mut headers: Vec<Header> = Vec::new();
+        for _ in 0..count {
+            headers.push(Header::read(input)?);
+            read_size(input)?;
+        }
+        let Some(peer) = self.peers.get_mut(&id) else { return Ok(()) };
+        let low_work = peer.low_work.take();
+        let Some(last) = headers.last().map(Header::hash) else {
+            peer.asked = None;
+            return Ok(());
+        };
+        let limit = self.chain.network().limit;
+        if !headers.iter().all(|header| is_enough(&header.hash(), header.bits, &limit)) {
+            self.punish(id, "a header without work");
+            return Ok(());
+        }
+        if headers.windows(2).any(|pair| pair[1].previous != pair[0].hash()) {
+            self.punish(id, "headers that don't follow each other");
+            return Ok(());
+        }
+        let is_full = count == MAX_HEADERS;
+
+        let mut has_enough = false;
+        if let Some(mut low_work) = low_work {
+            // If they don't fit, they may still be the start of something else.
+            if let Some(progress) = low_work.go_on(self.chain.entry(low_work.start), &headers, is_full) {
+                self.go_on(id, low_work, progress.next, now);
+                headers = progress.ready;
+                has_enough = true;
+            }
+        }
+        let Some(first) = headers.first() else { return Ok(()) };
+        let Some(start) = self.chain.find(&first.previous) else {
+            let locator = self.chain.locator(self.leading());
+            self.ask_headers(id, &locator, now);
+            self.has(id, Some(last));
+            return Ok(());
+        };
+        if let Some(peer) = self.peers.get_mut(&id) {
+            peer.asked = None;
+        }
+        let chain = &self.chain;
+        let is_known = |at: usize| chain.is_in_best(at) || chain.ancestor(self.leading(), chain.entry(at).height) == at;
+        has_enough |= chain.find(&last).is_some_and(is_known);
+        let work = headers.iter().fold(chain.entry(start).work, |work, header| add(&work, &work_of_bits(header.bits)));
+        let enough = self.enough();
+        if !has_enough && work < enough {
+            // Unless there is more to come, this chain isn't worth it.
+            if is_full {
+                let seconds = now / SECOND - self.chain.median_time(start) + 2 * 60 * 60;
+                let secret = self.secret();
+                let entry = self.chain.entry(start);
+                let mut low_work = LowWork::new(self.chain.network(), enough, start, entry, seconds, secret);
+                if let Some(progress) = low_work.go_on(entry, &headers, is_full) {
+                    self.go_on(id, low_work, progress.next, now);
+                }
+            }
+            return Ok(());
+        }
+
+        let at = match self.chain.accept_headers(&headers, now / SECOND) {
+            Ok(numbers) => numbers[numbers.len() - 1],
+            Err(Fail::Rejected(reject)) => {
+                self.judge(id, &reject.reason);
+                return Ok(());
+            }
+            Err(Fail::Disk(error)) => return Err(error.into()),
+        };
+        self.has(id, Some(self.chain.entry(at).hash));
+        if is_full && self.peers.get(&id).is_some_and(|peer| peer.low_work.is_none()) {
+            let locator = self.chain.locator(at);
+            self.ask_headers(id, &locator, now);
+        }
+        Ok(())
+    }
+
+    /// Asks for what follows in a chain with little work so far, unless that is over.
+    fn go_on(&mut self, id: u64, low_work: LowWork, next: Option<Hash>, now: i64) {
+        let (Some(next), Some(peer)) = (next, self.peers.get_mut(&id)) else { return };
+        let locator = [vec![next], self.chain.locator(low_work.start)].concat();
+        peer.low_work = Some(low_work);
+        peer.asked = None;
+        self.ask_headers(id, &locator, now);
+    }
+
+    /// The peer gave us a header or block that isn't valid.
+    fn judge(&mut self, id: u64, reason: &str) {
+        // Clocks differ. And an inbound peer may not know what we found out about an old block.
+        if reason != "time-too-new" && reason != "duplicate-invalid" {
+            self.punish(id, reason);
+        }
+    }
+
+    fn block(&mut self, id: u64, input: &mut Reader, now: i64) -> Result<(), Trouble> {
+        let bytes = input.take(input.remaining())?;
+        let block = Block::decode(bytes)?;
+        let hash = block.header.hash();
+        let known = self.chain.find(&hash);
+        let is_wanted = known.is_some_and(|at| self.in_flight.contains_key(&at));
+        if let Some(at) = known.filter(|at| self.in_flight.get(at) == Some(&id)) {
+            self.arrived(id, at, now);
+        }
+        if let (None, Some(parent)) = (known, self.chain.find(&block.header.previous)) {
+            if add(&self.chain.entry(parent).work, &work_of_bits(block.header.bits)) < self.enough() {
+                return Ok(());
+            }
+        }
+        match self.chain.accept_block(&block, is_wanted, now / SECOND) {
+            Ok(_) => self.has(id, Some(hash)),
+            Err(Fail::Rejected(reject)) => self.judge(id, &reject.reason),
+            Err(Fail::Disk(error)) => return Err(error.into()),
+        }
+        Ok(())
+    }
+
+    fn arrived(&mut self, id: u64, at: usize, now: i64) {
+        self.in_flight.remove(&at);
+        if let Some(peer) = self.peers.get_mut(&id) {
+            if peer.in_flight.first() == Some(&at) {
+                peer.due_since = now;
+            }
+            peer.in_flight.retain(|other| *other != at);
+            peer.stalling = None;
+        }
+    }
+
+    /// Tells all of the blocks that weren't in the best chain with the tip `old`.
+    fn new_tip(&mut self, old: usize, now: i64) {
+        self.stalling = (self.stalling * 85 / 100).max(STALLING.0);
+        if self.is_syncing(now) {
+            return;
+        }
+        let (mut news, mut at) = (Vec::new(), self.chain.tip());
+        while news.len() < MAX_NEWS && self.chain.ancestor(old, self.chain.entry(at).height) != at {
+            news.push(at);
+            at = self.chain.entry(at).parent;
+        }
+        news.reverse();
+        for peer in self.peers.values_mut().filter(|peer| peer.is_ready) {
+            peer.news.extend(&news);
+        }
+    }
+
+    /// Does for this peer what is due, apart from answers.
+    fn act(&mut self, id: u64, now: i64) {
+        self.has(id, None);
+        let Some(peer) = self.peers.get_mut(&id) else { return };
+        if !peer.is_ready {
+            if now - peer.since > HANDSHAKE {
+                self.drop(id, "no handshake");
+            }
+            return;
+        }
+        if peer.ping.is_some() {
+            if now - peer.ping_time > PING_ANSWER {
+                self.drop(id, "no answer to a ping");
+                return;
+            }
+        } else if now - peer.ping_time > PING_EVERY {
+            let nonce = self.random();
+            if let Some(peer) = self.peers.get_mut(&id) {
+                (peer.ping, peer.ping_time) = (Some(nonce), now);
+            }
+            self.send(id, "ping", &nonce.to_le_bytes());
+        }
+        self.start_headers(id, now);
+        self.tell_news(id);
+        if let Some(reason) = self.is_too_slow(id, now) {
+            self.drop(id, reason);
+            return;
+        }
+        self.ask_blocks(id, now);
+    }
+
+    /// Asks for all headers: one peer while we are far behind, and later all of them.
+    fn start_headers(&mut self, id: u64, now: i64) {
+        let Some(peer) = self.peers.get(&id) else { return };
+        let (best, min_work) = (self.leading(), self.chain.network().min_work);
+        let wants = peer.best.is_some_and(|best| self.chain.entry(best).work > min_work);
+        if wants && !peer.knows_we_want_headers {
+            self.send(id, "sendheaders", &[]);
+        }
+        let age = now - self.chain.entry(best).header.time as i64 * SECOND;
+        let is_first = self.is_source(id) && self.peers.values().all(|peer| peer.syncing.is_none());
+        let Some(peer) = self.peers.get_mut(&id) else { return };
+        peer.knows_we_want_headers |= wants;
+        if peer.syncing.is_none() && peer.has_blocks() && (is_first || age < DAY) {
+            // From one before, so that there is an answer that tells us what the peer has.
+            let locator = self.chain.locator(self.chain.entry(best).parent);
+            if self.ask_headers(id, &locator, now) {
+                if let Some(peer) = self.peers.get_mut(&id) {
+                    // A millisecond for each header that there may be.
+                    peer.syncing = Some(now + HEADERS_ALL + age.max(0) / BLOCK_TIME);
+                }
+            }
+        }
+    }
+
+    /// Whether we load from this peer while we are far behind: rather from those that we chose.
+    fn is_source(&self, id: u64) -> bool {
+        let is_chosen = |peer: &Peer| !peer.is_inbound && peer.has_blocks();
+        self.peers.get(&id).is_some_and(|peer| {
+            is_chosen(peer) || (peer.has_blocks() && (self.in_flight.is_empty() || !self.peers.values().any(is_chosen)))
+        })
+    }
+
+    fn has_header(&self, peer: &Peer, at: usize) -> bool {
+        let height = self.chain.entry(at).height;
+        [peer.best, peer.told].into_iter().flatten().any(|end| self.chain.ancestor(end, height) == at)
+    }
+
+    /// Tells of new blocks, with their headers if the peer wants those and knows the one before.
+    fn tell_news(&mut self, id: u64) {
+        let Some(peer) = self.peers.get_mut(&id) else { return };
+        let news = std::mem::take(&mut peer.news);
+        let Some(peer) = self.peers.get(&id) else { return };
+        let Some(last) = news.last().copied() else { return };
+        let new: Vec<usize> = news.iter().copied().skip_while(|at| self.has_header(peer, *at)).collect();
+        let Some(first) = new.first() else { return };
+        let follows = |pair: &[usize]| self.chain.entry(pair[1]).parent == pair[0];
+        let fits = peer.wants_headers
+            && news.len() <= MAX_NEWS
+            && news.iter().all(|at| self.chain.is_in_best(*at))
+            && news.windows(2).all(follows)
+            && self.has_header(peer, self.chain.entry(*first).parent);
+        if fits {
+            self.send_headers(id, &new);
+            if let Some(peer) = self.peers.get_mut(&id) {
+                peer.told = Some(last);
+            }
+        } else if !self.has_header(peer, last) {
+            let hash = self.chain.entry(last).hash;
+            self.send(id, "inv", &write_items(&[(MSG_BLOCK, hash)]));
+        }
+    }
+
+    fn is_too_slow(&mut self, id: u64, now: i64) -> Option<&'static str> {
+        let others = self.peers.values().filter(|peer| !peer.in_flight.is_empty()).count() as i64 - 1;
+        let best_time = self.chain.entry(self.leading()).header.time as i64 * SECOND;
+        let syncing = self.peers.values().filter(|peer| peer.syncing.is_some()).count();
+        let has_other = self.peers.iter().any(|(other, peer)| *other != id && !peer.is_inbound && peer.has_blocks());
+        let peer = self.peers.get_mut(&id)?;
+        if peer.stalling.is_some_and(|since| now - since > self.stalling) {
+            // The next one gets more time, in case our own line is the slow one.
+            self.stalling = (self.stalling * 2).min(STALLING.1);
+            return Some("holds up the other blocks");
+        }
+        if !peer.in_flight.is_empty() && now - peer.due_since > BLOCK_TIME + BLOCK_TIME / 2 * others {
+            return Some("a block doesn't come");
+        }
+        let is_late = peer.syncing.is_some_and(|until| now > until);
+        if is_late && best_time <= now - DAY && syncing == 1 && has_other {
+            return Some("the headers don't come");
+        }
+        if best_time > now - DAY && peer.syncing.is_some() {
+            peer.syncing = Some(i64::MAX);
+        }
+        None
+    }
+
+    fn ask_blocks(&mut self, id: u64, now: i64) {
+        let is_syncing = self.is_syncing(now);
+        if is_syncing && !self.is_source(id) {
+            return;
+        }
+        let Some(peer) = self.peers.get_mut(&id) else { return };
+        let (chain, tip) = (&self.chain, self.chain.tip());
+        let Some(best) = peer.best.filter(|_| peer.has_blocks() && peer.in_flight.len() < MAX_IN_FLIGHT) else { return };
+        let work = chain.entry(best).work;
+        if work < chain.entry(tip).work || work < chain.network().min_work {
+            return;
+        }
+        // Up to where all blocks of its chain are here.
+        if chain.ancestor(best, chain.entry(peer.common).height) != peer.common {
+            peer.common = 0;
+        }
+        let mut fork = chain.ancestor(best, chain.entry(tip).height);
+        while !chain.is_in_best(fork) {
+            fork = chain.entry(fork).parent;
+        }
+        if chain.entry(fork).height > chain.entry(peer.common).height {
+            peer.common = fork;
+        }
+        let start = chain.entry(peer.common).height;
+        let mut path = Vec::new();
+        let mut at = chain.ancestor(best, start.saturating_add(WINDOW + 1));
+        while at != peer.common {
+            path.push(at);
+            at = chain.entry(at).parent;
+        }
+        let (mut wanted, mut holder) = (Vec::new(), None);
+        for at in path.into_iter().rev() {
+            let entry = chain.entry(at);
+            if entry.is_failed {
+                break;
+            }
+            if entry.has_block() {
+                if entry.is_ready() {
+                    peer.common = at;
+                }
+            } else if let Some(from) = self.in_flight.get(&at) {
+                holder = holder.or(Some(*from));
+            } else if entry.height > start + WINDOW {
+                // Only one block keeps us from going on, and another peer has been asked for it.
+                if let (true, true, Some(from)) = (wanted.is_empty(), peer.in_flight.is_empty(), holder.filter(|from| *from != id)) {
+                    if let Some(holder) = self.peers.get_mut(&from) {
+                        holder.stalling.get_or_insert(now);
+                    }
+                }
+                break;
+            } else {
+                wanted.push(at);
+                if peer.in_flight.len() + wanted.len() == MAX_IN_FLIGHT {
+                    break;
+                }
+            }
+        }
+        let Some(peer) = self.peers.get_mut(&id).filter(|_| !wanted.is_empty()) else { return };
+        if peer.in_flight.is_empty() {
+            peer.due_since = now;
+        }
+        peer.in_flight.extend(&wanted);
+        self.in_flight.extend(wanted.iter().map(|at| (*at, id)));
+        let items: Vec<Item> = wanted.iter().map(|at| (MSG_BLOCK | WITNESS, self.chain.entry(*at).hash)).collect();
+        self.send(id, "getdata", &write_items(&items));
+    }
+}

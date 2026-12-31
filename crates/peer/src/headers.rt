@@ -1,0 +1,116 @@
+//! Headers of a chain that has too little work so far (Core's `headerssync.cpp`).
+//!
+//! Storing them would let anybody fill our memory with headers that cost nothing. So we go through them twice. The
+//! first time only the work is added up, and a secret bit of every so many headers is kept. Once there is enough work,
+//! we ask again from the start, and take the headers whose bits, and those of many after them, are the same.
+
+use base::block::Header;
+use base::{sha256d, Hash};
+use chain::{add, work_of_bits, Network, Work};
+use std::collections::VecDeque;
+
+/// The end of a chain that grows.
+#[derive(Clone, Copy)]
+struct End {
+    height: u32,
+    hash: Hash,
+    bits: u32,
+    work: Work,
+}
+
+pub(crate) struct LowWork {
+    network: Network,
+    enough: Work,
+    /// The entry of the chain that the headers follow.
+    pub(crate) start: usize,
+    end: End,
+    secret: [u8; 32],
+    offset: u32,
+    bits: VecDeque<bool>,
+    most_bits: u64,
+    /// In the second round, where that has come to, and the headers that wait.
+    again: Option<(End, VecDeque<Header>)>,
+}
+
+pub(crate) struct Progress {
+    /// These are worth to be stored.
+    pub(crate) ready: Vec<Header>,
+    /// After which one we have to ask for more, if so. Otherwise this is over.
+    pub(crate) next: Option<Hash>,
+}
+
+impl End {
+    fn step(&self, header: &Header, network: &Network) -> Option<End> {
+        let height = self.height.checked_add(1)?;
+        if header.previous != self.hash || !network.may_follow(height, self.bits, header.bits) {
+            return None;
+        }
+        Some(End { height, hash: header.hash(), bits: header.bits, work: add(&self.work, &work_of_bits(header.bits)) })
+    }
+}
+
+impl LowWork {
+    /// `seconds` is how much time there was since the first header's parent. No chain can have more than six blocks for
+    /// each, by the rule of the median time.
+    pub(crate) fn new(
+        network: &Network,
+        enough: Work,
+        start: usize,
+        entry: &chain::Entry,
+        seconds: i64,
+        secret: [u8; 32],
+    ) -> LowWork {
+        let period = network.sync_period;
+        LowWork {
+            network: *network,
+            enough,
+            start,
+            end: End { height: entry.height, hash: entry.hash, bits: entry.header.bits, work: entry.work },
+            secret,
+            offset: u32::from_le_bytes([secret[0], secret[1], secret[2], secret[3]]) % period,
+            bits: VecDeque::new(),
+            most_bits: (seconds.max(0) as u64).saturating_mul(6) / period as u64,
+            again: None,
+        }
+    }
+
+    fn bit(&self, hash: &Hash) -> bool {
+        sha256d(&[self.secret, *hash].concat())[0] & 1 == 1
+    }
+
+    /// Goes on with headers whose own work was checked. `is_full` says that the sender may have more. `None` if they
+    /// don't fit, which ends this.
+    pub(crate) fn go_on(&mut self, start: &chain::Entry, headers: &[Header], is_full: bool) -> Option<Progress> {
+        let Some((mut end, mut waiting)) = self.again.take() else {
+            for header in headers {
+                self.end = self.end.step(header, &self.network)?;
+                if self.end.height % self.network.sync_period == self.offset {
+                    self.bits.push_back(self.bit(&self.end.hash));
+                    if self.bits.len() as u64 > self.most_bits {
+                        return None;
+                    }
+                }
+            }
+            if self.end.work >= self.enough {
+                let first = End { height: start.height, hash: start.hash, bits: start.header.bits, work: start.work };
+                self.again = Some((first, VecDeque::new()));
+                return Some(Progress { ready: Vec::new(), next: Some(first.hash) });
+            }
+            return Some(Progress { ready: Vec::new(), next: is_full.then_some(self.end.hash) });
+        };
+        for header in headers {
+            end = end.step(header, &self.network)?;
+            if end.work < self.enough && end.height % self.network.sync_period == self.offset {
+                if self.bits.pop_front()? != self.bit(&end.hash) {
+                    return None;
+                }
+            }
+            waiting.push_back(*header);
+        }
+        let is_over = end.work >= self.enough;
+        let count = if is_over { waiting.len() } else { waiting.len().saturating_sub(self.network.sync_buffer) };
+        let ready = waiting.drain(..count).collect();
+        self.again = Some((end, waiting));
+        Some(Progress { ready, next: (is_full && !is_over).then_some(end.hash) })
+    }
+}

@@ -1,0 +1,14 @@
+#![dialect(Rust)]
+
+//! What nodes say to each other, as Core's `net_processing.cpp` does it: headers first, then the blocks from all who
+//! have them, and news of new ones. `Peers` decides, without a clock or a socket of its own; `net` has the sockets.
+
+mod headers;
+pub mod net;
+mod peers;
+pub mod wire;
+
+pub use peers::{Order, Peers};
+
+#[cfg(test)]
+mod tests;

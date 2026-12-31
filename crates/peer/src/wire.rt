@@ -1,0 +1,145 @@
+//! Messages as bytes: the network's magic, the command, the length and a checksum, then the payload.
+
+use base::codec::{read_bytes, read_size, write_bytes, write_size};
+use base::{sha256d, Hash};
+use prim::{DecodeError, Reader, Writer};
+
+pub const HEAD: usize = 24;
+/// The longest payload that Core takes.
+pub const MAX_PAYLOAD: usize = 4_000_000;
+pub const VERSION: u32 = 70_016;
+pub const AGENT: &str = "/raBTC:0.1.0/";
+
+/// What a node can do: give all blocks, also with their witnesses.
+pub const NODE_NETWORK: u64 = 1;
+pub const NODE_WITNESS: u64 = 1 << 3;
+
+pub const MSG_TX: u32 = 1;
+pub const MSG_BLOCK: u32 = 2;
+pub const MSG_WTX: u32 = 5;
+pub const WITNESS: u32 = 1 << 30;
+
+pub fn message(magic: [u8; 4], command: &str, payload: &[u8]) -> Vec<u8> {
+    let mut name = [0u8; 12];
+    name[..command.len()].copy_from_slice(command.as_bytes());
+    let size = (payload.len() as u32).to_le_bytes();
+    [magic.as_slice(), &name, &size, &sha256d(payload)[..4], payload].concat()
+}
+
+pub struct Head {
+    /// Empty if it isn't a name. Core drops such a message, and goes on.
+    pub command: String,
+    pub size: usize,
+    pub checksum: [u8; 4],
+}
+
+/// `None` if the sender has to go, as nothing after this can be read.
+pub fn read_head(magic: [u8; 4], bytes: &[u8; HEAD]) -> Option<Head> {
+    let mut input = Reader::new(bytes);
+    if input.array::<4>().ok()? != magic {
+        return None;
+    }
+    let name = input.array::<12>().ok()?;
+    let size = input.u32().ok()? as usize;
+    if size > MAX_PAYLOAD {
+        return None;
+    }
+    let end = name.iter().position(|byte| *byte == 0).unwrap_or(12);
+    let is_name = name[..end].iter().all(|byte| (b' '..=b'~').contains(byte)) && name[end..].iter().all(|byte| *byte == 0);
+    let command = if is_name { String::from_utf8_lossy(&name[..end]).to_string() } else { String::new() };
+    Some(Head { command, size, checksum: input.array().ok()? })
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Version {
+    pub version: u32,
+    pub services: u64,
+    pub time: i64,
+    pub nonce: u64,
+    pub agent: String,
+    pub height: u32,
+    /// Whether it wants to hear of transactions.
+    pub relay: bool,
+}
+
+const NO_ADDRESS: [u8; 26] = [0; 26];
+
+impl Version {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Writer::new();
+        out.u32(self.version);
+        out.u64(self.services);
+        out.u64(self.time as u64);
+        out.fixed(&NO_ADDRESS);
+        out.fixed(&NO_ADDRESS);
+        out.u64(self.nonce);
+        write_bytes(&mut out, self.agent.as_bytes());
+        out.u32(self.height);
+        out.bool(self.relay);
+        out.finish()
+    }
+
+    /// Old nodes leave out the end, from one of several places on.
+    pub fn read(input: &mut Reader) -> Result<Version, DecodeError> {
+        let (version, services, time) = (input.u32()?, input.u64()?, input.u64()? as i64);
+        input.take(26)?;
+        let mut read = Version { version, services, time, nonce: 1, agent: String::new(), height: 0, relay: true };
+        if input.remaining() > 0 {
+            input.take(26)?;
+            read.nonce = input.u64()?;
+        }
+        if input.remaining() > 0 {
+            let agent = read_bytes(input)?;
+            if agent.len() > 256 {
+                return Err(DecodeError::TooLong);
+            }
+            read.agent = agent.iter().filter(|byte| (b' '..=b'~').contains(*byte)).map(|byte| *byte as char).collect();
+        }
+        if input.remaining() > 0 {
+            read.height = input.u32()?;
+        }
+        if input.remaining() > 0 {
+            read.relay = input.u8()? != 0;
+        }
+        Ok(read)
+    }
+}
+
+/// A kind of thing and its hash.
+pub type Item = (u32, Hash);
+
+pub fn write_items(items: &[Item]) -> Vec<u8> {
+    let mut out = Writer::new();
+    write_size(&mut out, items.len());
+    for (kind, hash) in items {
+        out.u32(*kind);
+        out.fixed(hash);
+    }
+    out.finish()
+}
+
+pub fn read_item(input: &mut Reader) -> Result<Item, DecodeError> {
+    Ok((input.u32()?, input.array()?))
+}
+
+/// The question for the headers after a locator.
+pub fn write_locator(locator: &[Hash]) -> Vec<u8> {
+    let mut out = Writer::new();
+    out.u32(VERSION);
+    write_size(&mut out, locator.len());
+    for hash in locator.iter().chain([&[0; 32]]) {
+        out.fixed(hash);
+    }
+    out.finish()
+}
+
+/// The locator and the hash to stop at. The list is `None` if it is too long.
+pub fn read_locator(input: &mut Reader) -> Result<(Option<Vec<Hash>>, Hash), DecodeError> {
+    input.u32()?;
+    let count = read_size(input)?;
+    if count > 101 {
+        return Ok((None, [0; 32]));
+    }
+    let hashes = (0..count).map(|_| input.array()).collect::<Result<Vec<Hash>, DecodeError>>()?;
+    Ok((Some(hashes), input.array()?))
+}

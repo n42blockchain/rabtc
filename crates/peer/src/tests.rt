@@ -1,0 +1,872 @@
+use crate::headers::LowWork;
+use crate::peers::{Order, Peers};
+use crate::wire::*;
+use base::block::{Block, Header};
+use base::codec::write_size;
+use base::tx::{Tx, TxIn, TxOut, NOWHERE};
+use base::Hash;
+use chain::{add, is_enough, work_of_bits, Chain, Network, Work, REGTEST};
+use prim::{Reader, Writer};
+use std::collections::BTreeMap;
+use store::faulty::FaultyDisk;
+
+type Node = Peers<FaultyDisk>;
+
+/// The first block of regtest, in milliseconds.
+const START: i64 = 1_296_688_602_000;
+const MINUTE: i64 = 60_000;
+const DAY: i64 = 24 * 60 * MINUTE;
+
+fn node(network: Network, seed: u8) -> Node {
+    Peers::new(Chain::open(FaultyDisk::new(1), network, 1 << 30).unwrap(), [seed; 32])
+}
+
+fn seal(mut header: Header) -> Header {
+    while !is_enough(&header.hash(), header.bits, &REGTEST.limit) {
+        header.nonce += 1;
+    }
+    header
+}
+
+/// Blocks on top of this header, ten minutes apart. Those with another `mark` are others.
+fn blocks(previous: &Header, height: u32, count: u32, mark: u8) -> Vec<Block> {
+    let (mut blocks, mut previous) = (Vec::new(), *previous);
+    for height in height + 1..=height + count {
+        let mut script = Vec::new();
+        script::push_number(&mut script, height as i64);
+        script.extend([1, mark]);
+        let input = TxIn { from: NOWHERE, script, sequence: u32::MAX, witness: Vec::new() };
+        let outputs = vec![TxOut { value: REGTEST.subsidy(height), script: vec![0x51] }];
+        let tx = Tx { version: 1, inputs: vec![input], outputs, lock_time: 0 };
+        let time = previous.time + 600;
+        let header = Header { version: 4, previous: previous.hash(), merkle_root: tx.txid(), time, ..previous };
+        previous = seal(header);
+        blocks.push(Block { header: previous, txs: vec![tx] });
+    }
+    blocks
+}
+
+fn first_blocks(count: u32) -> Vec<Block> {
+    blocks(&REGTEST.genesis().header, 0, count, 0)
+}
+
+fn load(node: &mut Node, blocks: &[Block]) {
+    for block in blocks {
+        node.chain.accept_block(block, true, i64::MAX / 2000).unwrap();
+    }
+}
+
+fn height(node: &Node) -> usize {
+    node.chain.best().len() - 1
+}
+
+fn time_of(block: &Block) -> i64 {
+    block.header.time as i64 * 1000
+}
+
+/// The command and payload of a message, which has to be a good one.
+fn open(bytes: &[u8]) -> (String, Vec<u8>) {
+    let head = read_head(REGTEST.magic, bytes[..HEAD].try_into().unwrap()).unwrap();
+    assert_eq!(bytes.len(), HEAD + head.size);
+    assert_eq!(message(REGTEST.magic, &head.command, &bytes[HEAD..]), bytes);
+    (head.command, bytes[HEAD..].to_vec())
+}
+
+/// Some nodes and the connections between them: node and id on both sides.
+struct Net {
+    nodes: Vec<Node>,
+    lines: Vec<((usize, u64), (usize, u64))>,
+    /// How many messages of each kind went from each node.
+    said: BTreeMap<(usize, String), usize>,
+    dropped: Vec<(usize, u64, String)>,
+}
+
+impl Net {
+    fn new(nodes: Vec<Node>) -> Net {
+        Net { nodes, lines: Vec::new(), said: BTreeMap::new(), dropped: Vec::new() }
+    }
+
+    fn join(&mut self, from: usize, to: usize, now: i64) {
+        let id = self.lines.len() as u64;
+        self.lines.push(((from, id), (to, id)));
+        self.nodes[to].connected(id, true, now);
+        self.nodes[from].connected(id, false, now);
+    }
+
+    /// Carries messages until nobody says anything.
+    fn settle(&mut self, now: i64) {
+        loop {
+            let mut orders = Vec::new();
+            for (at, node) in self.nodes.iter_mut().enumerate() {
+                orders.extend(node.orders().into_iter().map(|order| (at, order)));
+            }
+            if orders.is_empty() {
+                return;
+            }
+            for (at, order) in orders {
+                let (id, bytes) = match order {
+                    Order::Send(id, bytes) => (id, bytes),
+                    Order::Drop(id, reason) => {
+                        self.dropped.push((at, id, reason));
+                        continue;
+                    }
+                };
+                let (one, other) = self.lines[id as usize];
+                let to = if one.0 == at { other.0 } else { one.0 };
+                let (command, payload) = open(&bytes);
+                *self.said.entry((at, command.clone())).or_default() += 1;
+                self.nodes[at].sent(id, bytes.len()).unwrap();
+                self.nodes[to].received(id, &command, &payload, now).unwrap();
+            }
+        }
+    }
+
+    fn said(&self, node: usize, command: &str) -> usize {
+        self.said.get(&(node, command.to_string())).copied().unwrap_or(0)
+    }
+}
+
+/// A node with one inbound or outbound peer that the test plays, after the handshake.
+struct Played {
+    node: Node,
+}
+
+const ID: u64 = 7;
+
+fn version(nonce: u64) -> Version {
+    let services = NODE_NETWORK | NODE_WITNESS;
+    Version { version: VERSION, services, time: 0, nonce, agent: "/test/".to_string(), height: 0, relay: true }
+}
+
+impl Played {
+    fn new(mut node: Node, is_inbound: bool, now: i64) -> Played {
+        node.connected(ID, is_inbound, now);
+        let mut played = Played { node };
+        played.say("version", &version(5).encode(), now);
+        played.say("verack", &[], now);
+        played
+    }
+
+    /// Says something, and gives the answers.
+    fn say(&mut self, command: &str, payload: &[u8], now: i64) -> Vec<(String, Vec<u8>)> {
+        self.node.received(ID, command, payload, now).unwrap();
+        self.answers()
+    }
+
+    fn answers(&mut self) -> Vec<(String, Vec<u8>)> {
+        let mut answers = Vec::new();
+        for order in self.node.orders() {
+            answers.push(match order {
+                Order::Send(id, bytes) => {
+                    self.node.sent(id, bytes.len()).unwrap();
+                    open(&bytes)
+                }
+                Order::Drop(_, reason) => ("DROP".to_string(), reason.into_bytes()),
+            });
+        }
+        answers
+    }
+
+    fn tick(&mut self, now: i64) -> Vec<(String, Vec<u8>)> {
+        self.node.tick(now);
+        self.answers()
+    }
+
+    fn is_there(&self) -> bool {
+        self.node.count(true) + self.node.count(false) == 1
+    }
+}
+
+fn headers_of(blocks: &[Block]) -> Vec<u8> {
+    let mut out = Writer::new();
+    write_size(&mut out, blocks.len());
+    for block in blocks {
+        block.header.write(&mut out);
+        out.u8(0);
+    }
+    out.finish()
+}
+
+fn names(answers: &[(String, Vec<u8>)]) -> Vec<&str> {
+    answers.iter().map(|(name, _)| name.as_str()).collect()
+}
+
+fn items(answers: &[(String, Vec<u8>)], command: &str) -> Vec<Item> {
+    let mut all = Vec::new();
+    for (_, payload) in answers.iter().filter(|(name, _)| name == command) {
+        all.extend(base::codec::read_list(&mut Reader::new(payload), read_item).unwrap());
+    }
+    all
+}
+
+#[test]
+fn forms_of_messages() {
+    let bytes = message(REGTEST.magic, "ping", &[1; 8]);
+    assert_eq!(bytes[..4], REGTEST.magic);
+    let mut head: [u8; HEAD] = bytes[..HEAD].try_into().unwrap();
+    assert!(read_head([0; 4], &head).is_none());
+    head[16..20].copy_from_slice(&4_000_000u32.to_le_bytes());
+    assert_eq!(read_head(REGTEST.magic, &head).unwrap().size, MAX_PAYLOAD);
+    head[16..20].copy_from_slice(&4_000_001u32.to_le_bytes());
+    assert!(read_head(REGTEST.magic, &head).is_none());
+    head[16..20].fill(0);
+    for (name, expected) in [(b"ping\0\0\0\0\0\0\0\0", "ping"), (b"twelve bytes", "twelve bytes"), (b"ping\0\0\0x\0\0\0\0", ""), (b"p\x01ng\0\0\0\0\0\0\0\0", "")] {
+        head[4..16].copy_from_slice(name);
+        assert_eq!(read_head(REGTEST.magic, &head).unwrap().command, expected);
+    }
+
+    let whole = version(9);
+    let bytes = whole.encode();
+    assert_eq!(Version::read(&mut Reader::new(&bytes)), Ok(whole.clone()));
+    // Old nodes end after the first address, the nonce with the second, the agent, or the height.
+    let short = |length: usize| Version::read(&mut Reader::new(&bytes[..length])).map(|version| (version.nonce, version.agent, version.relay));
+    assert_eq!(short(46), Ok((1, String::new(), true)));
+    assert_eq!(short(80), Ok((9, String::new(), true)));
+    assert_eq!(short(87), Ok((9, "/test/".to_string(), true)));
+    assert!(short(45).is_err() && short(47).is_err() && short(86).is_err() && short(88).is_err());
+    let long = |length: usize| Version { agent: "a".repeat(length), ..whole.clone() }.encode();
+    assert!(Version::read(&mut Reader::new(&long(256))).is_ok());
+    assert!(Version::read(&mut Reader::new(&long(257))).is_err());
+}
+
+#[test]
+fn nodes_get_the_chain_and_the_news() {
+    let all = first_blocks(4100);
+    let (old, new) = all.split_at(4090);
+    let now = time_of(&all[4099]);
+    let mut net = Net::new((0..3).map(|seed| node(REGTEST, seed)).collect());
+    load(&mut net.nodes[0], old);
+    net.join(1, 0, now);
+    net.join(2, 1, now);
+    net.settle(now);
+    assert_eq!([0, 1, 2].map(|at| height(&net.nodes[at])), [4090; 3]);
+    // Now a new block goes round by its header alone, and once.
+    let hashes = [0, 1, 2].map(|at| net.said(at, "inv"));
+    for block in new {
+        let before = [0, 1].map(|at| net.said(at, "headers"));
+        net.nodes[0].connected(99, true, now);
+        net.nodes[0].received(99, "version", &version(1).encode(), now).unwrap();
+        net.nodes[0].received(99, "verack", &[], now).unwrap();
+        net.nodes[0].received(99, "block", &block.encode(), now).unwrap();
+        net.nodes[0].gone(99);
+        let orders: Vec<Order> = net.nodes[0].orders().into_iter().filter(|order| !matches!(order, Order::Send(99, _))).collect();
+        for order in orders {
+            let Order::Send(id, bytes) = order else { panic!() };
+            let (command, payload) = open(&bytes);
+            *net.said.entry((0, command.clone())).or_default() += 1;
+            net.nodes[1].received(id, &command, &payload, now).unwrap();
+        }
+        net.settle(now);
+        assert_eq!([0, 1].map(|at| net.said(at, "headers")), before.map(|count| count + 1));
+        assert_eq!([0, 1, 2].map(|at| net.nodes[at].chain.entry(net.nodes[at].chain.tip()).hash), [block.header.hash(); 3]);
+    }
+    assert_eq!([0, 1, 2].map(|at| net.said(at, "inv")), hashes);
+    assert!(net.dropped.is_empty());
+}
+
+#[test]
+fn a_better_chain_wins_from_both_sides() {
+    let all = first_blocks(60);
+    let side = blocks(&all[39].header, 40, 21, 1);
+    let now = time_of(&all[59]);
+    let mut net = Net::new(vec![node(REGTEST, 0), node(REGTEST, 1)]);
+    load(&mut net.nodes[0], &all);
+    load(&mut net.nodes[1], &all[..40]);
+    load(&mut net.nodes[1], &side);
+    net.join(0, 1, now);
+    net.settle(now);
+    for node in &net.nodes {
+        assert_eq!(node.chain.entry(node.chain.tip()).hash, side[20].header.hash());
+    }
+}
+
+#[test]
+fn handshake() {
+    let now = START;
+    // Whoever calls speaks first.
+    let mut node = node(REGTEST, 0);
+    node.connected(ID, true, now);
+    assert_eq!(node.orders(), []);
+    let mut played = Played { node };
+    // Nothing else counts before the version.
+    assert_eq!(played.say("ping", &[0; 8], now), []);
+    assert_eq!(played.say("verack", &[], now), []);
+    let answers = played.say("version", &version(1).encode(), now);
+    assert_eq!(names(&answers), ["version", "verack"]);
+    let ours = Version::read(&mut Reader::new(&answers[0].1)).unwrap();
+    assert_eq!((ours.version, ours.services, ours.time, ours.height), (70_016, 9, START / 1000, 0));
+    assert_eq!(played.say("ping", &[0; 8], now), []);
+    // A second one is ignored.
+    assert_eq!(played.say("version", &version(1).encode(), now), []);
+    assert_eq!(names(&played.say("verack", &[], now)), ["ping", "getheaders"]);
+    assert_eq!(played.say("ping", &[3; 8], now), [("pong".to_string(), vec![3; 8])]);
+    assert_eq!(played.say("ping", &[3; 7], now), []);
+
+    let first = |change: &dyn Fn(&mut Version)| {
+        let mut said = version(1);
+        change(&mut said);
+        let mut node = self::node(REGTEST, 0);
+        node.connected(ID, true, now);
+        Played { node }.say("version", &said.encode(), now).iter().map(|(name, _)| name.clone()).collect::<Vec<String>>()
+    };
+    assert_eq!(first(&|said| said.version = 31_799), ["DROP"]);
+    assert_eq!(first(&|said| said.version = 31_800), ["version", "verack"]);
+    assert_eq!(first(&|said| said.nonce = ours.nonce), ["DROP"]);
+}
+
+#[test]
+fn silent_peers_go() {
+    let now = START + 10 * MINUTE;
+    let mut node = node(REGTEST, 0);
+    node.connected(ID, true, now);
+    let mut played = Played { node };
+    assert_eq!(played.tick(now + MINUTE), []);
+    assert_eq!(names(&played.tick(now + MINUTE + 1)), ["DROP"]);
+
+    let node = self::node(REGTEST, 0);
+    let mut played = Played::new(node, true, now);
+    assert_eq!(played.tick(now + 2 * MINUTE), []);
+    assert!(played.tick(now + 20 * MINUTE).is_empty() && played.is_there());
+    assert_eq!(names(&played.tick(now + 20 * MINUTE + 1)), ["DROP"]);
+    assert!(!played.is_there());
+
+    // An answer with the right number keeps it, and two minutes later comes the next.
+    let mut node = self::node(REGTEST, 0);
+    node.connected(ID, true, now);
+    let mut played = Played { node };
+    played.say("version", &version(5).encode(), now);
+    let answers = played.say("verack", &[], now);
+    let ping = &answers.iter().find(|(name, _)| name == "ping").unwrap().1;
+    played.say("pong", &[1; 8], now);
+    played.say("pong", ping, now);
+    assert_eq!(played.tick(now + 2 * MINUTE), []);
+    assert_eq!(names(&played.tick(now + 2 * MINUTE + 1)), ["ping"]);
+}
+
+#[test]
+fn limits_of_lists() {
+    let all = first_blocks(2001);
+    let now = time_of(&all[2000]);
+    let inv = |count: usize| write_items(&vec![(MSG_BLOCK, [9; 32]); count]);
+    let locator = |count: usize| write_locator(&vec![[9; 32]; count]);
+    for (command, payload, stays) in [
+        ("inv", inv(50_000), true),
+        ("inv", inv(50_001), false),
+        ("getdata", inv(50_000), true),
+        ("getdata", inv(50_001), false),
+        ("getheaders", locator(101), true),
+        ("getheaders", locator(102), false),
+        ("headers", headers_of(&all[..2000]), true),
+        ("headers", headers_of(&all), false),
+        ("mempool", vec![], false),
+        ("filterload", vec![], false),
+        ("something", vec![1, 2], true),
+    ] {
+        let mut played = Played::new(node(REGTEST, 0), true, now);
+        played.say(command, &payload, now);
+        assert_eq!(played.is_there(), stays, "{command}");
+    }
+}
+
+#[test]
+fn bad_headers_and_blocks() {
+    let all = first_blocks(12);
+    let now = time_of(&all[11]);
+    let mut no_work = all[5].clone();
+    while is_enough(&no_work.header.hash(), no_work.header.bits, &REGTEST.limit) {
+        no_work.header.nonce += 1;
+    }
+    let mut far = all[5].clone();
+    far.header.time = (now / 1000 + 2 * 60 * 60 + 1) as u32;
+    far.header = seal(far.header);
+    let mut old = all[5].clone();
+    old.header.time = all[0].header.time - 1;
+    old.header = seal(old.header);
+    let mut changed = all[5].clone();
+    changed.txs[0].lock_time = 5;
+    let mut rich = blocks(&all[4].header, 5, 1, 2)[0].clone();
+    rich.txs[0].outputs[0].value += 1;
+    rich.header.merkle_root = rich.txs[0].txid();
+    rich.header = seal(rich.header);
+    for (command, payload, stays) in [
+        ("headers", headers_of(&all[5..]), true),
+        ("headers", headers_of(&[no_work.clone()]), false),
+        ("headers", headers_of(&[all[5].clone(), all[7].clone()]), false),
+        ("headers", headers_of(&[far.clone()]), true),
+        ("headers", headers_of(&[old.clone()]), false),
+        ("headers", headers_of(&all[8..]), true),
+        ("block", all[5].encode(), true),
+        ("block", changed.encode(), false),
+        ("block", far.encode(), true),
+        ("block", no_work.encode(), false),
+        ("block", rich.encode(), false),
+        ("block", all[8].encode(), false),
+    ] {
+        for is_inbound in [true, false] {
+            let mut node = node(REGTEST, 0);
+            load(&mut node, &all[..5]);
+            let mut played = Played::new(node, is_inbound, now);
+            played.say(command, &payload, now);
+            // A peer that the owner chose stays in any case.
+            assert_eq!(played.is_there(), stays || !is_inbound, "{command}");
+        }
+    }
+}
+
+#[test]
+fn an_unknown_block_makes_us_ask() {
+    let all = first_blocks(30);
+    let now = time_of(&all[29]);
+    let mut node = node(REGTEST, 0);
+    load(&mut node, &all[..29]);
+    let mut played = Played::new(node, true, now);
+    played.say("headers", &headers_of(&all[27..29]), now);
+    // The answer to the first question is in, so there may be another.
+    let answers = played.say("inv", &write_items(&[(MSG_BLOCK, all[29].header.hash())]), now);
+    assert_eq!(names(&answers), ["getheaders"]);
+    let (locator, stop) = read_locator(&mut Reader::new(&answers[0].1)).unwrap();
+    assert_eq!((locator.unwrap()[0], stop), (all[28].header.hash(), [0; 32]));
+    // While that one is open, there is none, for two minutes.
+    let other = write_items(&[(MSG_BLOCK, [8; 32])]);
+    assert_eq!(played.say("inv", &other, now + 2 * MINUTE), []);
+    assert_eq!(names(&played.say("inv", &other, now + 2 * MINUTE + 1)), ["getheaders"]);
+    let answers = played.say("headers", &headers_of(&all[29..]), now);
+    assert_eq!(items(&answers, "getdata"), [(MSG_BLOCK | WITNESS, all[29].header.hash())]);
+    played.say("block", &all[29].encode(), now);
+    assert_eq!(height(&played.node), 30);
+}
+
+#[test]
+fn questions_are_answered() {
+    let all = first_blocks(2100);
+    let now = time_of(&all[2099]);
+    let mut node = node(REGTEST, 0);
+    load(&mut node, &all);
+    let side = blocks(&all[2097].header, 2098, 1, 3);
+    load(&mut node, &side);
+    let mut played = Played::new(node, true, now);
+    let mut ask = |locator: &[Hash], stop: Option<Hash>| {
+        let mut payload = write_locator(locator);
+        if let Some(stop) = stop {
+            let end = payload.len() - 32;
+            payload[end..].copy_from_slice(&stop);
+        }
+        let answers = played.say("getheaders", &payload, now);
+        answers.iter().find(|(name, _)| name == "headers").map(|(_, payload)| payload.clone())
+    };
+    assert_eq!(ask(&[[5; 32]], None), Some(headers_of(&all[..2000])));
+    assert_eq!(ask(&[[5; 32], all[99].header.hash()], None), Some(headers_of(&all[100..])));
+    assert_eq!(ask(&[all[99].header.hash()], Some(all[104].header.hash())), Some(headers_of(&all[100..105])));
+    assert_eq!(ask(&[all[2099].header.hash()], None), Some(vec![0]));
+    assert_eq!(ask(&[], Some(all[7].header.hash())), Some(headers_of(&all[7..8])));
+    assert_eq!(ask(&[], Some([5; 32])), None);
+    // A block that was never in the best chain isn't given, but it is a good start.
+    assert_eq!(ask(&[], Some(side[0].header.hash())), None);
+    assert_eq!(ask(&[side[0].header.hash()], None), Some(headers_of(&all[..2000])));
+
+    let kinds = [MSG_BLOCK, MSG_BLOCK | WITNESS, MSG_TX, MSG_WTX, 77];
+    let wanted: Vec<Item> = kinds.iter().map(|kind| (*kind, all[3].header.hash())).chain([(MSG_BLOCK, side[0].header.hash()), (MSG_BLOCK, [5; 32])]).collect();
+    let answers = played.say("getdata", &write_items(&wanted), now);
+    assert_eq!(names(&answers), ["block", "block", "notfound"]);
+    assert_eq!(answers[0].1, all[3].encode());
+    assert_eq!(items(&answers, "notfound").len(), 2);
+}
+
+#[test]
+fn a_chain_with_too_little_work_says_nothing() {
+    let all = first_blocks(3);
+    let mut node = node(strict(9), 0);
+    load(&mut node, &all);
+    let mut played = Played::new(node, true, time_of(&all[2]));
+    assert_eq!(played.say("getheaders", &write_locator(&[]), START), [("headers".to_string(), vec![0])]);
+    let mut node = self::node(strict(8), 0);
+    load(&mut node, &all);
+    let mut played = Played::new(node, true, time_of(&all[2]));
+    assert_eq!(played.say("getheaders", &write_locator(&[[1; 32]]), START), [("headers".to_string(), headers_of(&all))]);
+}
+
+fn number(last: u16) -> Work {
+    let mut work = [0; 32];
+    work[30..].copy_from_slice(&last.to_be_bytes());
+    work
+}
+
+/// Regtest with a least work, and small numbers for the check of headers.
+fn strict(least: u16) -> Network {
+    let mut network = REGTEST;
+    network.min_work = number(least);
+    network.sync_period = 10;
+    network.sync_buffer = 1000;
+    network
+}
+
+#[test]
+fn a_peer_that_does_not_listen_gets_no_more() {
+    let mut all = first_blocks(1);
+    // A block of 400 kB.
+    all[0].txs[0].outputs.push(TxOut { value: 0, script: vec![0x6a; 400_000] });
+    all[0].header.merkle_root = all[0].txs[0].txid();
+    all[0].header = seal(all[0].header);
+    let mut node = node(REGTEST, 0);
+    load(&mut node, &all);
+    let mut played = Played::new(node, true, START + DAY);
+    let wanted = write_items(&[(MSG_BLOCK, all[0].header.hash()); 10]);
+    played.node.received(ID, "getdata", &wanted, START + DAY).unwrap();
+    assert!(!played.node.is_ready(ID));
+    let mut sizes = Vec::new();
+    loop {
+        let orders = played.node.orders();
+        if orders.is_empty() {
+            break;
+        }
+        sizes.push(orders.len());
+        for order in orders {
+            let Order::Send(id, bytes) = order else { panic!() };
+            played.node.sent(id, bytes.len()).unwrap();
+        }
+    }
+    assert_eq!(sizes[0], 3);
+    assert_eq!(sizes.iter().sum::<usize>(), 10);
+    assert!(played.node.is_ready(ID));
+}
+
+#[test]
+fn blocks_come_from_all_within_a_window() {
+    let all = first_blocks(1100);
+    let now = time_of(&all[1099]);
+    let mut node = node(REGTEST, 0);
+    for id in 0..70 {
+        node.connected(id, false, now);
+        node.received(id, "version", &version(id + 10).encode(), now).unwrap();
+        node.received(id, "verack", &[], now).unwrap();
+        node.received(id, "headers", &headers_of(&all), now).unwrap();
+    }
+    let mut asked: BTreeMap<u64, Vec<Hash>> = BTreeMap::new();
+    let mut note = |node: &mut Node| {
+        for order in node.orders() {
+            match order {
+                Order::Send(id, bytes) => {
+                    let answers = [open(&bytes)];
+                    node.sent(id, bytes.len()).unwrap();
+                    asked.entry(id).or_default().extend(items(&answers, "getdata").iter().map(|(_, hash)| *hash));
+                }
+                Order::Drop(id, reason) => {
+                    assert_eq!((id, reason.as_str()), (0, "holds up the other blocks"));
+                    asked.entry(1000).or_default();
+                }
+            }
+        }
+        asked.clone()
+    };
+    let first = note(&mut node);
+    assert!((0..64).all(|id| first[&id].len() == 16));
+    assert!((64..70).all(|id| first.get(&id).is_none_or(|asked| asked.is_empty())));
+    assert_eq!(first.values().map(|asked| asked.len()).sum::<usize>(), 1024);
+    assert_eq!(first[&0][0], all[0].header.hash());
+    // All but the first peer deliver. The others have to wait for it, so it goes after two seconds.
+    for (at, block) in all[..1024].iter().enumerate().skip(16) {
+        node.received(at as u64 / 16, "block", &block.encode(), now).unwrap();
+    }
+    assert_eq!(note(&mut node).get(&1000), None);
+    node.tick(now + 2000);
+    assert_eq!(note(&mut node).get(&1000), None);
+    node.tick(now + 2001);
+    node.tick(now + 2001);
+    let last = note(&mut node);
+    assert!(last.contains_key(&1000));
+    let again: Vec<u64> = (1..70).filter(|id| last.get(id).is_some_and(|asked| asked.contains(&all[0].header.hash()))).collect();
+    assert_eq!(again.len(), 1);
+    for block in &all[..16] {
+        node.received(again[0], "block", &block.encode(), now + 2001).unwrap();
+    }
+    assert_eq!(height(&node), 1024);
+}
+
+#[test]
+fn a_block_has_to_come_in_time() {
+    let all = first_blocks(20);
+    let now = time_of(&all[19]);
+    let mut played = Played::new(node(REGTEST, 0), false, now);
+    played.say("headers", &headers_of(&all), now);
+    // Each block that comes gives ten minutes for the next.
+    played.say("block", &all[0].encode(), now + 9 * MINUTE);
+    assert!(!names(&played.tick(now + 19 * MINUTE)).contains(&"DROP"));
+    assert!(names(&played.tick(now + 19 * MINUTE + 1)).contains(&"DROP"));
+}
+
+#[test]
+fn headers_have_to_come_in_time() {
+    // Two peers, and we are more than a day behind. One is asked, and the other when that one fails.
+    let now = START + 2 * DAY;
+    let mut node = node(REGTEST, 0);
+    let mut heard = Vec::new();
+    for id in [1, 2] {
+        node.connected(id, false, now);
+        node.received(id, "version", &version(id + 10).encode(), now).unwrap();
+        node.received(id, "verack", &[], now).unwrap();
+    }
+    let mut hear = |node: &mut Node| {
+        for order in node.orders() {
+            match order {
+                Order::Send(id, bytes) => {
+                    let (command, payload) = open(&bytes);
+                    match command.as_str() {
+                        "getheaders" => heard.push((id, command)),
+                        "ping" => node.received(id, "pong", &payload, now).unwrap(),
+                        _ => {}
+                    }
+                }
+                Order::Drop(id, reason) => heard.push((id, reason)),
+            }
+        }
+        heard.clone()
+    };
+    assert_eq!(hear(&mut node), [(1, "getheaders".to_string())]);
+    let end = now + 15 * MINUTE + 2 * 144;
+    node.tick(end);
+    assert_eq!(hear(&mut node).len(), 1);
+    node.tick(end + 1);
+    assert_eq!(hear(&mut node)[1..], [(1, "the headers don't come".to_string()), (2, "getheaders".to_string())]);
+    // With only one, there is nothing better to do than to wait.
+    node.tick(end + 1 + 16 * MINUTE);
+    assert_eq!(hear(&mut node).len(), 3);
+}
+
+#[test]
+fn news_as_headers_or_hashes() {
+    let all = first_blocks(40);
+    let now = time_of(&all[39]);
+    let give = |wants_headers: bool, knows: usize, count: usize| {
+        let mut node = node(REGTEST, 0);
+        load(&mut node, &all[..30]);
+        let mut played = Played::new(node, true, now);
+        if wants_headers {
+            played.say("sendheaders", &[], now);
+        }
+        if knows > 0 {
+            played.say("headers", &headers_of(&all[..knows]), now);
+        }
+        // Another peer brings the last ones first, so that all join the chain at once.
+        played.node.connected(1, false, now);
+        for (command, payload) in [("version", version(3).encode()), ("verack", vec![]), ("headers", headers_of(&all[..30 + count]))] {
+            played.node.received(1, command, &payload, now).unwrap();
+        }
+        for block in all[30..30 + count].iter().rev() {
+            played.node.received(1, "block", &block.encode(), now).unwrap();
+        }
+        assert_eq!(height(&played.node), 30 + count);
+        let mut said = Vec::new();
+        for order in played.node.orders() {
+            if let Order::Send(ID, bytes) = order {
+                said.push(open(&bytes));
+            }
+        }
+        said.retain(|(name, _)| name == "headers" || name == "inv");
+        said
+    };
+    let hash = |count: usize| ("inv".to_string(), write_items(&[(MSG_BLOCK, all[29 + count].header.hash())]));
+    assert_eq!(give(true, 30, 1), [("headers".to_string(), headers_of(&all[30..31]))]);
+    assert_eq!(give(true, 30, 8), [("headers".to_string(), headers_of(&all[30..38]))]);
+    assert_eq!(give(true, 32, 4), [("headers".to_string(), headers_of(&all[32..34]))]);
+    assert_eq!(give(true, 34, 4), []);
+    assert_eq!(give(false, 30, 1), [hash(1)]);
+    assert_eq!(give(true, 0, 1), [hash(1)]);
+    assert_eq!(give(true, 25, 1), [hash(1)]);
+    // More than eight are cut off, so that the first doesn't fit any more.
+    assert_eq!(give(true, 30, 9), [hash(9)]);
+}
+
+#[test]
+fn chains_with_little_work() {
+    // 5,000 headers with a work of 2 each: 10,002 with the first block.
+    let all = first_blocks(5000);
+    let now = time_of(&all[4999]);
+    for (least, expected) in [(10_002, 5000), (10_003, 0)] {
+        let mut net = Net::new(vec![node(REGTEST, 0), node(strict(least), 1)]);
+        load(&mut net.nodes[0], &all);
+        net.join(1, 0, now);
+        net.settle(now);
+        assert_eq!(net.nodes[1].chain.leading().len(), 1 + expected);
+        assert_eq!(height(&net.nodes[1]), expected);
+    }
+    // A block of such a chain isn't stored either.
+    let mut played = Played::new(node(strict(10_002), 0), true, now);
+    played.say("block", &all[0].encode(), now);
+    assert!(played.is_there());
+    assert_eq!(played.node.chain.leading().len(), 1);
+}
+
+#[test]
+fn two_rounds_of_headers() {
+    let all: Vec<Header> = first_blocks(3000).iter().map(|block| block.header).collect();
+    let other: Vec<Header> = blocks(&all[1499], 1500, 1500, 1).iter().map(|block| block.header).collect();
+    let node = node(REGTEST, 0);
+    let start = node.chain.entry(0);
+    let network = strict(0);
+    let begin = |seconds: i64, enough: u16| LowWork::new(&network, number(enough), 0, start, seconds, [3; 32]);
+    let hash = |at: usize| Some(all[at].hash());
+
+    let mut low = begin(1 << 30, 5002);
+    let progress = low.go_on(start, &all[..2000], true).unwrap();
+    assert!(progress.ready.is_empty() && progress.next == hash(1999));
+    let progress = low.go_on(start, &all[2000..], false).unwrap();
+    assert!(progress.ready.is_empty() && progress.next == Some(start.hash));
+    // The second round: a header is ready once a thousand follow it, and all are once there is enough work.
+    let progress = low.go_on(start, &all[..1100], true).unwrap();
+    assert!(progress.ready == all[..100] && progress.next == hash(1099));
+    let progress = low.go_on(start, &all[1100..2499], true).unwrap();
+    assert!(progress.ready == all[100..1499] && progress.next == hash(2498));
+    let progress = low.go_on(start, &all[2499..2600], true).unwrap();
+    assert!(progress.ready == all[1499..2600] && progress.next.is_none());
+
+    // Another chain than in the first round is noticed before its headers are ready.
+    let mut low = begin(1 << 30, 5002);
+    low.go_on(start, &all, false).unwrap();
+    assert_eq!(low.go_on(start, &all[..1500], true).unwrap().ready.len(), 500);
+    assert!(low.go_on(start, &other[..900], true).is_none());
+    // So are headers that don't follow, in both rounds.
+    assert!(begin(1 << 30, 5002).go_on(start, &all[1..], true).is_none());
+    let mut low = begin(1 << 30, 5002);
+    low.go_on(start, &all, false).unwrap();
+    assert!(low.go_on(start, &all[1..], true).is_none());
+    // It ends if there are no more headers, or more than there was time for.
+    assert!(begin(1 << 30, 6003).go_on(start, &all, false).unwrap().next.is_none());
+    assert!(begin(500, 6003).go_on(start, &all, true).is_some());
+    assert!(begin(499, 6003).go_on(start, &all, true).is_none());
+    assert!(begin(-1, 6003).go_on(start, &all, true).is_none());
+    assert_eq!(add(&start.work, &work_of_bits(start.header.bits)), number(4));
+}
+
+/// Whatever comes, nothing panics.
+#[test]
+fn damaged_messages() {
+    let all = first_blocks(20);
+    let now = time_of(&all[19]);
+    let hashes: Vec<Hash> = all.iter().map(|block| block.header.hash()).collect();
+    let messages = [
+        ("version", version(1).encode()),
+        ("ping", vec![1; 8]),
+        ("pong", vec![1; 8]),
+        ("inv", write_items(&[(MSG_BLOCK, hashes[3]), (MSG_TX, [1; 32])])),
+        ("getdata", write_items(&[(MSG_BLOCK, hashes[3]), (MSG_TX, [1; 32])])),
+        ("getheaders", write_locator(&hashes)),
+        ("headers", headers_of(&all[8..])),
+        ("block", all[10].encode()),
+        ("verack", vec![]),
+    ];
+    let mut random = 1u64;
+    let mut next = |below: usize| {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        random as usize % below
+    };
+    let mut node = node(REGTEST, 0);
+    load(&mut node, &all[..10]);
+    for round in 0..20_000u64 {
+        node.connected(round, round % 2 == 0, now);
+        if round % 8 != 0 {
+            node.received(round, "version", &version(9).encode(), now).unwrap();
+            node.received(round, "verack", &[], now).unwrap();
+        }
+        for _ in 0..3 {
+            let (command, payload) = &messages[next(messages.len())];
+            let mut payload = payload.clone();
+            match next(4) {
+                0 => payload.truncate(next(payload.len() + 1)),
+                1 => payload.extend([7; 5]),
+                2 if !payload.is_empty() => {
+                    let at = next(payload.len());
+                    payload[at] = next(256) as u8;
+                }
+                _ => {}
+            }
+            node.received(round, command, &payload, now + round as i64).unwrap();
+        }
+        node.orders();
+        node.gone(round);
+    }
+    assert!(height(&node) >= 10);
+    assert_eq!(node.count(true) + node.count(false), 0);
+}
+
+#[test]
+fn over_sockets() {
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+    let all = first_blocks(50);
+    let listen = || {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        (listener, address)
+    };
+    let ((first, address), (second, other)) = (listen(), listen());
+    let mut full = node(REGTEST, 0);
+    load(&mut full, &all);
+    std::thread::spawn(move || crate::net::run(full, Some(first), &[]));
+    std::thread::spawn(move || crate::net::run(node(REGTEST, 1), Some(second), &[address]));
+
+    let call = |to| {
+        let stream = TcpStream::connect(to).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        stream
+    };
+    let hear = |stream: &mut TcpStream| {
+        let mut head = [0; HEAD];
+        stream.read_exact(&mut head)?;
+        let mut payload = vec![0; read_head(REGTEST.magic, &head).unwrap().size];
+        stream.read_exact(&mut payload)?;
+        std::io::Result::Ok(open(&[head.as_slice(), &payload].concat()))
+    };
+    let greet = |to| {
+        let mut stream = call(to);
+        // It has no blocks, or the node would ask it for all headers and wait.
+        let version = Version { services: 0, ..version(4) };
+        for (command, payload) in [("version", version.encode()), ("verack", vec![])] {
+            stream.write_all(&message(REGTEST.magic, command, &payload)).unwrap();
+        }
+        stream
+    };
+    // The second node gets the chain from the first. A third party asks it for the last block until it is there.
+    let wanted = message(REGTEST.magic, "getdata", &write_items(&[(MSG_BLOCK, all[49].header.hash()), (MSG_TX, [0; 32])]));
+    let mut stream = greet(other);
+    let block = 'found: loop {
+        stream.write_all(&wanted).unwrap();
+        loop {
+            match hear(&mut stream).unwrap() {
+                (command, payload) if command == "block" => break 'found payload,
+                (command, _) if command == "notfound" => break,
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(block, all[49].encode());
+
+    // A message with a wrong checksum is dropped, but a wrong magic or length ends the connection.
+    let ping = message(REGTEST.magic, "ping", &[6; 8]);
+    let mut stream = greet(address);
+    let mut wrong = ping.clone();
+    wrong[HEAD] ^= 1;
+    stream.write_all(&[wrong, ping.clone()].concat()).unwrap();
+    let pong = loop {
+        let (command, payload) = hear(&mut stream).unwrap();
+        if command == "pong" {
+            break payload;
+        }
+    };
+    assert_eq!(pong, [6; 8]);
+    for (at, value) in [(0, 0), (19, 1)] {
+        let mut stream = greet(address);
+        let mut wrong = ping.clone();
+        wrong[at] = value;
+        stream.write_all(&wrong).unwrap();
+        let end = loop {
+            if let Err(error) = hear(&mut stream) {
+                break error.kind();
+            }
+        };
+        assert!([ErrorKind::UnexpectedEof, ErrorKind::ConnectionReset].contains(&end), "{end:?}");
+    }
+}
