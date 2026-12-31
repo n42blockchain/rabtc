@@ -1203,6 +1203,11 @@ fn hints_have_limits() {
     hints.add(1, hash(1 << 20), true, false, false, 0, 0);
     hints.add(2, hash(1 << 20), true, false, false, 0, 0);
     assert_eq!((hints.count(1), hints.count(2)), (MAX_HINTS, 1));
+    // Once nobody needs those any more, the peer isn't slow.
+    (0..MAX_HINTS + 100).chain([1 << 20]).for_each(|number| hints.forget(&hash(number)));
+    assert_eq!(hints.count(1), 0);
+    hints.add(1, hash(1), true, false, false, 0, 0);
+    assert_eq!(asks(&mut hints, 0).len(), 1);
 }
 
 /// Spends the first output, with this fee. Others with another `mark` spend the same.
@@ -1425,7 +1430,11 @@ fn what_is_refused_is_not_asked_for_again() {
     }
     // A kind of id that wasn't agreed on is no news.
     tell(&mut node, 1, (MSG_TX, [9; 32]), now + 1000);
-    assert_eq!(heard_items(&mut node, "getdata", now + 1000), []);
+    assert_eq!(heard_items(&mut node, "getdata", now + 1000 + 2 * DELAY), []);
+    meet(&mut node, 4, false, false, now + 1000);
+    tell(&mut node, 4, (MSG_WTX, [9; 32]), now + 1000);
+    tell(&mut node, 4, (MSG_TX, good.txid()), now + 1000);
+    assert_eq!(heard_items(&mut node, "getdata", now + 1000 + 2 * DELAY), []);
 }
 
 #[test]
@@ -1545,9 +1554,10 @@ fn news_have_a_limit() {
     // 700,000 at 1,096 each make 547, and up to 639 once, and the credit only starts to grow with the clock.
     let first = step(&mut node, 2);
     assert!((547..=639).contains(&first), "{first}");
-    let next = step(&mut node, 4);
-    assert!(next - first <= 40, "{next}");
-    for seconds in 3..60 {
+    assert_eq!(step(&mut node, 4), first);
+    let next = step(&mut node, 8);
+    assert!((80..=120).contains(&(next - first)), "{next}");
+    for seconds in 5..60 {
         step(&mut node, seconds * 2);
     }
     // All in the end, the best first.

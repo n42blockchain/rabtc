@@ -502,6 +502,9 @@ fn a_block_has_no_more_than_it_may() {
     }
     let small = spend(&[bench.coin(13)], &[REWARD - 11]);
     assert_eq!(bench.admit(&small), "ok");
+    // The child of one that finds no room stays away too, though it would fit.
+    let child = spend(&[out(&all[11], 0)], &[all[11].outputs[0].value - 11]);
+    assert_eq!(bench.admit(&child), "ok");
     // One that isn't final for the next block can't be here at all.
     let mut later = spend(&[bench.coin(14)], &[REWARD - 1000]);
     (later.lock_time, later.inputs[0].sequence) = (131, 0);
@@ -516,8 +519,26 @@ fn a_block_has_no_more_than_it_may() {
     let fees: i64 = template.costs.iter().map(|(fee, _)| fee).sum();
     assert_eq!(block.txs[0].outputs[0].value, REWARD + fees);
     assert_eq!(template.costs.len(), 12);
+    assert!(!block.txs.contains(&child));
+
+    // The last place goes to one that leaves 8,000 for the header and the coinbase, and more than nothing.
+    let sum: usize = block.txs[1..].iter().map(|tx| tx.weight()).sum();
+    let last = |coin: usize, size: usize| {
+        let mut tx = spend(&[bench.coin(coin)], &[REWARD - 700]);
+        // The length of the script takes three bytes, and its start four.
+        let script = [&[0x6a, 0x4d], ((size - 4) as u16).to_le_bytes().as_slice(), &vec![0; size - 4]].concat();
+        tx.outputs.push(TxOut { value: 0, script });
+        tx
+    };
+    let size = 1000 + (4_000_000 - 8000 - sum - last(15, 1000).weight()).div_ceil(4);
+    let (large, fitting) = (last(15, size), last(16, size - 1));
+    assert!((4_000_000 - 4..4_000_000).contains(&(8000 + sum + fitting.weight())));
+    for (tx, is_in) in [(large, false), (fitting, true)] {
+        assert_eq!(bench.admit(&tx), "ok");
+        assert_eq!(bench.pool.template(&bench.chain, &ANY, bench.now).block.txs.contains(&tx), is_in);
+    }
     bench.mine();
-    assert_eq!(bench.pool.len(), 2);
+    assert_eq!(bench.pool.len(), 4);
 }
 
 #[test]
@@ -688,4 +709,83 @@ fn limits_of_witnesses() {
     assert!(!is_fine(Vec::new(), vec![vec![1]], &[0x51, 2, 0x4e, 0x73]));
     assert!(!is_fine(Vec::new(), vec![vec![1]], &[0x51]));
     assert!(is_fine(Vec::new(), Vec::new(), &[0x51]));
+}
+
+#[test]
+fn a_locked_coin_has_to_ripen() {
+    // The time of a coin is that of the chain before its block, and here 511 or 512 seconds have gone by since.
+    for (passed, verdict) in [(511, "non-BIP68-final"), (512, "ok")] {
+        let mut bench = Bench::new(98);
+        bench.now += passed - 600;
+        (0..5).for_each(|_| bench.mine());
+        let tx = spend(&[bench.coin(1)], &[REWARD - 1000]);
+        assert_eq!(bench.admit(&tx), "ok");
+        bench.mine();
+        let mut next = spend(&[out(&tx, 0)], &[REWARD - 2000]);
+        next.inputs[0].sequence = 1 << 22 | 1;
+        assert_eq!(bench.admit(&next), verdict);
+        // The same by height: of two blocks, one is there and the next is about to be.
+        next.inputs[0].sequence = 3;
+        assert_eq!(bench.admit(&next), "non-BIP68-final");
+        bench.mine();
+        next.inputs[0].sequence = 2;
+        assert_eq!(bench.admit(&next), if verdict == "ok" { "bad-txns-inputs-missingorspent" } else { "ok" });
+    }
+}
+
+#[test]
+fn a_transaction_has_limited_signatures() {
+    let mut bench = Bench::new(101);
+    let key = [&[33, 2], [7; 32].as_slice()].concat();
+    // Each counts as twenty.
+    let multisig = [&[0x51], key.as_slice(), &[0x51, 0xae]].concat();
+    let mut tx = spend(&[bench.coin(1)], &[REWARD - 10_000_000]);
+    tx.outputs.extend((0..200).map(|_| TxOut { value: 1000, script: multisig.clone() }));
+    assert!(bench.pool.plan(&bench.chain, &tx, bench.now).is_ok());
+    tx.outputs.push(TxOut { value: 1000, script: [&[0x76, 0xa9, 20], [7; 20].as_slice(), &[0x88, 0xac]].concat() });
+    assert_eq!(bench.admit(&tx), "bad-txns-too-many-sigops");
+}
+
+#[test]
+fn only_what_lacks_a_witness_is_stripped() {
+    let mut bench = Bench::new(101);
+    let mut script = Vec::new();
+    script::push(&mut script, &[0]);
+    let mut parent = spend(&[bench.coin(1)], &[REWARD - 1000]);
+    parent.outputs[0].script = [&[0xa9, 20], hash160(&[0]).as_slice(), &[0x87]].concat();
+    assert_eq!(bench.admit(&parent), "ok");
+    let mut child = spend(&[out(&parent, 0)], &[REWARD - 2000]);
+    child.inputs[0].witness.clear();
+    child.inputs[0].script = script;
+    let refusal = bench.pool.admit(&bench.chain, &child, bench.now).unwrap_err();
+    assert_eq!(refusal.why, Why::Other);
+    assert!(refusal.reason.starts_with("mempool-script-verify-flag-failed"));
+}
+
+#[test]
+fn version_three_has_small_families() {
+    let of_three = |from: &[OutPoint], values: &[i64]| Tx { version: 3, ..spend(from, values) };
+    let (mut bench, mut other) = (Bench::new(105), Bench::new(105));
+    let first = of_three(&[bench.coin(1)], &[REWARD / 2, REWARD / 2 - 1000]);
+    let mined = of_three(&[bench.coin(2)], &[REWARD - 1000]);
+    assert_eq!(bench.admit(&mined), "ok");
+    bench.mine();
+    assert_eq!(bench.admit(&first), "ok");
+    let child = of_three(&[out(&first, 0), out(&mined, 0)], &[REWARD + REWARD / 2 - 2000]);
+    let second = of_three(&[bench.coin(3)], &[REWARD - 1000]);
+    assert_eq!(bench.admit(&second), "ok");
+    // Not two parents, and no parent that has one.
+    assert_eq!(bench.admit(&of_three(&[out(&first, 0), out(&second, 0)], &[REWARD])), "TRUC-violation");
+    assert_eq!(bench.admit(&child), "ok");
+    assert_eq!(bench.admit(&of_three(&[out(&child, 0)], &[REWARD - 5000])), "TRUC-violation");
+    // Another child would make this one leave, but not if the other has got one more parent by a reorg.
+    let sibling = of_three(&[out(&first, 1)], &[10_000]);
+    assert!(bench.pool.plan(&bench.chain, &sibling, bench.now).is_ok());
+    other.now += 1;
+    other.mine();
+    other.mine();
+    bench.now = other.now;
+    other.blocks[105..].iter().for_each(|block| bench.take(block));
+    assert!(bench.has(&mined) && bench.has(&child));
+    assert_eq!(bench.admit(&sibling), "TRUC-violation");
 }
