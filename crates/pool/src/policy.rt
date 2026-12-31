@@ -25,7 +25,7 @@ pub fn fee_at(rate: i64, size: usize) -> i64 {
 }
 
 /// `m` and `n` of a script that wants `m` signatures of `n` keys.
-fn multisig(script: &[u8]) -> Option<(usize, usize)> {
+pub fn multisig(script: &[u8]) -> Option<(usize, usize)> {
     let number = |(op, data): (u8, &[u8])| match (op, data) {
         (0x51..=0x60, _) => Some(op as usize - 0x50),
         (1, [value @ 17..=20]) => Some(*value as usize),

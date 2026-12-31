@@ -36,6 +36,12 @@ impl Json {
         Json::Number(number.to_string())
     }
 
+    /// Satoshis as bitcoins, always with eight decimals.
+    pub fn amount(satoshis: i64) -> Json {
+        let (sign, all) = (if satoshis < 0 { "-" } else { "" }, satoshis.unsigned_abs());
+        Json::Number(format!("{sign}{}.{:08}", all / 100_000_000, all % 100_000_000))
+    }
+
     /// Core writes it like this, without any spaces.
     pub fn write(&self, out: &mut String) {
         match self {

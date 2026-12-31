@@ -10,7 +10,7 @@ pub mod policy;
 mod pool;
 mod template;
 
-pub use cluster::Rate;
+pub use cluster::{Rate, MAX_CLUSTER, MAX_CLUSTER_WEIGHT};
 pub use pool::{Entry, Plan, Pool, Refusal, Why, LIMIT, MIN_RATE};
 pub use template::Template;
 

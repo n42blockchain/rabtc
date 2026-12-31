@@ -1,0 +1,49 @@
+//! What the owner may know of the peers, with the names of Core's `getpeerinfo`.
+
+use crate::peers::{Peers, SECOND};
+use base::json::Json;
+use store::disk::Disk;
+
+/// Core's names of what a node offers.
+pub fn service_names(services: u64) -> Json {
+    let name = |bit: u32| match bit {
+        0 => "NETWORK".to_string(),
+        2 => "BLOOM".to_string(),
+        3 => "WITNESS".to_string(),
+        6 => "COMPACT_FILTERS".to_string(),
+        10 => "NETWORK_LIMITED".to_string(),
+        11 => "P2P_V2".to_string(),
+        _ => format!("UNKNOWN[2^{bit}]"),
+    };
+    Json::List((0..64u32).filter(|bit| services >> bit & 1 == 1).map(|bit| Json::Text(name(bit))).collect())
+}
+
+impl<D: Disk> Peers<D> {
+    pub fn info(&self) -> Json {
+        let height = |at: &usize| Json::number(self.chain.entry(*at).height);
+        let peers = self.peers.iter().map(|(id, peer)| {
+            let version = peer.version.as_ref();
+            let services = version.map_or(0, |version| version.services);
+            // Only what can do no harm on a terminal or a page, as in Core.
+            let is_plain = |letter: &char| letter.is_ascii_alphanumeric() || " .,;-_/:?@()".contains(*letter);
+            let agent = version.map_or(String::new(), |version| version.agent.chars().filter(is_plain).collect());
+            Json::object(vec![
+                ("id", Json::number(id)),
+                ("addr", Json::Text(peer.address.clone())),
+                ("services", Json::Text(format!("{services:016x}"))),
+                ("servicesnames", service_names(services)),
+                ("relaytxes", Json::Bool(version.is_some_and(|version| version.relay))),
+                ("conntime", Json::number(peer.since / SECOND)),
+                ("version", Json::number(version.map_or(0, |version| version.version))),
+                ("subver", Json::Text(agent)),
+                ("inbound", Json::Bool(peer.is_inbound)),
+                ("synced_headers", peer.best.as_ref().map_or(Json::number(-1), height)),
+                ("synced_blocks", height(&peer.common)),
+                ("inflight", Json::List(peer.in_flight.iter().map(height).collect())),
+                ("minfeefilter", Json::amount(peer.side.least)),
+                ("connection_type", Json::Text((if peer.is_inbound { "inbound" } else { "manual" }).to_string())),
+            ])
+        });
+        Json::List(peers.collect())
+    }
+}

@@ -888,8 +888,8 @@ fn over_sockets() {
     let ((first, address), (second, other)) = (listen(), listen());
     let mut full = node(REGTEST, 0);
     load(&mut full, &all);
-    std::thread::spawn(move || crate::net::run(full, Some(first), &[]));
-    std::thread::spawn(move || crate::net::run(node(REGTEST, 1), Some(second), &[address]));
+    std::thread::spawn(move || crate::net::run(full, Some(first), &[], std::sync::mpsc::channel()));
+    std::thread::spawn(move || crate::net::run(node(REGTEST, 1), Some(second), &[address], std::sync::mpsc::channel()));
 
     let call = |to| {
         let stream = TcpStream::connect(to).unwrap();
@@ -1130,7 +1130,7 @@ fn no_more_callers_than_there_is_room_for() {
     use std::time::Duration;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    std::thread::spawn(move || crate::net::run(node(REGTEST, 0), Some(listener), &[]));
+    std::thread::spawn(move || crate::net::run(node(REGTEST, 0), Some(listener), &[], std::sync::mpsc::channel()));
     let mut callers: Vec<TcpStream> = (0..190).map(|_| TcpStream::connect(address).unwrap()).collect();
     let mut last = callers.pop().unwrap();
     last.set_read_timeout(Some(Duration::from_secs(20))).unwrap();

@@ -18,7 +18,11 @@ const TICK: Duration = Duration::from_millis(100);
 const CALL_TIME: Duration = Duration::from_secs(5);
 const PIECE: usize = 64 << 10;
 
-enum Event {
+/// What the loop acts on. `Task` and `Stop` are for others to send.
+pub enum Event<D> {
+    /// Something to do between two messages. An error is one of the disk.
+    Task(Box<dyn FnOnce(&mut Peers<D>) -> Result<(), LogError> + Send>),
+    Stop,
     Caller(TcpStream),
     /// A call of ours was answered, or not.
     Called(SocketAddr, Option<TcpStream>),
@@ -40,9 +44,10 @@ pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as i64)
 }
 
-/// Serves callers, and keeps a connection to each of the targets. It only returns if the disk fails.
-pub fn run<D: Disk>(mut peers: Peers<D>, listener: Option<TcpListener>, targets: &[SocketAddr]) -> LogError {
-    let (events, inbox) = channel();
+/// Serves callers, and keeps a connection to each of the targets. `channel` is a new one, and whoever has a copy of its
+/// first end can send tasks. It returns once it is told to stop, or if the disk fails.
+pub fn run<D: Disk + 'static>(mut peers: Peers<D>, listener: Option<TcpListener>, targets: &[SocketAddr], channel: (Sender<Event<D>>, Receiver<Event<D>>)) -> Result<(), LogError> {
+    let (events, inbox) = channel;
     if let Some(listener) = listener {
         let events = events.clone();
         thread::spawn(move || accept(listener, events));
@@ -53,12 +58,16 @@ pub fn run<D: Disk>(mut peers: Peers<D>, listener: Option<TcpListener>, targets:
     let (mut next_tick, mut tip) = (Instant::now(), usize::MAX);
     loop {
         let result = match inbox.recv_timeout(next_tick.saturating_duration_since(Instant::now())) {
+            Ok(Event::Task(task)) => task(&mut peers),
+            Ok(Event::Stop) => return Ok(()),
             Ok(Event::Caller(stream)) => {
                 if peers.count(true) < MAX_INBOUND {
                     last_id += 1;
+                    let address = stream.peer_addr().map_or(String::new(), |address| address.to_string());
                     if let Ok(link) = start(magic, last_id, stream, None, &events) {
                         links.insert(last_id, link);
                         peers.connected(last_id, true, now());
+                        peers.set_address(last_id, address);
                     }
                 }
                 Ok(())
@@ -69,6 +78,7 @@ pub fn run<D: Disk>(mut peers: Peers<D>, listener: Option<TcpListener>, targets:
                 if let Some(link) = stream.and_then(|stream| start(magic, last_id, stream, Some(target), &events).ok()) {
                     links.insert(last_id, link);
                     peers.connected(last_id, false, now());
+                    peers.set_address(last_id, target.to_string());
                 }
                 Ok(())
             }
@@ -87,7 +97,7 @@ pub fn run<D: Disk>(mut peers: Peers<D>, listener: Option<TcpListener>, targets:
             Err(_) => Ok(()),
         };
         if let Err(error) = result {
-            return error;
+            return Err(error);
         }
         if Instant::now() >= next_tick {
             next_tick = Instant::now() + TICK;
@@ -132,7 +142,7 @@ pub fn run<D: Disk>(mut peers: Peers<D>, listener: Option<TcpListener>, targets:
     }
 }
 
-fn accept(listener: TcpListener, events: Sender<Event>) {
+fn accept<D: Disk + 'static>(listener: TcpListener, events: Sender<Event<D>>) {
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -146,7 +156,7 @@ fn accept(listener: TcpListener, events: Sender<Event>) {
     }
 }
 
-fn start(magic: [u8; 4], id: u64, stream: TcpStream, target: Option<SocketAddr>, events: &Sender<Event>) -> std::io::Result<Link> {
+fn start<D: Disk + 'static>(magic: [u8; 4], id: u64, stream: TcpStream, target: Option<SocketAddr>, events: &Sender<Event<D>>) -> std::io::Result<Link> {
     let (out, letters) = channel::<Vec<u8>>();
     let (go, gate) = channel();
     let (mut from, mut to) = (stream.try_clone()?, stream.try_clone()?);
@@ -171,7 +181,7 @@ fn start(magic: [u8; 4], id: u64, stream: TcpStream, target: Option<SocketAddr>,
 }
 
 /// Reads messages until the connection ends or makes no sense.
-fn read(magic: [u8; 4], id: u64, from: &mut TcpStream, gate: &Receiver<()>, events: &Sender<Event>) -> Option<()> {
+fn read<D>(magic: [u8; 4], id: u64, from: &mut TcpStream, gate: &Receiver<()>, events: &Sender<Event<D>>) -> Option<()> {
     loop {
         let mut head = [0; HEAD];
         from.read_exact(&mut head).ok()?;

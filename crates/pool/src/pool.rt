@@ -176,6 +176,10 @@ impl Pool {
         ids.dedup();
     }
 
+    pub fn is_spent(&self, output: &OutPoint) -> bool {
+        self.spenders.contains_key(output)
+    }
+
     /// Those of its parents that are here.
     pub fn parents(&self, tx: &Tx) -> Vec<Hash> {
         let ids: BTreeSet<Hash> = tx.inputs.iter().map(|input| input.from.txid).collect();

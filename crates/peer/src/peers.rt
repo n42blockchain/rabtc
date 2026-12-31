@@ -69,7 +69,8 @@ impl From<LogError> for Trouble {
 #[derive(Default)]
 pub(crate) struct Peer {
     pub(crate) is_inbound: bool,
-    since: i64,
+    pub(crate) address: String,
+    pub(crate) since: i64,
     pub(crate) version: Option<Version>,
     /// It has said verack, so everything else may follow.
     pub(crate) is_ready: bool,
@@ -78,19 +79,19 @@ pub(crate) struct Peer {
     /// Since when it owes us headers.
     asked: Option<i64>,
     /// The best block that it has, and one that we don't know.
-    best: Option<usize>,
+    pub(crate) best: Option<usize>,
     unknown: Option<Hash>,
     /// The last header that we told it.
     told: Option<usize>,
     /// Up to here, its chain is here too.
-    common: usize,
+    pub(crate) common: usize,
     /// Until when the headers up to now have to be here, if it is asked for all.
     syncing: Option<i64>,
     low_work: Option<LowWork>,
     was_asked_for_news: bool,
     wants_headers: bool,
     knows_we_want_headers: bool,
-    in_flight: Vec<usize>,
+    pub(crate) in_flight: Vec<usize>,
     /// Since when the first of those is due.
     due_since: i64,
     /// Since when it alone holds up the others.
@@ -192,6 +193,13 @@ impl<D: Disk> Peers<D> {
         self.peers.insert(id, Peer { is_inbound, since: now, ..Peer::default() });
         if !is_inbound {
             self.send_version(id, now);
+        }
+    }
+
+    /// The address at the other end, for people to see.
+    pub fn set_address(&mut self, id: u64, address: String) {
+        if let Some(peer) = self.peers.get_mut(&id) {
+            peer.address = address;
         }
     }
 
@@ -335,7 +343,7 @@ impl<D: Disk> Peers<D> {
     }
 
     /// Whether the chain is still far behind the clock.
-    pub(crate) fn is_syncing(&mut self, now: i64) -> bool {
+    pub fn is_syncing(&mut self, now: i64) -> bool {
         let tip = self.chain.entry(self.chain.tip());
         let is_late = tip.work < self.chain.network().min_work || (tip.header.time as i64) * SECOND < now - DAY;
         self.has_synced |= !is_late;

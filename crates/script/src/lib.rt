@@ -12,6 +12,7 @@ mod verify;
 pub use check::{check_transaction, sigop_cost, MAX_BLOCK_WEIGHT, MAX_MONEY};
 pub use code::{count_sigops, is_p2sh, last_push, next_op, opcode_name, push, push_number, MAX_SCRIPT};
 pub use code::{OP_CHECKMULTISIG, OP_CHECKSIG, OP_RESERVED, OP_RETURN};
+pub use run::is_strict_der;
 pub use sighash::{Input, Leaf, Spending};
 pub use verify::verify;
 

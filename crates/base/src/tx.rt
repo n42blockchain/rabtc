@@ -93,6 +93,15 @@ impl Tx {
         Ok(Tx { version, inputs, outputs, lock_time: input.u32()? })
     }
 
+    /// Reads the shorter form only, in which a transaction may have no inputs yet.
+    pub fn decode_without_witness(bytes: &[u8]) -> Result<Tx, DecodeError> {
+        let mut input = Reader::new(bytes);
+        let (version, inputs) = (input.u32()?, read_list(&mut input, read_input)?);
+        let tx = Tx { version, inputs, outputs: read_list(&mut input, TxOut::read)?, lock_time: input.u32()? };
+        input.finish()?;
+        Ok(tx)
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Tx, DecodeError> {
         let mut input = Reader::new(bytes);
         let tx = Tx::read(&mut input)?;
