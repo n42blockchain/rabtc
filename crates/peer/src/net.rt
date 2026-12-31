@@ -80,7 +80,7 @@ pub fn run<D: Disk>(mut peers: Peers<D>, listener: Option<TcpListener>, targets:
             }
             Ok(Event::Sent(id, bytes)) => peers.sent(id, bytes),
             Ok(Event::Gone(id)) => {
-                peers.gone(id);
+                peers.gone(id, now());
                 links.remove(&id);
                 Ok(())
             }

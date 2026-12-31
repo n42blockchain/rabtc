@@ -1,0 +1,390 @@
+//! Transactions outside of blocks: what we ask for, what becomes of it, and whom we tell of it.
+
+use crate::hints::{Hints, MAX_HINTS};
+use crate::peers::{Peers, Trouble, MINUTE, SECOND};
+use crate::wire::{write_items, Item, MSG_TX, MSG_WTX, WITNESS};
+use base::block::Block;
+use base::tx::Tx;
+use base::Hash;
+use chain::Fail;
+use pool::policy::fee_at;
+use pool::{Refusal, Why};
+use prim::Reader;
+use script::MAX_MONEY;
+use std::collections::{BTreeMap, HashSet};
+use store::disk::Disk;
+use store::log::LogError;
+
+const MAX_ORPHANS: usize = 100;
+/// How many we remember, twice: refused or mined ones, and those that a peer knows.
+const MAX_RECENT: usize = 50_000;
+const MAX_KNOWN: usize = 10_000;
+/// On average so many milliseconds go by between two times that we tell of transactions: all that called us at once,
+/// so that they can't find out where one started, and each of the others by itself. And between two least rates.
+const TELL_INBOUND: i64 = 5 * SECOND;
+const TELL_OUTBOUND: i64 = 2 * SECOND;
+const TELL_RATE: i64 = 600 * SECOND;
+const TELL_CHANGED_RATE: i64 = 150 * SECOND;
+/// What we tell of costs 1,000 and its size. That is regained each millisecond, up to so much, and may be exceeded once
+/// by the second.
+const REGAINED: i64 = 20;
+const MAX_CREDIT: i64 = 600_000;
+const OVERDRAFT: i64 = 100_000;
+
+/// The last hashes that were put in, without those of long ago.
+#[derive(Default)]
+pub(crate) struct Recent {
+    new: HashSet<u128>,
+    old: HashSet<u128>,
+}
+
+impl Recent {
+    fn key(hash: &Hash) -> u128 {
+        u128::from_le_bytes(std::array::from_fn(|at| hash[at]))
+    }
+
+    pub(crate) fn add(&mut self, hash: &Hash, limit: usize) {
+        if self.new.len() >= limit {
+            self.old = std::mem::take(&mut self.new);
+        }
+        self.new.insert(Recent::key(hash));
+    }
+
+    pub(crate) fn has(&self, hash: &Hash) -> bool {
+        self.new.contains(&Recent::key(hash)) || self.old.contains(&Recent::key(hash))
+    }
+}
+
+/// What the relay keeps for each peer.
+#[derive(Default)]
+pub(crate) struct Side {
+    pub(crate) uses_wtxid: bool,
+    known: Recent,
+    /// Ids that it will be told of.
+    news: Vec<Hash>,
+    /// It may ask for what came before this turn.
+    turn: u64,
+    /// The least rate that it takes, and the one that we told it.
+    pub(crate) least: i64,
+    told_least: i64,
+}
+
+#[derive(Default)]
+pub(crate) struct Relay {
+    pub(crate) hints: Hints,
+    refused: Recent,
+    mined: Recent,
+    /// Transactions that spend unknown outputs, by their ids with witnesses, and who gave them.
+    pub(crate) orphans: BTreeMap<Hash, (Tx, u64)>,
+    /// Orphans to be tried again.
+    retry: Vec<Hash>,
+    /// Ids that nobody was told of yet.
+    news: Vec<Hash>,
+    credit: i64,
+    last_tick: i64,
+}
+
+impl<D: Disk> Peers<D> {
+    fn has_tx(&self, hash: &Hash, is_wtxid: bool) -> bool {
+        let relay = &self.relay;
+        let in_pool = if is_wtxid { self.pool.txid_of(hash).is_some() } else { self.pool.get(hash).is_some() };
+        // The id of an orphan is only right as one with witnesses, since others may have made up its witnesses.
+        in_pool || relay.orphans.contains_key(hash) || relay.refused.has(hash) || relay.mined.has(hash)
+    }
+
+    /// A peer tells of a transaction.
+    pub(crate) fn hint(&mut self, id: u64, (kind, hash): Item, now: i64) {
+        let is_wtxid = kind == MSG_WTX;
+        let Some(peer) = self.peers.get_mut(&id).filter(|peer| peer.side.uses_wtxid == is_wtxid) else { return };
+        peer.side.known.add(&hash, MAX_KNOWN);
+        if self.is_syncing(now) {
+            return;
+        }
+        if let Some((tx, _)) = self.relay.orphans.get(&hash).filter(|_| is_wtxid) {
+            // It should know the parents too.
+            let parents = self.missing_parents(tx);
+            self.want(id, &parents, false, now);
+        } else if !self.has_tx(&hash, is_wtxid) {
+            self.want(id, &[hash], is_wtxid, now);
+        }
+    }
+
+    fn want(&mut self, id: u64, hashes: &[Hash], is_wtxid: bool, now: i64) {
+        let is_late = !is_wtxid && self.peers.values().any(|peer| peer.side.uses_wtxid);
+        let Some(is_inbound) = self.peers.get(&id).map(|peer| peer.is_inbound) else { return };
+        for hash in hashes {
+            let chance = self.random();
+            self.relay.hints.add(id, *hash, is_wtxid, is_inbound, is_late, chance, now);
+        }
+    }
+
+    /// The ids of the transactions whose outputs we don't know, without those that we have.
+    fn missing_parents(&self, tx: &Tx) -> Vec<Hash> {
+        let unknown = tx.inputs.iter().filter(|input| self.chain.coins().get(&input.from).is_none());
+        let mut ids: Vec<Hash> = unknown.map(|input| input.from.txid).filter(|id| !self.has_tx(id, false)).collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    pub(crate) fn tx(&mut self, id: u64, input: &mut Reader, now: i64) -> Result<(), Trouble> {
+        if self.is_syncing(now) {
+            return Ok(());
+        }
+        let tx = Tx::read(input)?;
+        let (txid, wtxid) = (tx.txid(), tx.wtxid());
+        if let Some(peer) = self.peers.get_mut(&id) {
+            peer.side.known.add(if peer.side.uses_wtxid { &wtxid } else { &txid }, MAX_KNOWN);
+        }
+        self.relay.hints.answered(id, &txid, now);
+        self.relay.hints.answered(id, &wtxid, now);
+        if !self.has_tx(&wtxid, true) {
+            self.try_tx(tx, Some(id), now);
+        }
+        Ok(())
+    }
+
+    /// Gives the transaction to the pool. If it is new, `from` says who gave it.
+    fn try_tx(&mut self, tx: Tx, from: Option<u64>, now: i64) {
+        let (txid, wtxid) = (tx.txid(), tx.wtxid());
+        let why = match self.pool.admit(&self.chain, &tx, now / SECOND) {
+            Ok(_) => return self.accepted(txid, wtxid),
+            Err(refusal) => refusal.why,
+        };
+        match (why, from) {
+            (Why::Missing, None) => return,
+            (Why::Missing, Some(id)) => {
+                let is_hopeless = tx.inputs.iter().any(|input| self.relay.refused.has(&input.from.txid));
+                let parents = self.missing_parents(&tx);
+                if is_hopeless {
+                    self.relay.refused.add(&txid, MAX_RECENT);
+                    self.relay.refused.add(&wtxid, MAX_RECENT);
+                } else if self.relay.hints.count(id) + parents.len() <= MAX_HINTS {
+                    self.want(id, &parents, false, now);
+                    self.keep_orphan(wtxid, tx, id);
+                } else {
+                    return;
+                }
+                self.relay.hints.forget(&txid);
+            }
+            // Others may have it with its witnesses.
+            (Why::Stripped, _) => {
+                self.relay.orphans.remove(&wtxid);
+                return;
+            }
+            // With other witnesses it would be as wrong.
+            (Why::Inputs, _) => {
+                self.relay.refused.add(&txid, MAX_RECENT);
+                self.relay.refused.add(&wtxid, MAX_RECENT);
+                self.relay.hints.forget(&txid);
+                self.relay.orphans.remove(&wtxid);
+            }
+            (Why::Other, _) => {
+                self.relay.refused.add(&wtxid, MAX_RECENT);
+                self.relay.orphans.remove(&wtxid);
+            }
+        }
+        self.relay.hints.forget(&wtxid);
+    }
+
+    /// If there are too many, one leaves of the peer that gave the most.
+    fn keep_orphan(&mut self, wtxid: Hash, tx: Tx, id: u64) {
+        let orphans = &mut self.relay.orphans;
+        orphans.insert(wtxid, (tx, id));
+        if orphans.len() > MAX_ORPHANS {
+            let mut counts: BTreeMap<u64, usize> = BTreeMap::new();
+            orphans.values().for_each(|(_, from)| *counts.entry(*from).or_default() += 1);
+            let most = counts.into_iter().max_by_key(|(_, count)| *count).map(|(from, _)| from);
+            let first = orphans.iter().find(|(_, (_, from))| Some(*from) == most).map(|(wtxid, _)| *wtxid);
+            first.and_then(|wtxid| orphans.remove(&wtxid));
+        }
+    }
+
+    /// The pool has taken it, so others may want it, and orphans may have waited for it.
+    fn accepted(&mut self, txid: Hash, wtxid: Hash) {
+        let relay = &mut self.relay;
+        relay.hints.forget(&txid);
+        relay.hints.forget(&wtxid);
+        relay.orphans.remove(&wtxid);
+        let children = relay.orphans.iter().filter(|(_, (tx, _))| tx.inputs.iter().any(|input| input.from.txid == txid));
+        relay.retry.extend(children.map(|(wtxid, _)| *wtxid));
+        relay.news.push(txid);
+    }
+
+    /// Tries one orphan again, so that many of them don't keep everybody waiting.
+    pub(crate) fn retry_orphan(&mut self, now: i64) {
+        while let Some(wtxid) = self.relay.retry.pop() {
+            if let Some((tx, _)) = self.relay.orphans.get(&wtxid) {
+                return self.try_tx(tx.clone(), None, now);
+            }
+        }
+    }
+
+    /// The owner of the node gives a transaction. One that is there already is told of again.
+    pub fn submit_tx(&mut self, tx: &Tx, now: i64) -> Result<(), Refusal> {
+        let txid = tx.txid();
+        if self.pool.get(&txid).is_some() {
+            self.relay.news.push(txid);
+            return Ok(());
+        }
+        self.pool.admit(&self.chain, tx, now / SECOND)?;
+        self.accepted(txid, tx.wtxid());
+        Ok(())
+    }
+
+    /// The owner gives a block. The answer is that of Core's `submitblock`, where `None` means that it is the new tip.
+    pub fn submit_block(&mut self, mut block: Block, now: i64) -> Result<Option<String>, LogError> {
+        // Miners may leave out the witness of the coinbase, which is always the same.
+        if let Some(coinbase) = block.txs.first_mut().filter(|tx| tx.is_coinbase() && !tx.has_witness()) {
+            if chain::commitment(coinbase).is_some() {
+                coinbase.inputs[0].witness = vec![vec![0; 32]];
+            }
+        }
+        let old = self.chain.tip();
+        let result = self.chain.accept_block(&block, true, now / SECOND);
+        let is_checked = self.chain.find(&block.header.hash()).is_some_and(|at| self.chain.is_in_best(at));
+        if self.chain.tip() != old {
+            self.new_tip(old, now)?;
+            self.tick(now);
+        }
+        match result {
+            Ok(false) => Ok(Some("duplicate".to_string())),
+            Ok(true) => Ok((!is_checked).then(|| "inconclusive".to_string())),
+            Err(Fail::Rejected(reject)) => Ok(Some(reject.reason)),
+            Err(Fail::Disk(error)) => Err(error),
+        }
+    }
+
+    /// What was refused may be good now, and what is in these new blocks isn't wanted any more.
+    pub(crate) fn relay_new_tip(&mut self, new: &[usize], is_reorg: bool) -> Result<(), LogError> {
+        self.relay.refused = Recent::default();
+        if is_reorg {
+            self.relay.mined = Recent::default();
+        }
+        for at in new {
+            for tx in self.chain.block(*at)?.txs {
+                for hash in [tx.txid(), tx.wtxid()] {
+                    self.relay.mined.add(&hash, MAX_RECENT);
+                    self.relay.hints.forget(&hash);
+                    self.relay.orphans.remove(&hash);
+                }
+            }
+        }
+        self.relay.retry = self.relay.orphans.keys().copied().collect();
+        Ok(())
+    }
+
+    pub(crate) fn relay_gone(&mut self, id: u64, now: i64) {
+        self.relay.hints.gone(id, now);
+        self.relay.orphans.retain(|_, (_, from)| *from != id);
+    }
+
+    /// The transaction, if the peer may know that we have it.
+    pub(crate) fn tx_for(&self, id: u64, (kind, hash): Item) -> Option<Vec<u8>> {
+        let txid = if kind == MSG_WTX { self.pool.txid_of(&hash)? } else { &hash };
+        let entry = self.pool.get(txid)?;
+        if entry.turn >= self.peers.get(&id)?.side.turn {
+            return None;
+        }
+        Some(if kind == MSG_TX { entry.tx.encode_without_witness() } else { entry.tx.encode() })
+    }
+
+    /// Whether something happens that does so once in `average` milliseconds, if `passed` have gone by.
+    fn happens(&mut self, passed: i64, average: i64) -> bool {
+        ((self.random() % average as u64) as i64) < passed
+    }
+
+    pub(crate) fn relay_tick(&mut self, now: i64) {
+        let passed = (now - self.relay.last_tick).clamp(0, MINUTE);
+        self.relay.last_tick = now;
+        self.retry_orphan(now);
+        let mut questions: BTreeMap<u64, Vec<Item>> = BTreeMap::new();
+        for (id, hash, is_wtxid) in self.relay.hints.questions(now) {
+            questions.entry(id).or_default().push((if is_wtxid { MSG_WTX } else { MSG_TX | WITNESS }, hash));
+        }
+        questions.into_iter().for_each(|(id, items)| self.send(id, "getdata", &write_items(&items)));
+        self.share_news(passed);
+        let is_inbound_due = self.happens(passed, TELL_INBOUND);
+        let is_syncing = self.is_syncing(now);
+        let least = if is_syncing { MAX_MONEY } else { self.pool.min_rate(now / SECOND) };
+        let ready: Vec<(u64, bool)> = self.peers.iter().filter(|(_, peer)| peer.is_ready).map(|(id, peer)| (*id, peer.is_inbound)).collect();
+        for (id, is_inbound) in ready {
+            if if is_inbound { is_inbound_due } else { self.happens(passed, TELL_OUTBOUND) } {
+                self.tell_txs(id);
+            }
+            self.tell_least(id, least, passed);
+        }
+    }
+
+    /// Gives the best of the news to all peers, but no more in a time than others can bear.
+    fn share_news(&mut self, passed: i64) {
+        let relay = &mut self.relay;
+        relay.credit = (relay.credit + passed * REGAINED).min(MAX_CREDIT);
+        if relay.news.is_empty() || relay.credit <= 0 {
+            return;
+        }
+        let mut news = std::mem::take(&mut relay.news);
+        self.pool.sort(&mut news);
+        let mut count = 0;
+        while let Some(entry) = news.get(count).and_then(|id| self.pool.get(id)).filter(|_| relay.credit > -OVERDRAFT) {
+            relay.credit -= 1000 + entry.size() as i64;
+            count += 1;
+        }
+        relay.news = news.split_off(count);
+        for peer in self.peers.values_mut() {
+            if peer.is_ready && peer.version.as_ref().is_some_and(|version| version.relay) {
+                peer.side.news.extend(&news);
+            }
+        }
+    }
+
+    fn tell_txs(&mut self, id: u64) {
+        let Some(peer) = self.peers.get_mut(&id).filter(|peer| !peer.side.news.is_empty()) else { return };
+        let side = &mut peer.side;
+        let mut news = std::mem::take(&mut side.news);
+        self.pool.sort(&mut news);
+        side.turn = self.pool.turn();
+        let mut items = Vec::new();
+        for (txid, entry) in news.iter().filter_map(|txid| Some((txid, self.pool.get(txid)?))) {
+            let item = if side.uses_wtxid { (MSG_WTX, entry.wtxid) } else { (MSG_TX, *txid) };
+            if entry.fee >= fee_at(side.least, entry.size()) && !side.known.has(&item.1) {
+                side.known.add(&item.1, MAX_KNOWN);
+                items.push(item);
+            }
+        }
+        if !items.is_empty() {
+            self.send(id, "inv", &write_items(&items));
+        }
+    }
+
+    /// Tells what we take at least, so that nobody offers us less.
+    fn tell_least(&mut self, id: u64, least: i64, passed: i64) {
+        let Some(told) = self.peers.get(&id).map(|peer| peer.side.told_least) else { return };
+        let is_changed = least < told / 4 * 3 || least > told / 3 * 4;
+        let average = if is_changed { TELL_CHANGED_RATE } else { TELL_RATE };
+        // At first, and once we have caught up, it is told at once.
+        let is_first = told == 0 || (told == MAX_MONEY && least != MAX_MONEY);
+        if !is_first && !self.happens(passed, average) {
+            return;
+        }
+        let rounded = if least == MAX_MONEY { least } else { self.rounded(least) };
+        if rounded != told {
+            if let Some(peer) = self.peers.get_mut(&id) {
+                peer.side.told_least = rounded;
+            }
+            self.send(id, "feefilter", &rounded.to_le_bytes());
+        }
+    }
+
+    /// One of the steps beside the rate, since the exact one would tell who we are.
+    fn rounded(&mut self, rate: i64) -> i64 {
+        let mut step = pool::MIN_RATE as f64;
+        while step * 1.1 <= rate as f64 {
+            step *= 1.1;
+        }
+        if step < rate as f64 && self.random() % 3 == 0 {
+            step *= 1.1;
+        }
+        step as i64
+    }
+}

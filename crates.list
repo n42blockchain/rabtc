@@ -7,5 +7,5 @@ base lib prim crypto secp
 script lib prim crypto secp base
 chain lib prim crypto secp store base script
 pool lib prim crypto secp store base script chain
-peer lib prim crypto secp store base script chain
-node bin prim crypto secp store base script chain peer
+peer lib prim crypto secp store base script chain pool
+node bin prim crypto secp store base script chain pool peer

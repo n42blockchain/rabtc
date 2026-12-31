@@ -1,0 +1,135 @@
+//! Who has told of which transaction, and whom to ask for it next. Only one peer at a time is asked.
+
+use base::Hash;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// So many hints of one peer are kept.
+pub const MAX_HINTS: usize = 5000;
+/// A peer that was asked for so many counts as slow.
+const MAX_ASKED: usize = 100;
+/// In milliseconds: how long a peer has to answer, and how long others go first.
+pub const ANSWER: i64 = 60_000;
+pub const DELAY: i64 = 2_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Waiting,
+    Asked,
+    /// It hasn't given it. It is kept so that it doesn't get another turn before the others.
+    Done,
+}
+
+struct Hint {
+    is_wtxid: bool,
+    /// Those that we chose go first, and then chance decides.
+    rank: (bool, u64),
+    state: State,
+    /// Until when it waits, or has to answer.
+    time: i64,
+}
+
+#[derive(Default)]
+pub struct Hints {
+    all: BTreeMap<(Hash, u64), Hint>,
+    due: BTreeSet<(i64, Hash, u64)>,
+    /// What each peer told of, and how much of that it was asked for.
+    by_peer: BTreeMap<u64, (BTreeSet<Hash>, usize)>,
+}
+
+/// Whom to ask, for what, and whether that is an id with witnesses.
+pub type Question = (u64, Hash, bool);
+
+impl Hints {
+    pub fn count(&self, peer: u64) -> usize {
+        self.by_peer.get(&peer).map_or(0, |(hashes, _)| hashes.len())
+    }
+
+    /// The peer has this transaction. `is_late` if others with a better kind of id may tell of it too.
+    pub fn add(&mut self, peer: u64, hash: Hash, is_wtxid: bool, is_inbound: bool, is_late: bool, chance: u64, now: i64) {
+        if self.count(peer) >= MAX_HINTS || self.all.contains_key(&(hash, peer)) {
+            return;
+        }
+        let (hashes, asked) = self.by_peer.entry(peer).or_default();
+        let time = now + DELAY * (is_inbound as i64 + is_late as i64 + (*asked >= MAX_ASKED) as i64);
+        hashes.insert(hash);
+        self.due.insert((time, hash, peer));
+        self.all.insert((hash, peer), Hint { is_wtxid, rank: (is_inbound, chance), state: State::Waiting, time });
+    }
+
+    fn peers_of(&self, hash: &Hash) -> impl Iterator<Item = (u64, &Hint)> {
+        self.all.range((*hash, 0)..=(*hash, u64::MAX)).map(|((_, peer), hint)| (*peer, hint))
+    }
+
+    /// Nobody has to be asked for this any more.
+    pub fn forget(&mut self, hash: &Hash) {
+        let peers: Vec<u64> = self.peers_of(hash).map(|(peer, _)| peer).collect();
+        peers.into_iter().for_each(|peer| self.remove(hash, peer));
+    }
+
+    fn remove(&mut self, hash: &Hash, peer: u64) {
+        if let Some(hint) = self.all.remove(&(*hash, peer)) {
+            self.due.remove(&(hint.time, *hash, peer));
+            if let Some((hashes, asked)) = self.by_peer.get_mut(&peer) {
+                hashes.remove(hash);
+                *asked -= (hint.state == State::Asked) as usize;
+            }
+        }
+    }
+
+    /// The peer has answered, with the transaction or without. If it is still wanted, the next one is due.
+    pub fn answered(&mut self, peer: u64, hash: &Hash, now: i64) {
+        let Some(hint) = self.all.get_mut(&(*hash, peer)) else { return };
+        self.due.remove(&(hint.time, *hash, peer));
+        if let (State::Asked, Some((_, asked))) = (hint.state, self.by_peer.get_mut(&peer)) {
+            *asked -= 1;
+        }
+        hint.state = State::Done;
+        self.wake(hash, now);
+    }
+
+    pub fn gone(&mut self, peer: u64, now: i64) {
+        for hash in self.by_peer.remove(&peer).unwrap_or_default().0 {
+            self.remove(&hash, peer);
+            self.wake(&hash, now);
+        }
+    }
+
+    /// Makes one of the others due, or forgets all if none is left.
+    fn wake(&mut self, hash: &Hash, now: i64) {
+        if self.peers_of(hash).all(|(_, hint)| hint.state == State::Done) {
+            return self.forget(hash);
+        }
+        let waiting = self.peers_of(hash).find(|(_, hint)| hint.state == State::Waiting && hint.time <= now);
+        if let Some((peer, hint)) = waiting {
+            self.due.insert((hint.time, *hash, peer));
+        }
+    }
+
+    /// Whom to ask now. They count as asked.
+    pub fn questions(&mut self, now: i64) -> Vec<Question> {
+        let mut questions = Vec::new();
+        while let Some((time, hash, peer)) = self.due.first().copied().filter(|(time, ..)| *time <= now) {
+            self.due.remove(&(time, hash, peer));
+            let Some(hint) = self.all.get_mut(&(hash, peer)) else { continue };
+            if hint.state == State::Asked {
+                self.answered(peer, &hash, now);
+                continue;
+            }
+            if self.peers_of(&hash).any(|(_, hint)| hint.state == State::Asked) {
+                continue;
+            }
+            let ready = self.peers_of(&hash).filter(|(_, hint)| hint.state == State::Waiting && hint.time <= now);
+            let Some((peer, _)) = ready.min_by_key(|(_, hint)| hint.rank) else { continue };
+            if let Some(hint) = self.all.get_mut(&(hash, peer)) {
+                self.due.remove(&(hint.time, hash, peer));
+                (hint.state, hint.time) = (State::Asked, now + ANSWER);
+                self.due.insert((hint.time, hash, peer));
+                if let Some((_, asked)) = self.by_peer.get_mut(&peer) {
+                    *asked += 1;
+                }
+                questions.push((peer, hash, hint.is_wtxid));
+            }
+        }
+        questions
+    }
+}

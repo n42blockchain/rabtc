@@ -1,13 +1,16 @@
 //! What to say to each peer, and what to make of what it says.
 
 use crate::headers::LowWork;
+use crate::relay::{Relay, Side};
 use crate::wire::{message, read_item, read_locator, write_items, write_locator, Item, Version};
 use crate::wire::{AGENT, MSG_BLOCK, MSG_TX, MSG_WTX, NODE_NETWORK, NODE_WITNESS, VERSION, WITNESS};
 use base::block::{Block, Header};
 use base::codec::{read_list, read_size, write_size};
 use base::{sha256d, Hash};
 use chain::{add, is_enough, work_of_bits, Chain, Fail, Work};
+use pool::Pool;
 use prim::{DecodeError, Reader, Writer};
+use script::MAX_MONEY;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use store::disk::Disk;
 use store::log::LogError;
@@ -23,8 +26,8 @@ const MAX_NEWS: usize = 8;
 const MAX_QUEUED: usize = 1_000_000;
 
 // All times are in milliseconds.
-const SECOND: i64 = 1000;
-const MINUTE: i64 = 60 * SECOND;
+pub(crate) const SECOND: i64 = 1000;
+pub(crate) const MINUTE: i64 = 60 * SECOND;
 const DAY: i64 = 24 * 60 * MINUTE;
 const HANDSHAKE: i64 = MINUTE;
 const PING_EVERY: i64 = 2 * MINUTE;
@@ -45,7 +48,7 @@ pub enum Order {
 }
 
 /// Why a message had no effect, or its sender has to go.
-enum Trouble {
+pub(crate) enum Trouble {
     /// Core drops a message that it can't read, without a word.
     Unreadable,
     Disk(LogError),
@@ -64,12 +67,12 @@ impl From<LogError> for Trouble {
 }
 
 #[derive(Default)]
-struct Peer {
-    is_inbound: bool,
+pub(crate) struct Peer {
+    pub(crate) is_inbound: bool,
     since: i64,
-    version: Option<Version>,
+    pub(crate) version: Option<Version>,
     /// It has said verack, so everything else may follow.
-    is_ready: bool,
+    pub(crate) is_ready: bool,
     ping: Option<u64>,
     ping_time: i64,
     /// Since when it owes us headers.
@@ -94,6 +97,7 @@ struct Peer {
     stalling: Option<i64>,
     wanted: VecDeque<Item>,
     queued: usize,
+    pub(crate) side: Side,
 }
 
 impl Peer {
@@ -105,7 +109,9 @@ impl Peer {
 
 pub struct Peers<D> {
     pub chain: Chain<D>,
-    peers: BTreeMap<u64, Peer>,
+    pub pool: Pool,
+    pub(crate) relay: Relay,
+    pub(crate) peers: BTreeMap<u64, Peer>,
     in_flight: HashMap<usize, u64>,
     /// Once the chain has caught up with the clock, this stays.
     has_synced: bool,
@@ -125,6 +131,8 @@ impl<D: Disk> Peers<D> {
     pub fn new(chain: Chain<D>, seed: [u8; 32]) -> Peers<D> {
         let mut peers = Peers {
             chain,
+            pool: Pool::new(),
+            relay: Relay::default(),
             peers: BTreeMap::new(),
             in_flight: HashMap::new(),
             has_synced: false,
@@ -144,7 +152,7 @@ impl<D: Disk> Peers<D> {
         sha256d(&[self.seed.as_slice(), &self.count.to_le_bytes()].concat())
     }
 
-    fn random(&mut self) -> u64 {
+    pub(crate) fn random(&mut self) -> u64 {
         let secret = self.secret();
         u64::from_le_bytes(std::array::from_fn(|at| secret[at]))
     }
@@ -158,7 +166,7 @@ impl<D: Disk> Peers<D> {
         self.peers.values().filter(|peer| peer.is_inbound == is_inbound).count()
     }
 
-    fn send(&mut self, id: u64, command: &str, payload: &[u8]) {
+    pub(crate) fn send(&mut self, id: u64, command: &str, payload: &[u8]) {
         if let Some(peer) = self.peers.get_mut(&id) {
             let bytes = message(self.chain.network().magic, command, payload);
             peer.queued += bytes.len();
@@ -166,16 +174,16 @@ impl<D: Disk> Peers<D> {
         }
     }
 
-    fn drop(&mut self, id: u64, reason: &str) {
-        if self.gone(id) {
+    fn drop(&mut self, id: u64, reason: &str, now: i64) {
+        if self.gone(id, now) {
             self.orders.push(Order::Drop(id, reason.to_string()));
         }
     }
 
     /// As in Core, a peer that the owner chose stays whatever it does.
-    fn punish(&mut self, id: u64, reason: &str) {
+    fn punish(&mut self, id: u64, reason: &str, now: i64) {
         if self.peers.get(&id).is_some_and(|peer| peer.is_inbound) {
-            self.drop(id, reason);
+            self.drop(id, reason, now);
         }
     }
 
@@ -188,7 +196,8 @@ impl<D: Disk> Peers<D> {
     }
 
     /// The connection has ended. It says whether there was one.
-    pub fn gone(&mut self, id: u64) -> bool {
+    pub fn gone(&mut self, id: u64, now: i64) -> bool {
+        self.relay_gone(id, now);
         self.in_flight.retain(|_, from| *from != id);
         self.peers.remove(&id).is_some()
     }
@@ -210,6 +219,7 @@ impl<D: Disk> Peers<D> {
     pub fn tick(&mut self, now: i64) {
         let ids: Vec<u64> = self.peers.keys().copied().collect();
         ids.into_iter().for_each(|id| self.act(id, now));
+        self.relay_tick(now);
     }
 
     /// A message has come. An error is one of the disk, and the process has to end.
@@ -220,8 +230,9 @@ impl<D: Disk> Peers<D> {
             Err(Trouble::Disk(error)) => return Err(error),
         }
         self.serve(id)?;
+        self.retry_orphan(now);
         if self.chain.tip() != tip {
-            self.new_tip(tip, now);
+            self.new_tip(tip, now)?;
             self.tick(now);
         } else {
             self.act(id, now);
@@ -235,11 +246,19 @@ impl<D: Disk> Peers<D> {
             return self.version(id, input, now);
         }
         // Before the version there may be nothing else, and before the verack only what belongs to the handshake.
-        if peer.version.is_none() || !(peer.is_ready || command == "verack") {
+        if peer.version.is_none() || !(peer.is_ready || command == "verack" || command == "wtxidrelay") {
             return Ok(());
         }
         match command {
             "verack" => peer.is_ready = true,
+            "wtxidrelay" if peer.is_ready => self.drop(id, "wtxidrelay after the handshake", now),
+            "wtxidrelay" => peer.side.uses_wtxid = true,
+            "feefilter" => {
+                let least = input.u64()? as i64;
+                if (0..=MAX_MONEY).contains(&least) {
+                    peer.side.least = least;
+                }
+            }
             "sendheaders" => peer.wants_headers = true,
             "ping" => {
                 let nonce = input.u64()?;
@@ -255,16 +274,21 @@ impl<D: Disk> Peers<D> {
             "getdata" => {
                 let items = read_list(input, read_item)?;
                 if items.len() > MAX_ITEMS {
-                    self.punish(id, "getdata with too many items");
+                    self.punish(id, "getdata with too many items", now);
                 } else {
                     peer.wanted.extend(items);
                 }
             }
-            "getheaders" => self.give_headers(id, input)?,
+            "getheaders" => self.give_headers(id, input, now)?,
             "headers" => self.headers(id, input, now)?,
             "block" => self.block(id, input, now)?,
+            "tx" => self.tx(id, input, now)?,
+            "notfound" => {
+                let items = read_list(input, read_item)?;
+                items.iter().for_each(|(_, hash)| self.relay.hints.answered(id, hash, now));
+            }
             // We don't offer these services, so nobody may ask for them.
-            "filterload" | "filteradd" | "filterclear" | "mempool" => self.drop(id, "asks for Bloom filters"),
+            "filterload" | "filteradd" | "filterclear" | "mempool" => self.drop(id, "asks for Bloom filters", now),
             _ => {}
         }
         Ok(())
@@ -278,7 +302,7 @@ impl<D: Disk> Peers<D> {
             nonce: self.nonce,
             agent: AGENT.to_string(),
             height: self.chain.best().len() as u32 - 1,
-            relay: false,
+            relay: true,
         };
         self.send(id, "version", &version.encode());
     }
@@ -291,23 +315,27 @@ impl<D: Disk> Peers<D> {
         let version = Version::read(input)?;
         // The first version that asks for headers, which Core has as its oldest too.
         if version.version < 31_800 {
-            self.drop(id, "too old a version");
+            self.drop(id, "too old a version", now);
             return Ok(());
         }
         if version.nonce == self.nonce {
-            self.drop(id, "connected to ourselves");
+            self.drop(id, "connected to ourselves", now);
             return Ok(());
         }
+        let is_new = version.version >= VERSION;
         peer.version = Some(version);
         if peer.is_inbound {
             self.send_version(id, now);
+        }
+        if is_new {
+            self.send(id, "wtxidrelay", &[]);
         }
         self.send(id, "verack", &[]);
         Ok(())
     }
 
     /// Whether the chain is still far behind the clock.
-    fn is_syncing(&mut self, now: i64) -> bool {
+    pub(crate) fn is_syncing(&mut self, now: i64) -> bool {
         let tip = self.chain.entry(self.chain.tip());
         let is_late = tip.work < self.chain.network().min_work || (tip.header.time as i64) * SECOND < now - DAY;
         self.has_synced |= !is_late;
@@ -348,11 +376,19 @@ impl<D: Disk> Peers<D> {
     fn news(&mut self, id: u64, input: &mut Reader, now: i64) -> Result<(), Trouble> {
         let items = read_list(input, read_item)?;
         if items.len() > MAX_ITEMS {
-            self.punish(id, "inv with too many items");
+            self.punish(id, "inv with too many items", now);
             return Ok(());
         }
         let mut last = None;
-        for (_, hash) in items.into_iter().filter(|(kind, _)| kind & !WITNESS == MSG_BLOCK) {
+        for (kind, hash) in items {
+            match kind & !WITNESS {
+                MSG_BLOCK => {}
+                MSG_TX | MSG_WTX => {
+                    self.hint(id, (kind, hash), now);
+                    continue;
+                }
+                _ => continue,
+            }
             self.has(id, Some(hash));
             if self.chain.find(&hash).is_none() {
                 last = Some(hash);
@@ -372,10 +408,10 @@ impl<D: Disk> Peers<D> {
         Ok(())
     }
 
-    fn give_headers(&mut self, id: u64, input: &mut Reader) -> Result<(), Trouble> {
+    fn give_headers(&mut self, id: u64, input: &mut Reader, now: i64) -> Result<(), Trouble> {
         let (locator, stop) = read_locator(input)?;
         let Some(locator) = locator else {
-            self.drop(id, "too long a locator");
+            self.drop(id, "too long a locator", now);
             return Ok(());
         };
         let (chain, tip) = (&self.chain, self.chain.tip());
@@ -434,7 +470,10 @@ impl<D: Disk> Peers<D> {
                         self.send(id, "block", &bytes);
                     }
                 }
-                MSG_TX | MSG_WTX => missing.push((kind, hash)),
+                MSG_TX | MSG_WTX => match self.tx_for(id, (kind, hash)) {
+                    Some(bytes) => self.send(id, "tx", &bytes),
+                    None => missing.push((kind, hash)),
+                },
                 _ => {}
             }
         }
@@ -454,7 +493,7 @@ impl<D: Disk> Peers<D> {
     fn headers(&mut self, id: u64, input: &mut Reader, now: i64) -> Result<(), Trouble> {
         let count = read_size(input)?;
         if count > MAX_HEADERS {
-            self.punish(id, "too many headers");
+            self.punish(id, "too many headers", now);
             return Ok(());
         }
         let mut headers: Vec<Header> = Vec::new();
@@ -470,11 +509,11 @@ impl<D: Disk> Peers<D> {
         };
         let limit = self.chain.network().limit;
         if !headers.iter().all(|header| is_enough(&header.hash(), header.bits, &limit)) {
-            self.punish(id, "a header without work");
+            self.punish(id, "a header without work", now);
             return Ok(());
         }
         if headers.windows(2).any(|pair| pair[1].previous != pair[0].hash()) {
-            self.punish(id, "headers that don't follow each other");
+            self.punish(id, "headers that don't follow each other", now);
             return Ok(());
         }
         let is_full = count == MAX_HEADERS;
@@ -520,7 +559,7 @@ impl<D: Disk> Peers<D> {
         let at = match self.chain.accept_headers(&headers, now / SECOND) {
             Ok(numbers) => numbers[numbers.len() - 1],
             Err(Fail::Rejected(reject)) => {
-                self.judge(id, &reject.reason);
+                self.judge(id, &reject.reason, now);
                 return Ok(());
             }
             Err(Fail::Disk(error)) => return Err(error.into()),
@@ -543,10 +582,10 @@ impl<D: Disk> Peers<D> {
     }
 
     /// The peer gave us a header or block that isn't valid.
-    fn judge(&mut self, id: u64, reason: &str) {
+    fn judge(&mut self, id: u64, reason: &str, now: i64) {
         // Clocks differ. And an inbound peer may not know what we found out about an old block.
         if reason != "time-too-new" && reason != "duplicate-invalid" {
-            self.punish(id, reason);
+            self.punish(id, reason, now);
         }
     }
 
@@ -566,7 +605,7 @@ impl<D: Disk> Peers<D> {
         }
         match self.chain.accept_block(&block, is_wanted, now / SECOND) {
             Ok(_) => self.has(id, Some(hash)),
-            Err(Fail::Rejected(reject)) => self.judge(id, &reject.reason),
+            Err(Fail::Rejected(reject)) => self.judge(id, &reject.reason, now),
             Err(Fail::Disk(error)) => return Err(error.into()),
         }
         Ok(())
@@ -584,10 +623,11 @@ impl<D: Disk> Peers<D> {
     }
 
     /// Tells all of the blocks that weren't in the best chain with the tip `old`.
-    fn new_tip(&mut self, old: usize, now: i64) {
+    pub(crate) fn new_tip(&mut self, old: usize, now: i64) -> Result<(), LogError> {
         self.stalling = (self.stalling * 85 / 100).max(STALLING.0);
+        self.pool.new_tip(&self.chain, old, now / SECOND)?;
         if self.is_syncing(now) {
-            return;
+            return Ok(());
         }
         let (mut news, mut at) = (Vec::new(), self.chain.tip());
         while news.len() < MAX_NEWS && self.chain.ancestor(old, self.chain.entry(at).height) != at {
@@ -595,8 +635,10 @@ impl<D: Disk> Peers<D> {
             at = self.chain.entry(at).parent;
         }
         news.reverse();
+        self.relay_new_tip(&news, !self.chain.is_in_best(old))?;
         let ready: Vec<u64> = self.peers.iter().filter(|(_, peer)| peer.is_ready).map(|(id, _)| *id).collect();
         ready.into_iter().for_each(|id| self.tell_news(id, &news));
+        Ok(())
     }
 
     /// Does for this peer what is due, apart from answers.
@@ -605,13 +647,13 @@ impl<D: Disk> Peers<D> {
         let Some(peer) = self.peers.get_mut(&id) else { return };
         if !peer.is_ready {
             if now - peer.since > HANDSHAKE {
-                self.drop(id, "no handshake");
+                self.drop(id, "no handshake", now);
             }
             return;
         }
         if peer.ping.is_some() {
             if now - peer.ping_time > PING_ANSWER {
-                self.drop(id, "no answer to a ping");
+                self.drop(id, "no answer to a ping", now);
                 return;
             }
         } else if now - peer.ping_time > PING_EVERY {
@@ -623,7 +665,7 @@ impl<D: Disk> Peers<D> {
         }
         self.start_headers(id, now);
         if let Some(reason) = self.is_too_slow(id, now) {
-            self.drop(id, reason);
+            self.drop(id, reason, now);
             return;
         }
         self.ask_blocks(id, now);
