@@ -12,8 +12,8 @@ You need x86-64 Linux, and beside this folder a clone of [n42-ra](https://github
 
 ```sh
 ./build.sh test  # all tests, or those of the crates named after it
-./build.sh build
-build/tree/build/build/node -datadir=FOLDER -connect=127.0.0.1:18444 -port=18555 -rpcport=18554  # on regtest
+./build.sh release  # a node to use; `build` compiles faster, but its node checks signatures at half the speed
+build/tree/build/release/node -datadir=FOLDER -connect=127.0.0.1:18444 -port=18555 -rpcport=18554  # on regtest
 ```
 
 With `-prune=550` or more, old blocks go once all of them take more MiB than that. With `-txindex=1`, `getrawtransaction` finds every transaction of the chain.
