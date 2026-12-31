@@ -3,9 +3,12 @@
 use crate::codec::{read_list, write_size};
 use crate::tx::Tx;
 use crate::{sha256d, Hash};
+use prim::parts::in_parts;
 use prim::{DecodeError, Reader, Writer};
 
 pub const HEADER_BYTES: usize = 80;
+/// A thread gets so many hashes to make at the least.
+const LEAST: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Header {
@@ -96,13 +99,18 @@ impl Block {
 
     /// What `merkle_root` says of the ids. The header should have the same root.
     pub fn merkle_root(&self) -> (Hash, bool) {
-        merkle_root(self.txs.iter().map(|tx| tx.txid()).collect())
+        merkle_root(self.txids())
+    }
+
+    pub fn txids(&self) -> Vec<Hash> {
+        in_parts(&self.txs, LEAST, Tx::txid)
     }
 
     /// The root of the ids with witnesses, where the coinbase counts as 0 (BIP 141).
     pub fn witness_root(&self) -> Hash {
-        let id = |(at, tx): (usize, &Tx)| if at == 0 { [0; 32] } else { tx.wtxid() };
-        merkle_root(self.txs.iter().enumerate().map(id).collect()).0
+        let mut ids = in_parts(&self.txs, LEAST, Tx::wtxid);
+        ids.iter_mut().take(1).for_each(|id| *id = [0; 32]);
+        merkle_root(ids).0
     }
 }
 
@@ -119,7 +127,7 @@ pub fn merkle_root(mut hashes: Vec<Hash>) -> (Hash, bool) {
             sha256d(&both)
         };
         is_mutated |= hashes.chunks(2).any(|pair| pair.len() == 2 && pair[0] == pair[1]);
-        hashes = hashes.chunks(2).map(join).collect();
+        hashes = in_parts(&hashes.chunks(2).collect::<Vec<&[Hash]>>(), LEAST, |pair| join(pair));
     }
     (hashes.first().copied().unwrap_or([0; 32]), is_mutated)
 }

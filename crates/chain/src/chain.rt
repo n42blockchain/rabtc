@@ -868,7 +868,7 @@ impl<D: Disk> Chain<D> {
 
     fn connect_all(&mut self, at: usize, block: &Block, all_spent: &mut Vec<Vec<Coin>>) -> Result<(), Fail> {
         let (height, parent, name) = (self.entries[at].height, self.entries[at].parent, shown(&self.entries[at].hash));
-        let ids: Vec<Hash> = block.txs.iter().map(|tx| tx.txid()).collect();
+        let ids = block.txids();
         let is_new = !may_repeat(&name, height);
         if is_new {
             for (tx, id) in block.txs.iter().zip(&ids) {

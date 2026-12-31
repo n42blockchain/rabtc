@@ -109,6 +109,13 @@ fn equal_hashes_side_by_side_are_seen() {
     assert_eq!(merkle_root(vec![hash(7)]), (hash(7), false));
     let doubled = |hash: Hash| sha256d(&[hash, hash].concat());
     assert_eq!(merkle_root(vec![hash(1), hash(1)]), (doubled(hash(1)), true));
+    // So many that threads share them.
+    let many: Vec<Hash> = (0..=255).chain(0..=140).map(hash).collect();
+    let mut row = many.clone();
+    while row.len() > 1 {
+        row = (0..row.len().div_ceil(2)).map(|at| sha256d(&[row[2 * at], row[(2 * at + 1).min(row.len() - 1)]].concat())).collect();
+    }
+    assert_eq!(merkle_root(many), (row[0], false));
 }
 
 #[test]
