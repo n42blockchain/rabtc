@@ -1,0 +1,16 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use pos, ◌+ℤ◌, ◌≡◌
+from Rattle.chain.crate.given use check-check_inputs-given
+from Rattle.chain.specs use coins_fit, paid, worth
+
+abbrev pub check-check_inputs {𝓁} : check-check_inputs-given {𝓁, _}
+check-check_inputs = record {
+  loop-coin = λ now.
+    (coins_fit now.total now.coin-iterator → coins_fit (pos 0) now.spent.now) ×
+    (now.total +ℤ worth now.coin-iterator ≡ worth now.spent.now);
+  loop-output = λ now.
+    coins_fit (pos 0) now.spent.now ×
+    (now.total +ℤ paid now.tx.now.outputs ≡ worth now.spent.now +ℤ paid now.output-iterator);
+}

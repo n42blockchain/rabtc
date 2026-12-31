@@ -95,19 +95,27 @@ pub fn is_final(tx: &Tx, height: u32, time: i64) -> bool {
 }
 
 /// The fee of a transaction that `check_transaction` passed, if these are the coins that it spends, at this height.
-pub fn check_inputs(tx: &Tx, spent: &[Coin], height: u32) -> Result<i64, &'static str> {
+pub fn check_inputs(tx: &Tx, spent: &[Coin], height: u32) -> Result<i64, &'static str>
+    ensures fee {
+        (fee : ℤ) → result ≡ Ok fee →
+        (pos 0 ≤ℤ fee) × specs.coins_fit (pos 0) spent.now × (fee +ℤ specs.paid tx.now.outputs ≡ specs.worth spent.now)
+    }
+{
     let mut total = 0;
     for coin in spent {
         if coin.is_coinbase && height.saturating_sub(coin.height) < MATURITY {
             return Err("bad-txns-premature-spend-of-coinbase");
         }
-        if !(0..=MAX_MONEY).contains(&coin.output.value) || total > MAX_MONEY - coin.output.value {
+        let value = coin.output.value;
+        if value < 0 || value > MAX_MONEY || total > MAX_MONEY - value {
             return Err("bad-txns-inputvalues-outofrange");
         }
-        total += coin.output.value;
+        total += value;
     }
-    let fee = total - tx.outputs.iter().map(|output| output.value).sum::<i64>();
-    if fee < 0 { Err("bad-txns-in-belowout") } else { Ok(fee) }
+    for output in &tx.outputs {
+        total -= output.value;
+    }
+    if total < 0 { Err("bad-txns-in-belowout") } else { Ok(total) }
 }
 
 /// The last height and the last time at which the relative locks of BIP 68 still keep the transaction out, or -1.

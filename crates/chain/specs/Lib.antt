@@ -1,6 +1,24 @@
 from Prim.Native.Nat use ℕ
-from RattleGenerated.Prelude use ℤ, cond, ltb, pos, ◌/◌, ◌*◌, ◌^◌
+from Rattle.base.types use tx-TxOut
+from Rattle.chain.types use coins-Coin
+from RattleGenerated.Prelude use List, [], cond, ltb, pos, ℤ, ⊤, ◌*◌, ◌+ℤ◌, ◌/◌, ◌^◌, ◌∷◌, ◌≤ℤ◌
 
 -- `GetBlockSubsidy` of Core: 50 coins, halved after each interval, and nothing from the 64th halving on.
 abbrev pub subsidy : ℕ → ℕ → ℤ
 subsidy height interval = cond (ltb (height / interval) 64) (pos (50 * 100000000 / 2 ^ (height / interval))) (pos 0)
+
+-- The sum of what coins are worth, and that of what outputs pay.
+abbrev pub worth : List coins-Coin → ℤ
+worth [] = pos 0
+worth (coin ∷ rest) = coin.output.value +ℤ worth rest
+
+abbrev pub paid : List tx-TxOut → ℤ
+paid [] = pos 0
+paid (output ∷ rest) = output.value +ℤ paid rest
+
+-- `CheckTxInputs` of Core: each coin, and the sum up to each, is from 0 to 21 million coins.
+abbrev pub coins_fit : ℤ → List coins-Coin → Type 0
+coins_fit _ [] = ⊤
+coins_fit before (coin ∷ rest) =
+  (pos 0 ≤ℤ coin.output.value) × (coin.output.value ≤ℤ pos (21000000 * 100000000)) ×
+  (before +ℤ coin.output.value ≤ℤ pos (21000000 * 100000000)) × coins_fit (before +ℤ coin.output.value) rest
