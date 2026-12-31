@@ -1,5 +1,7 @@
 //! Signatures as the scripts check them: ECDSA with all the forms that Bitcoin ever took, and BIP 340's with the
 //! tweaks of BIP 341.
+//!
+//! For public values only: the time that this takes depends on them. No secret key or nonce may come here.
 
 use crate::{tagged, Hash};
 use secp::curve::{digits, Curve, Point, Term, DIGITS, WINDOW};
