@@ -207,7 +207,7 @@ fn first_blocks_and_subsidies() {
     ] {
         let genesis = network.genesis();
         assert_eq!(shown(&genesis.header.hash()), hash);
-        assert_eq!(check_block(&genesis, &network), Ok(()));
+        assert_eq!(check_block(&genesis, &network), Ok(genesis.txids()));
     }
     // From Core's validation_tests.
     let total: i64 = (0..14_000_000).step_by(1000).map(|height| MAIN.subsidy(height) * 1000).sum();
@@ -301,7 +301,7 @@ fn solutions_of_signet() {
     assert_eq!(chain.accept_block(&first, true, first.header.time as i64), Ok(true));
     assert_eq!(chain.best().len(), 2);
     for block in [&first, &large] {
-        assert_eq!(check_block(block, &SIGNET), Ok(()));
+        assert!(check_block(block, &SIGNET).is_ok());
         let solved = |block: &Block| is_solved(block, &SIGNET);
         assert!(solved(block));
         // The signature covers the version, the previous block, the time and the transactions, but not the nonce.

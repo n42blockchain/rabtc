@@ -4,8 +4,8 @@ use crate::coins::Coin;
 use crate::network::Network;
 use crate::signet::is_solved;
 use crate::work::is_enough;
-use base::block::{Block, Header};
-use base::sha256d;
+use base::block::{merkle_root, Block, Header};
+use base::{sha256d, Hash};
 use base::tx::Tx;
 use script::{check_transaction, sigop_cost, MAX_BLOCK_WEIGHT, MAX_MONEY};
 
@@ -36,13 +36,14 @@ pub(crate) fn check_work(header: &Header, network: &Network) -> Result<(), Rejec
     if is_enough(&header.hash(), header.bits, &network.limit) { Ok(()) } else { Err(invalid("high-hash")) }
 }
 
-/// What can be told of a block alone.
-pub fn check_block(block: &Block, network: &Network) -> Result<(), Reject> {
+/// What can be told of a block alone. It gives the ids of the transactions, which are those of the header's root.
+pub fn check_block(block: &Block, network: &Network) -> Result<Vec<Hash>, Reject> {
     check_work(&block.header, network)?;
     if !is_solved(block, network) {
         return Err(invalid("bad-signet-blksig"));
     }
-    match block.merkle_root() {
+    let ids = block.txids();
+    match merkle_root(ids.clone()) {
         (root, _) if root != block.header.merkle_root => return Err(maybe("bad-txnmrklroot")),
         (_, true) => return Err(maybe("bad-txns-duplicate")),
         _ => {}
@@ -62,7 +63,7 @@ pub fn check_block(block: &Block, network: &Network) -> Result<(), Reject> {
     if block.txs.iter().map(|tx| sigop_cost(tx, &[], 0)).sum::<usize>() > MAX_SIGOPS_COST {
         return Err(invalid("bad-blk-sigops"));
     }
-    Ok(())
+    Ok(ids)
 }
 
 /// Which output of the coinbase commits to the witnesses (BIP 141): the last of this form.

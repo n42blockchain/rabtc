@@ -189,7 +189,7 @@ impl<D: Disk> Chain<D> {
             chain.replay(number, &record, &mut parts)?;
         }
         // Between a block's arrival and its place in the chain, there may have been a crash.
-        chain.activate()?;
+        chain.activate(None)?;
         chain.commit()?;
         Ok(chain)
     }
@@ -716,7 +716,7 @@ impl<D: Disk> Chain<D> {
     /// Takes a block, and moves to a better chain if it leads to one. It says whether the block is new here. One that
     /// nobody asked for is left alone unless it could soon be the best. `now` is the time of the clock.
     pub fn accept_block(&mut self, block: &Block, is_wanted: bool, now: i64) -> Result<bool, Fail> {
-        check_block(block, &self.network)?;
+        let ids = check_block(block, &self.network)?;
         let at = self.take_headers(&[block.header], now)?[0];
         let (entry, tip) = (&self.entries[at], &self.entries[self.tip()]);
         let is_far = entry.height > tip.height.saturating_add(FAR);
@@ -733,7 +733,9 @@ impl<D: Disk> Chain<D> {
         }
         let record = self.write(BLOCK, &block.encode())?;
         self.insert_block(at, record, block.txs.len() as u32);
-        let failed = self.activate()?;
+        // One that joins right on the tip needn't be read back.
+        let held = (self.entries[at].parent == self.tip()).then_some((at, block, ids));
+        let failed = self.activate(held)?;
         self.commit()?;
         match failed {
             Some(reject) if self.entries[at].is_failed => Err(reject.into()),
@@ -758,8 +760,9 @@ impl<D: Disk> Chain<D> {
         Ok(())
     }
 
-    /// Moves to the best chain, whose blocks are all here. It gives why the last block failed on the way, if one did.
-    fn activate(&mut self) -> Result<Option<Reject>, LogError> {
+    /// Moves to the best chain, whose blocks are all here, one of them maybe `held` with the ids of its transactions. It
+    /// gives why the last block failed on the way, if one did.
+    fn activate(&mut self, mut held: Option<(usize, &Block, Vec<Hash>)>) -> Result<Option<Reject>, LogError> {
         let mut failed = None;
         while let Some((_, _, target)) = self.candidates.last().copied() {
             if target == self.tip() {
@@ -776,8 +779,13 @@ impl<D: Disk> Chain<D> {
                 self.save_if_due()?;
             }
             while let Some(at) = path.pop() {
-                let block = self.block(at)?;
-                match self.connect(at, &block) {
+                let joined = if let Some((_, block, ids)) = held.take().filter(|held| held.0 == at) {
+                    self.connect(at, block, &ids)
+                } else {
+                    let block = self.block(at)?;
+                    self.connect(at, &block, &block.txids())
+                };
+                match joined {
                     Ok(spent) => self.write_spent(at, &spent)?,
                     Err(Fail::Rejected(reject)) => {
                         self.fail(at)?;
@@ -844,9 +852,9 @@ impl<D: Disk> Chain<D> {
 
     /// Checks a child of the tip against the coins and changes them. It gives the coins that each transaction spent. If
     /// the block breaks a rule, the coins stay as they were.
-    fn connect(&mut self, at: usize, block: &Block) -> Result<Vec<Vec<Coin>>, Fail> {
+    fn connect(&mut self, at: usize, block: &Block, ids: &[Hash]) -> Result<Vec<Vec<Coin>>, Fail> {
         let mut spent = Vec::new();
-        match self.connect_all(at, block, &mut spent) {
+        match self.connect_all(at, block, ids, &mut spent) {
             Ok(()) => Ok(spent),
             Err(fail) => {
                 self.coins.undo(&block.txs, spent);
@@ -866,12 +874,11 @@ impl<D: Disk> Chain<D> {
             && takes_longer(&entry.work, &best.work, best.header.bits, TWO_WEEKS)
     }
 
-    fn connect_all(&mut self, at: usize, block: &Block, all_spent: &mut Vec<Vec<Coin>>) -> Result<(), Fail> {
+    fn connect_all(&mut self, at: usize, block: &Block, ids: &[Hash], all_spent: &mut Vec<Vec<Coin>>) -> Result<(), Fail> {
         let (height, parent, name) = (self.entries[at].height, self.entries[at].parent, shown(&self.entries[at].hash));
-        let ids = block.txids();
         let is_new = !may_repeat(&name, height);
         if is_new {
-            for (tx, id) in block.txs.iter().zip(&ids) {
+            for (tx, id) in block.txs.iter().zip(ids) {
                 if self.coins.has_any(*id, tx.outputs.len())? {
                     return Err(invalid("bad-txns-BIP30").into());
                 }
@@ -882,7 +889,7 @@ impl<D: Disk> Chain<D> {
         let (mut fees, mut sigops) = (0, 0);
         self.coins.fetch(&block.txs[1..])?;
         let mut spendings = Vec::new();
-        for (tx, id) in block.txs.iter().zip(&ids) {
+        for (tx, id) in block.txs.iter().zip(ids) {
             let mut spent = Vec::new();
             if !tx.is_coinbase() {
                 spent = self.coins.spent_by(tx)?.ok_or_else(|| invalid("bad-txns-inputs-missingorspent"))?;
