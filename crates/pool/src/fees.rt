@@ -17,7 +17,7 @@ const HALF: f64 = 0.6;
 const FULL: f64 = 0.85;
 const DOUBLE: f64 = 0.95;
 /// The blocks that the guess from the pool looks at, and how much of them has to have come through the pool.
-const WINDOW: usize = 6;
+pub(crate) const WINDOW: usize = 6;
 const LEAST_SEEN: f64 = 0.75;
 /// What a former run learned counts for so many blocks after it.
 const MEMORY: u32 = 6 * 1008;

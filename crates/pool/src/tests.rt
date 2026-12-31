@@ -4,7 +4,7 @@ use crate::fees::Fees;
 use crate::cluster::{arrange, cut, is_better, Link, Member, MAX_CLUSTER};
 use crate::policy::*;
 use crate::*;
-use base::block::Block;
+use base::block::{Block, Header};
 use base::tx::{OutPoint, Tx, TxIn, TxOut};
 use base::{hash160, shown, unhex, Hash};
 use chain::{check_block, is_enough, Chain, REGTEST};
@@ -1165,6 +1165,42 @@ fn a_pool_comes_back_after_a_start() {
     let sum = sha256(&other);
     other.extend(sum);
     assert_eq!(pool.recall(&other, &tip, now).err(), Some("another version wrote it"));
+}
+
+/// A node far below the best header doesn't read each block for an empty pool, and must know as much near the tip.
+#[test]
+fn fees_are_the_same_after_a_long_way() {
+    let mut source = Bench::new(100);
+    for height in 1..=20 {
+        assert_eq!(source.admit(&spend(&[source.coin(height)], &[REWARD - 10_000 * height as i64])), "ok");
+        source.mine();
+    }
+    let follow = |knows_headers: bool| {
+        let mut bench = Bench::new(0);
+        if knows_headers {
+            let headers: Vec<Header> = source.blocks.iter().map(|block| block.header.clone()).collect();
+            bench.chain.accept_headers(&headers, source.now).unwrap();
+        }
+        let mut weights = Vec::new();
+        for (at, block) in source.blocks.iter().enumerate() {
+            bench.now = source.now;
+            // One is in the pool, so its block has to be read. So far below, its fee isn't counted.
+            if (at == 104 && knows_headers) || at == 119 {
+                assert_eq!(bench.admit(&block.txs[1]), "ok");
+            }
+            bench.take(block);
+            assert_eq!(bench.pool.len(), 0);
+            weights.push(bench.pool.fees.blocks.back().unwrap().1);
+        }
+        let mut out = prim::Writer::new();
+        bench.pool.fees.write(&mut out, &[0; 32]);
+        (out.finish(), weights)
+    };
+    let (near, far) = (follow(false), follow(true));
+    assert!(near.0 == far.0);
+    let read = |weights: &[usize]| (100..120usize).filter(|at| weights[*at] != 0).collect::<Vec<usize>>();
+    assert_eq!(read(&near.1), (100..120).collect::<Vec<usize>>());
+    assert_eq!(read(&far.1), [104, 113, 114, 115, 116, 117, 118, 119]);
 }
 
 #[test]

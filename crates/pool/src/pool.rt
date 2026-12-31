@@ -1,7 +1,7 @@
 //! The pool, as Core's `MemPoolAccept` and `CTxMemPool` keep it.
 
 use crate::cluster::{arrange, cut, is_better, Chunk, Link, Member, Rate};
-use crate::fees::Fees;
+use crate::fees::{Fees, WINDOW};
 use crate::policy::*;
 use base::tx::{OutPoint, Tx, TxOut};
 use base::Hash;
@@ -810,6 +810,11 @@ impl Pool {
         }
         for at in &chain.best()[chain.entry(fork).height as usize + 1..] {
             let height = chain.entry(*at).height;
+            // Without a pool, only the weights of the last blocks count.
+            if self.entries.is_empty() && height as usize + WINDOW + 1 < chain.leading().len() {
+                self.fees.new_block(height, &[], 0);
+                continue;
+            }
             let block = chain.block(*at)?;
             let mut mined = Vec::new();
             for tx in &block.txs[1..] {
