@@ -1,5 +1,6 @@
 //! The vectors are in testdata/, whose README says where each file is from. Tests run in the folder above it.
 
+use crate::address::{address_of, base58, bech32, read_base58, read_bech32, script_of, Prefixes, MAIN, REGTEST, TEST};
 use crate::block::{merkle_root, Block};
 use crate::codec::{read_size, write_size, MAX_SIZE};
 use crate::json::{parse, Json};
@@ -161,6 +162,85 @@ fn forms_of_transactions() {
 }
 
 #[test]
+fn base58_of_core() {
+    let rows = vectors("base58_encode_decode.json");
+    for row in rows.list().unwrap() {
+        let row = row.list().unwrap();
+        assert_eq!(base58(&bytes(&row[0])), row[1].text().unwrap());
+        assert_eq!(read_base58(row[1].text().unwrap()), Some(bytes(&row[0])));
+    }
+    assert_eq!(read_base58(" \t\n\x0b\x0c\r skip \r\x0c\x0b\n\t a"), None);
+    assert_eq!(read_base58(" \t\n\x0b\x0c\r skip \r\x0c\x0b\n\t "), unhex("971a55"));
+    for wrong in ["invalid", "good\0bad0IOl", "goodbad0IOl", "bad\0"] {
+        assert_eq!(read_base58(wrong), None);
+    }
+}
+
+#[test]
+fn bech32_of_core() {
+    let file = file("bech32.txt");
+    assert_eq!(file.lines().count(), 47);
+    for line in file.lines() {
+        let words: Vec<&str> = line.split(' ').collect();
+        let text = String::from_utf8(unhex(words[2]).unwrap()).unwrap();
+        let read = read_bech32(&text);
+        if words[1] == "valid" {
+            let (prefix, values, is_modified) = read.unwrap();
+            assert_eq!(is_modified, words[0] == "bech32m");
+            assert_eq!(bech32(&prefix, &values, is_modified), text.to_ascii_lowercase());
+        } else {
+            assert_eq!(read, None, "{text}");
+        }
+    }
+}
+
+fn prefixes(chain: &str) -> Prefixes {
+    match chain {
+        "main" => MAIN,
+        "regtest" => REGTEST,
+        _ => TEST,
+    }
+}
+
+#[test]
+fn addresses_of_core() {
+    let rows = vectors("key_io_valid.json");
+    let mut count = 0;
+    for row in rows.list().unwrap() {
+        let row = row.list().unwrap();
+        let (text, about) = (row[0].text().unwrap(), &row[2]);
+        let prefixes = prefixes(member(about, &["chain"]).text().unwrap());
+        if member(about, &["isPrivkey"]) == &Json::Bool(true) {
+            assert_eq!(script_of(text, &prefixes), None);
+            continue;
+        }
+        let script = bytes(&row[1]);
+        assert_eq!(script_of(text, &prefixes), Some(script.clone()), "{text}");
+        assert_eq!(address_of(&script, &prefixes).as_deref(), Some(text));
+        let flip = |letter: char| if letter.is_ascii_lowercase() { letter.to_ascii_uppercase() } else { letter.to_ascii_lowercase() };
+        let flipped: String = text.chars().map(flip).collect();
+        let is_same = about.get("tryCaseFlip") == Some(&Json::Bool(true));
+        assert_eq!(script_of(&flipped, &prefixes), if is_same { Some(script) } else { None });
+        count += 1;
+    }
+    assert!(count > 40, "{count}");
+    let wrong = vectors("key_io_invalid.json");
+    for row in wrong.list().unwrap() {
+        let text = row.list().unwrap()[0].text().unwrap();
+        for prefixes in [MAIN, TEST, REGTEST] {
+            assert_eq!(script_of(text, &prefixes), None, "{text}");
+        }
+    }
+    // A program of 20 bytes takes 32 groups. One more is refused, even if it is 0.
+    let with_groups = |count: usize| script_of(&bech32("bc", &vec![0; 1 + count], false), &MAIN);
+    assert!(with_groups(32).is_some());
+    assert_eq!(with_groups(33), None);
+    for script in ["", "6a", "51", "0002aabb", "5101aa", "76a90088ac"] {
+        assert_eq!(address_of(&unhex(script).unwrap(), &MAIN), None);
+    }
+}
+
+#[test]
 fn signatures_as_libsecp256k1_judges_them() {
     let file = file("signatures.txt");
     let mut counts = [0usize; 4];
@@ -201,6 +281,39 @@ fn schnorr_of_bip_340() {
         }
     }
     assert_eq!(count, 15);
+}
+
+#[test]
+fn outputs_of_bip_341() {
+    fn root(tree: &Json) -> Hash {
+        if let Some(pair) = tree.list() {
+            let (first, second) = (root(&pair[0]), root(&pair[1]));
+            return tagged("TapBranch", &[&first.min(second), &first.max(second)]);
+        }
+        let script = bytes(member(tree, &["script"]));
+        let version = member(tree, &["leafVersion"]).integer().unwrap() as u8;
+        let mut leaf = Writer::new();
+        leaf.u8(version);
+        crate::codec::write_bytes(&mut leaf, &script);
+        tagged("TapLeaf", &[&leaf.finish()])
+    }
+    let file = vectors("bip341_wallet_vectors.json");
+    let rows = member(&file, &["scriptPubKey"]).list().unwrap();
+    assert_eq!(rows.len(), 7);
+    for row in rows {
+        let inner = array(member(row, &["given", "internalPubkey"]).text().unwrap());
+        let tree = member(row, &["given", "scriptTree"]);
+        let scripts = if tree == &Json::Null { None } else { Some(root(tree)) };
+        assert_eq!(scripts.map(|root| hex(&root)).as_deref(), member(row, &["intermediary", "merkleRoot"]).text());
+        let (key, is_odd) = tweak(&inner, scripts.as_ref()).unwrap();
+        assert_eq!(Some(hex(&key).as_str()), member(row, &["intermediary", "tweakedPubkey"]).text());
+        let script = bytes(member(row, &["expected", "scriptPubKey"]));
+        assert_eq!(address_of(&script, &MAIN).as_deref(), member(row, &["expected", "bip350Address"]).text());
+        assert_eq!(script[2..], key);
+        for control in row.get("expected").unwrap().get("scriptPathControlBlocks").and_then(|list| list.list()).unwrap_or(&[]) {
+            assert_eq!(bytes(control)[0] & 1 == 1, is_odd);
+        }
+    }
 }
 
 #[test]

@@ -4,6 +4,10 @@ Unless it says otherwise, a file is from Bitcoin Core v32.2, commit 361336edc54e
 
 | File | From | What it is |
 |---|---|---|
+| `base58_encode_decode.json` | `src/test/data` | As they are |
+| `key_io_valid.json`, `key_io_invalid.json` | `src/test/data` | As they are |
+| `bech32.txt` | The arrays of `src/test/bech32_tests.cpp` | The kind, the verdict, and the string in UTF-8 as hex, where a byte from 0x80 on became the character with that number |
+| `bip341_wallet_vectors.json` | `src/test/data`, which has them from BIP 341 | As they are |
 | `blockfilters.json` | `src/test/data` | As they are. Blocks of testnet with their hashes |
 | `rpc_getblockstats.json` | `test/functional/data` | As they are. Blocks of a regtest chain with witnesses |
 | `bip340_test_vectors.csv` | `test/functional/test_framework`, which has them from BIP 340 | As they are |

@@ -4,7 +4,7 @@ The aim is the behaviour of Bitcoin Core's node in as little Rattle as possible.
 
 | Stage | Crate | What | Lines, without tests | How it is shown |
 |---|---|---|---|---|
-| 1 | `base` | Encoding, transactions, blocks, merkle roots, ECDSA, Schnorr, Taproot tweaks, addresses, JSON | 750 | Core's vectors for Base58, addresses and blocks, BIP 173/350, BIP 340, BIP 341, and answers of libsecp256k1 to damaged signatures |
+| 1 | `base` | Encoding, transactions, blocks, merkle roots, ECDSA, Schnorr, Taproot tweaks, addresses, JSON | 900, done | Core's vectors for Base58, addresses and blocks, BIP 173/350, BIP 340, BIP 341, and answers of libsecp256k1 to damaged signatures |
 | 2 | `script` | Interpreter with all consensus flags, the three signature hashes, checks of a lone transaction | 1,200 | `script_tests`, `tx_valid`, `tx_invalid` and `sighash` of Core, all of each, and the spending vectors of BIP 341 |
 | 3 | `chain` | Headers, difficulty, activation heights, limits, UTXO set with undo, reorgs, storage | 1,500 | Real headers across retargets on each network, blocks that break one rule each, `kill -9` in a loop, then the same blocks to a Core on regtest |
 | 4 | `peer` | Handshake, headers first, blocks, inventory, limits for each peer | 1,300 | Two nodes of ours, then one beside Core on regtest, with reorgs; malformed and oversized messages |
@@ -12,7 +12,7 @@ The aim is the behaviour of Bitcoin Core's node in as little Rattle as possible.
 | 6 | `node` | JSON-RPC with Core's names, fields and errors, a password, loopback only; the program itself | 900 | The same questions to Core and to ours, with the answers compared field by field |
 | 7 | | Wallet, indexes, pruning, mainnet sync | | Only on the owner's word |
 
-The numbers of lines are guesses. Tests come to about half as much again.
+The numbers of lines of the other stages are guesses. Tests come to about half as much again.
 
 ## What comes from n42-ra
 

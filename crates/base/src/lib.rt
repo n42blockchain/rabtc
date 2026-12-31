@@ -2,6 +2,7 @@
 
 //! Transactions, blocks, keys and addresses. Everything here takes untrusted input, and returns instead of panicking.
 
+pub mod address;
 pub mod block;
 pub mod codec;
 pub mod json;
