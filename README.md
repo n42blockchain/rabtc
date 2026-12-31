@@ -4,7 +4,7 @@ A Bitcoin full node written from scratch in [Rattle](https://github.com/anthropi
 
 The aim is the behaviour of Bitcoin Core's node with as little code as possible: consensus validation, chain state, P2P, mempool, mining templates and JSON-RPC. [rBTC](https://github.com/n42blockchain/rBTC), the Rust node beside it, is a reference for design. Bitcoin Core decides where the two differ.
 
-[The plan](docs/PLAN.md) has the stages. Four are done: transactions, blocks, signatures and addresses; scripts; the chain with its coins on the disk; and loading it from other nodes. So a node runs on regtest beside those of Core. It doesn't know transactions outside of blocks yet, and has no RPC.
+[The plan](docs/PLAN.md) has the stages. Five are done: transactions, blocks, signatures and addresses; scripts; the chain with its coins on the disk; loading it from other nodes; and the pool of transactions that wait for a block. So a node runs on regtest beside those of Core. It has no RPC yet.
 
 ## Building
 
