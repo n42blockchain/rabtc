@@ -76,9 +76,9 @@ fn sorted(json: Json, method: &str) -> Json {
     Json::Object(members)
 }
 
-#[test]
-fn answers_as_core_gives_them() {
-    let record = std::fs::read_to_string("testdata/rpc.txt").unwrap();
+/// Asks what Core was asked, and gives the number of questions.
+fn compare_answers(name: &str) -> usize {
+    let record = std::fs::read_to_string(format!("testdata/{name}")).unwrap();
     let mut node = node(REGTEST);
     let (mut question, mut count) = ("", 0);
     for line in record.lines() {
@@ -107,10 +107,20 @@ fn answers_as_core_gives_them() {
             }
         }
     }
-    assert!(count > 400);
+    count
+}
+
+#[test]
+fn answers_as_core_gives_them() {
+    assert!(compare_answers("rpc.txt") > 400);
     // Core lets go what stands behind a block.
     let known = [REGTEST.genesis().encode(), vec![0]].concat();
-    assert_eq!(result(&mut node, "submitblock", &format!("[\"{}\"]", hex(&known))), "\"duplicate\"");
+    assert_eq!(result(&mut node(REGTEST), "submitblock", &format!("[\"{}\"]", hex(&known))), "\"duplicate\"");
+}
+
+#[test]
+fn packages_as_core_takes_them() {
+    assert_eq!(compare_answers("rpc-package.txt"), 35);
 }
 
 /// Leaves out what depends on the program and not on the state.

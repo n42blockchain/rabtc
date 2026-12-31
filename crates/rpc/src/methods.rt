@@ -11,10 +11,10 @@ use chain::{Chain, Coin, MAIN, MAX_SIGOPS_COST, SIGNET};
 use peer::wire::{AGENT, VERSION};
 use peer::{service_names, Peers};
 use pool::policy::{fee_at, form_of};
-use pool::{Entry, Pool, Refusal, Why, LIMIT, MAX_CLUSTER, MAX_CLUSTER_WEIGHT, MIN_RATE};
+use pool::{Entry, Pool, Rate, Refusal, Verdict, Why, LIMIT, MAX_CLUSTER, MAX_CLUSTER_WEIGHT, MAX_PACKAGE, MIN_RATE};
 use prim::Reader;
 use script::{next_op, MAX_BLOCK_WEIGHT, MAX_MONEY, MAX_SCRIPT, OP_RETURN};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use store::disk::Disk;
 use store::log::LogError;
 
@@ -84,6 +84,7 @@ const METHODS: &[Method] = &[
     // The caller of `call` has to do it once the answer has left.
     ("stop", 0, &[]),
     ("submitblock", 1, &[("hexdata", Text), ("dummy", Text)]),
+    ("submitpackage", 1, &[("package", List), ("maxfeerate", Any), ("maxburnamount", Any)]),
     ("testmempoolaccept", 1, &[("rawtxs", List), ("maxfeerate", Any)]),
     ("uptime", 0, &[]),
     ("validateaddress", 1, &[("address", Text)]),
@@ -339,6 +340,7 @@ pub fn call<D: Disk>(peers: &mut Peers<D>, since: i64, now: i64, method: &str, p
             let Some(block) = block else { return Ok(fault(UNREADABLE, "Block decode failed")?) };
             peers.submit_block(block, now)?.map_or(Json::Null, text)
         }
+        "submitpackage" => submit(peers, &given, now)?,
         "testmempoolaccept" => test(peers, &given, seconds)?,
         "uptime" => Json::number((now - since).max(0) / 1000),
         _ => address(given.text(0), &prefixes),
@@ -742,15 +744,89 @@ fn estimate<D: Disk>(peers: &mut Peers<D>, given: &Arguments, now: i64) -> Resul
     })
 }
 
+/// Reads one transaction of a list.
+fn read_given(written: &Json) -> Result<Tx, Fault> {
+    let Some(text) = written.text() else { return wrong_type(written, "string") };
+    read_tx(text, None).map_or_else(|| fault(UNREADABLE, format!("TX decode failed: {text} Make sure the tx has at least one input.")), Ok)
+}
+
+fn check_burnt(tx: &Tx, most: i64) -> Result<(), Fault> {
+    let is_burnt = |script: &Vec<u8>| script.first() == Some(&OP_RETURN) || script.len() > MAX_SCRIPT || !has_valid_ops(script);
+    if tx.outputs.iter().any(|output| output.value > most && is_burnt(&output.script)) {
+        return fault(TX_FAILED, "Unspendable output exceeds maximum configured by user (maxburnamount)");
+    }
+    Ok(())
+}
+
+fn submit<D: Disk>(peers: &mut Peers<D>, given: &Arguments, now: i64) -> Result<Json, Trouble> {
+    let list = given.0[0].list().unwrap_or_default();
+    if list.is_empty() || list.len() > MAX_PACKAGE {
+        return Ok(fault(WRONG_VALUE, format!("Array must contain between 1 and {MAX_PACKAGE} transactions."))?);
+    }
+    let most = Some(Rate { fee: given.max_rate(1)?, size: 1000 }).filter(|most| most.fee > 0);
+    let max_burnt = given.amount(2, 0)?;
+    let mut txs = Vec::new();
+    for written in list {
+        let tx = read_given(written)?;
+        check_burnt(&tx, max_burnt)?;
+        txs.push(tx);
+    }
+    let needs = |tx: &Tx, other: &Tx| tx.inputs.iter().any(|input| input.from.txid == other.txid());
+    let (child, parents) = (&txs[txs.len() - 1], &txs[..txs.len() - 1]);
+    if parents.iter().any(|tx| !needs(child, tx) || parents.iter().any(|other| needs(tx, other))) {
+        return Ok(fault(TX_FAILED, "package topology disallowed. not child-with-parents or parents depend on each other.")?);
+    }
+    let answer = peers.submit_package(&txs, now, most)?;
+    let (mut results, mut gone): (Vec<(String, Json)>, BTreeSet<Hash>) = (Vec::new(), BTreeSet::new());
+    for (at, tx) in txs.iter().enumerate() {
+        let mut members = vec![("txid", text(shown(&tx.txid())))];
+        let (fee, size, paid) = match answer.verdicts.get(at) {
+            Some(Verdict::New { fee, size, rate, with, replaced }) => {
+                gone.extend(replaced.iter().copied());
+                (*fee, *size, Some((*rate, with)))
+            }
+            Some(Verdict::Old { fee, size }) => (*fee, *size, None),
+            other => {
+                members.push(match other {
+                    Some(Verdict::Other(wtxid)) => ("other-wtxid", text(shown(wtxid))),
+                    Some(Verdict::Refused(refusal)) => ("error", text(refusal.reason.clone())),
+                    _ => ("error", text("package-not-validated")),
+                });
+                (0, 0, None)
+            }
+        };
+        if size > 0 {
+            let mut fees = vec![("base", Json::amount(fee))];
+            if let Some((rate, with)) = paid {
+                fees.push(("effective-feerate", Json::amount((rate.fee as i128 * 1000 / rate.size as i128) as i64)));
+                fees.push(("effective-includes", ids_json(with.clone())));
+            }
+            members.extend([
+                ("vsize_adjusted", Json::number(size)),
+                ("vsize", Json::number(size)),
+                ("vsize_bip141", Json::number(tx.weight().div_ceil(4))),
+                ("fees", Json::object(fees)),
+            ]);
+        }
+        let wtxid = shown(&tx.wtxid());
+        // One that was given twice is named once.
+        if results.iter().all(|(name, _)| *name != wtxid) {
+            results.push((wtxid, Json::object(members)));
+        }
+    }
+    Ok(Json::object(vec![
+        ("package_msg", text(answer.reason.unwrap_or("success".to_string()))),
+        ("tx-results", Json::Object(results)),
+        ("replaced-transactions", ids_json(gone.into_iter().collect())),
+    ]))
+}
+
 fn send<D: Disk>(peers: &mut Peers<D>, given: &Arguments, now: i64) -> Result<Json, Trouble> {
     let max_burnt = given.amount(2, 0)?;
     let Some(tx) = read_tx(given.text(0), None) else {
         return Ok(fault(UNREADABLE, "TX decode failed. Make sure the tx has at least one input.")?);
     };
-    let is_burnt = |script: &Vec<u8>| script.first() == Some(&OP_RETURN) || script.len() > MAX_SCRIPT || !has_valid_ops(script);
-    if tx.outputs.iter().any(|output| output.value > max_burnt && is_burnt(&output.script)) {
-        return Ok(fault(TX_FAILED, "Unspendable output exceeds maximum configured by user (maxburnamount)")?);
-    }
+    check_burnt(&tx, max_burnt)?;
     let max_fee = fee_at(given.max_rate(1)?, tx.weight().div_ceil(4));
     let txid = tx.txid();
     if peers.chain.coins().has_any(txid, tx.outputs.len())? {
@@ -777,10 +853,7 @@ fn test<D: Disk>(peers: &mut Peers<D>, given: &Arguments, now: i64) -> Result<Js
     let Some([written]) = given.0[0].list() else {
         return Ok(fault(WRONG_VALUE, "Array must contain 1 transaction.")?);
     };
-    let Some(written) = written.text() else { return Ok(wrong_type(written, "string")?) };
-    let Some(tx) = read_tx(written, None) else {
-        return Ok(fault(UNREADABLE, format!("TX decode failed: {written} Make sure the tx has at least one input."))?);
-    };
+    let tx = read_given(written)?;
     let wtxid = text(shown(&tx.wtxid()));
     let mut members = vec![("txid", text(shown(&tx.txid()))), ("wtxid", wtxid.clone())];
     match peers.pool.plan(&peers.chain, &tx, now) {

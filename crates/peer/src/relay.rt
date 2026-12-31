@@ -8,7 +8,7 @@ use base::tx::Tx;
 use base::Hash;
 use chain::Fail;
 use pool::policy::fee_at;
-use pool::{Refusal, Why};
+use pool::{Answer, Rate, Refusal, Why};
 use prim::Reader;
 use script::MAX_MONEY;
 use std::collections::{BTreeMap, HashSet};
@@ -241,6 +241,17 @@ impl<D: Disk> Peers<D> {
         self.pool.admit(&self.chain, tx, now / SECOND)?;
         self.accepted(txid, tx.wtxid());
         Ok(())
+    }
+
+    /// The owner gives a package. All of it that is in the pool afterwards is told of, as one transaction would be.
+    pub fn submit_package(&mut self, txs: &[Tx], now: i64, most: Option<Rate>) -> Result<Answer, LogError> {
+        let answer = self.pool.admit_package(&self.chain, txs, now / SECOND, most)?;
+        for tx in txs {
+            if self.pool.get(&tx.txid()).is_some() {
+                self.accepted(tx.txid(), tx.wtxid());
+            }
+        }
+        Ok(answer)
     }
 
     /// The owner gives a block. The answer is that of Core's `submitblock`, where `None` means that it is the new tip.
