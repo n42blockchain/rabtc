@@ -1262,6 +1262,49 @@ fn how_much_is_left() {
 }
 
 #[test]
+fn transactions_by_id() {
+    let table = FaultyDisk::new(9);
+    let index = |chain: &mut Chain<Side>| chain.index_txs(Side(table.clone(), true)).unwrap();
+    let of = |chain: &Chain<Side>, block: &Block| chain.block_with(&block.txs[0].txid()).unwrap().map(|at| chain.entry(at).hash);
+    let disk = FaultyDisk::new(1);
+    let open_it = || Chain::open(sides(&disk), REGTEST, 300).unwrap();
+    let mut chain = open_it();
+    let (source, _) = grown(REGTEST, 600);
+    let blocks: Vec<Block> = source.best()[1..].iter().map(|at| source.block(*at).unwrap()).collect();
+    blocks[..510].iter().for_each(|block| assert_eq!(give(&mut chain, block), GOOD));
+    assert!(!chain.has_index() && of(&chain, &blocks[3]).is_none());
+    // The first time it reads all. Then it goes on with the chain, or later if it wasn't wanted for a while.
+    index(&mut chain);
+    for (at, block) in blocks.iter().enumerate().skip(510) {
+        if at % 20 == 0 {
+            drop(chain);
+            chain = open_it();
+        }
+        assert_eq!(give(&mut chain, block), GOOD);
+        if at % 40 < 30 && !chain.has_index() {
+            index(&mut chain);
+        }
+        if chain.has_index() {
+            assert!(blocks[..=at].iter().all(|block| of(&chain, block) == Some(block.header.hash())), "{at}");
+        }
+    }
+    assert!(chain.has_index() && chain.block_with(&[1; 32]).unwrap().is_none() && of(&chain, &REGTEST.genesis()).is_none());
+    let files = table.list().unwrap().len();
+    assert!((1..=12).contains(&files), "{files}");
+    // A block that leaves the best chain stays, until another has its transaction.
+    let mut twin = blocks[599].clone();
+    twin.header.time += 1;
+    let twin = seal(twin);
+    let parent = chain.accept_headers(&[twin.header], DUMPED).unwrap()[0];
+    let last = child(&chain, parent, &[]);
+    assert_eq!(give(&mut chain, &twin), GOOD);
+    assert_eq!(of(&chain, &twin), Some(blocks[599].header.hash()));
+    assert_eq!(give(&mut chain, &last), GOOD);
+    assert_eq!(of(&chain, &twin), Some(twin.header.hash()));
+    assert_eq!(of(&chain, &last), Some(last.header.hash()));
+}
+
+#[test]
 fn a_coinbase_that_comes_again() {
     let tx = coinbase(1, COIN);
     let (txid, from) = (tx.txid(), OutPoint { txid: tx.txid(), index: 0 });

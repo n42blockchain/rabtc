@@ -68,6 +68,7 @@ const METHODS: &[Method] = &[
     ("getchaintips", 0, &[]),
     ("getconnectioncount", 0, &[]),
     ("getdifficulty", 0, &[]),
+    ("getindexinfo", 0, &[("index_name", Text)]),
     ("getmempoolancestors", 1, &[("txid", Text), ("verbose", Bool)]),
     ("getmempooldescendants", 1, &[("txid", Text), ("verbose", Bool)]),
     ("getmempoolentry", 1, &[("txid", Text)]),
@@ -314,6 +315,12 @@ pub fn call<D: Disk>(peers: &mut Peers<D>, since: i64, now: i64, method: &str, p
         "getchaintips" => tips(chain),
         "getconnectioncount" => Json::number(peers.count(true) + peers.count(false)),
         "getdifficulty" => double(difficulty(chain.entry(chain.tip()).header.bits)),
+        "getindexinfo" => {
+            let is_wanted = chain.has_index() && ["", "txindex"].contains(&given.text(0));
+            // Whoever asks waits until the index is as far as the chain.
+            let state = Json::object(vec![("synced", Json::Bool(true)), ("best_block_height", Json::number(chain.best().len() - 1))]);
+            Json::object(if is_wanted { vec![("txindex", state)] } else { Vec::new() })
+        }
         "getmempoolancestors" => relatives(&peers.pool, &given, Pool::with_ancestors)?,
         "getmempooldescendants" => relatives(&peers.pool, &given, Pool::with_descendants)?,
         "getmempoolentry" => entry_json(&peers.pool, &in_pool(&peers.pool, &given)?.0),
@@ -516,10 +523,8 @@ fn transaction<D: Disk>(chain: &Chain<D>, pool: &Pool, given: &Arguments) -> Res
     }
     let verbosity = given.verbosity(1, 0)?;
     let prefixes = &chain.network().prefixes;
-    if given.is_missing(2) {
-        let Some(entry) = pool.get(&txid) else {
-            return Ok(fault(NOT_FOUND, "No such mempool transaction. Provide a block hash to look in that block")?);
-        };
+    let by_index = given.is_missing(2);
+    if let Some(entry) = pool.get(&txid).filter(|_| by_index) {
         let hex = text(hex(&entry.tx.encode()));
         if verbosity <= 0 {
             return Ok(hex);
@@ -529,10 +534,18 @@ fn transaction<D: Disk>(chain: &Chain<D>, pool: &Pool, given: &Arguments) -> Res
         members.push(("hex", hex));
         return Ok(Json::object(members));
     }
-    let at = find(chain, &given.hash(2, "parameter 3")?, "Block hash not found")?;
+    let wrong = |what: &str| Fault { code: NOT_FOUND, text: format!("{what}. Use gettransaction for wallet transactions.") };
+    let at = if !by_index {
+        find(chain, &given.hash(2, "parameter 3")?, "Block hash not found")?
+    } else if !chain.has_index() {
+        let hint = "Use -txindex or provide a block hash to enable blockchain transaction queries";
+        return Err(wrong(&format!("No such mempool transaction. {hint}")).into());
+    } else {
+        chain.block_with(&txid)?.ok_or_else(|| wrong("No such mempool or blockchain transaction"))?
+    };
     let block = read_block(chain, at, "Block not available")?;
     let Some(place) = block.txs.iter().position(|tx| tx.txid() == txid) else {
-        return Ok(fault(NOT_FOUND, "No such transaction found in the provided block")?);
+        return Err(wrong("No such transaction found in the provided block").into());
     };
     let tx = &block.txs[place];
     let hex = text(hex(&tx.encode()));
@@ -541,7 +554,7 @@ fn transaction<D: Disk>(chain: &Chain<D>, pool: &Pool, given: &Arguments) -> Res
     }
     let coins = if verbosity > 1 && place > 0 { spent(chain, at, &block)? } else { Vec::new() };
     let is_in_best = chain.is_in_best(at);
-    let mut members = vec![("in_active_chain", Json::Bool(is_in_best))];
+    let mut members = if by_index { Vec::new() } else { vec![("in_active_chain", Json::Bool(is_in_best))] };
     members.extend(tx_json(tx, prefixes, coins.get(place).map(|coins| coins.as_slice()), true));
     members.extend([
         ("hex", hex),

@@ -12,7 +12,7 @@ The aim is the behaviour of Bitcoin Core's node in as little Rattle as possible.
 | 6 | `rpc`, `node` | JSON-RPC with Core's names, fields and errors, a password, loopback only; the program itself | 1,500, done | 430 questions to a Core and to ours on the same regtest chain, right, wrong and damaged ones, with status and answer compared field by field, of which nearly all are recorded in the repository; a block from our template that both take; every limit of the server from both sides |
 | 7a | `chain` | The coins in a table on the disk, with only the latest changes in memory | 350, done | The table against a map, with random changes, restarts and steps back; the crashes of stage 3; and `kill -9` some 900 times |
 | 7b | `chain`, `peer`, `rpc` | Pruning: `-prune` with a size, as in Core, and never the last 288 blocks | 100, done | Which blocks are left after each block, to the block; the size of the log; a reorg of 288 blocks; restarts |
-| 7c | `chain`, `rpc` | Indexes: transactions first | 100 | Beside a Core with the same indexes |
+| 7c | `chain`, `rpc` | The index of transactions, `-txindex`, with `getindexinfo` | 110, done | Every transaction of a chain with a reorg, asked of Core and of ours; restarts, with and without the index |
 | 7d | `wallet`, `rpc` | Wallet | open | Beside Core's wallet on regtest |
 | 7e | | Mainnet sync, pruned, as the disk here has no room for the whole chain | | The coins' hash at a height beside Core's own; the owner's word comes before the first connection |
 
@@ -29,6 +29,16 @@ Tests come to about half as much again.
 - **Its build script and the watcher** that gives way when another client measures.
 
 Not used: its JSON, which refuses negative numbers and brings the BLS crate along, and its HTTP server, which brings the EVM along. Its libp2p streams have no use here.
+
+## The coins on the disk
+
+- **Format:** files that never change after they are written, in a folder of their own. A file has the coins in the order of their ids, in pages of some 4 KiB with a checksum, then the first id of each page and a filter of 10 bits for each coin. An entry is a coin, or says that one is gone. A later file counts before an earlier one.
+- **Memory:** the changes since the last snapshot, and of each file the first ids and the filter. A snapshot comes after 256 MiB of blocks, which bounds the changes. There is no cache of our own for reading, as the kernel has one.
+- **Snapshot:** the changes go to a new file, joined with the latest files as long as those aren't more than twice as large. So there are few files, each about twice the next. Then the log's snapshot names the files, and those go that neither it nor the one before needs. It replaces the one with all coins in it.
+- **Reorg:** the block and the coins that it spent are in the log. Undoing it changes the memory only.
+- **Restart, also after a crash:** the files of the last snapshot, and the log's records after it once more. A file that no snapshot names is removed.
+- **Cost, measured with 20 million coins on this computer, all in the kernel's memory:** 0.14 s for a block that spends 7,000 coins of the files and makes 8,000, one after the other. 0.9 s for a snapshot, 12 s for the largest join, 0.2 s to open, 560 MB of memory at the most.
+- **Mainnet, reckoned from that for 170 million coins, a number still to be checked:** 12 GB, twice that while the largest files are joined, which takes some two minutes; about 350 MB for the ids and filters.
 
 ## What stays open
 

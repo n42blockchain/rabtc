@@ -16,7 +16,7 @@ You need x86-64 Linux, and beside this folder a clone of [n42-ra](https://github
 build/tree/build/build/node -datadir=FOLDER -connect=127.0.0.1:18444 -port=18555 -rpcport=18554  # on regtest
 ```
 
-With `-prune=550` or more, old blocks go once all of them take more MiB than that.
+With `-prune=550` or more, old blocks go once all of them take more MiB than that. With `-txindex=1`, `getrawtransaction` finds every transaction of the chain.
 
 The node takes questions from this computer only, by default on the port of Core's network. Its password is new at each start, in `FOLDER/.cookie`, so Core's own client works too:
 

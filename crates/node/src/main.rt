@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
 //! The node: `node -datadir=FOLDER [-chain=NAME] [-port=NUMBER] [-rpcport=NUMBER] [-prune=MIB]
-//! [-connect=ADDRESS:PORT]...`, with the names of Core.
+//! [-txindex=0|1] [-connect=ADDRESS:PORT]...`, with the names of Core.
 //!
 //! It only calls the addresses that it is told, and takes callers from this computer only. Who may read `.cookie` in
 //! the folder may ask it questions.
@@ -29,11 +29,13 @@ struct Settings {
     rpc_port: u16,
     /// How many bytes the blocks may take.
     prune: Option<u64>,
+    has_index: bool,
     targets: Vec<SocketAddr>,
 }
 
 fn settings(arguments: impl Iterator<Item = String>) -> Result<Settings, String> {
-    let (mut folder, mut network, mut port, mut rpc_port, mut prune, mut targets) = (None, REGTEST, None, None, None, Vec::new());
+    let (mut folder, mut network, mut port, mut rpc_port) = (None, REGTEST, None, None);
+    let (mut prune, mut has_index, mut targets) = (None, false, Vec::new());
     for argument in arguments {
         let wrong = || format!("can't use {argument}");
         let (name, value) = argument.split_once('=').ok_or_else(wrong)?;
@@ -51,14 +53,18 @@ fn settings(arguments: impl Iterator<Item = String>) -> Result<Settings, String>
             "-port" => port = Some(value.parse().map_err(|_| wrong())?),
             "-rpcport" => rpc_port = Some(value.parse().map_err(|_| wrong())?),
             "-prune" => prune = Some(value.parse::<u32>().ok().filter(|size| *size >= LEAST_PRUNE).ok_or_else(wrong)? as u64 * 1024 * 1024),
+            "-txindex" if ["0", "1"].contains(&value) => has_index = value == "1",
             "-connect" => targets.push(value.parse().map_err(|_| wrong())?),
             _ => return Err(wrong()),
         }
     }
     let folder = folder.ok_or("-datadir is missing")?;
+    if prune.is_some() && has_index {
+        return Err("Prune mode is incompatible with -txindex.".to_string());
+    }
     // In Core it is the one below for each network.
     let rpc_port = rpc_port.unwrap_or(network.port - 1);
-    Ok(Settings { folder, network, port: port.unwrap_or(network.port), rpc_port, prune, targets })
+    Ok(Settings { folder, network, port: port.unwrap_or(network.port), rpc_port, prune, has_index, targets })
 }
 
 fn random() -> std::io::Result<[u8; 32]> {
@@ -140,6 +146,9 @@ fn run() -> Result<(), String> {
         Some(target) => chain.prune_to(target),
         None if chain.first_kept() > 0 => return Err("old blocks are gone, so -prune is needed".to_string()),
         None => {}
+    }
+    if settings.has_index {
+        chain.index_txs(open(&format!("{}/txindex", settings.folder))?).map_err(|error| format!("{error:?}"))?;
     }
     let peers = Peers::new(chain, random().map_err(|error| error.to_string())?);
     let (listener, rpc_listener) = (listen(settings.port)?, listen(settings.rpc_port)?);
