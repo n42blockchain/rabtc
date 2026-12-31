@@ -841,3 +841,117 @@ fn another_network() {
     drop(Chain::open(disk.clone(), REGTEST, 1 << 20).unwrap());
     assert!(matches!(Chain::open(disk, SIGNET, 1 << 20), Err(LogError::Corrupt(_))));
 }
+
+#[test]
+fn first_heights_of_rules() {
+    // BIP 34: the height in the coinbase.
+    let mut chain = open(Network { bip34: 2, ..REGTEST });
+    for (height, expected) in [(1, GOOD), (2, "bad-cb-height")] {
+        let mut block = child(&chain, chain.tip(), &[]);
+        block.txs[0].inputs[0].script = vec![0x5f, 0, height];
+        assert_eq!(give(&mut chain, &seal(block)), expected);
+    }
+    // BIP 113: a lock of the clock counts up to the median time.
+    for (csv, expected) in [(102, GOOD), (101, "bad-txns-nonfinal")] {
+        let (mut chain, coinbases) = grown(Network { csv, ..REGTEST }, 100);
+        let mut tx = pay(vec![spend(&coinbases[1], 0)], 1);
+        tx.lock_time = chain.entry(chain.tip()).header.time;
+        let block = child(&chain, chain.tip(), &[tx]);
+        assert_eq!(give(&mut chain, &block), expected);
+    }
+}
+
+#[test]
+fn relative_locks_to_the_second() {
+    // The median time before block 3 is the time of block 1, and that before block 101 the time of block 95.
+    for (passed, expected) in [(12 * 512 - 1, "bad-txns-nonfinal"), (12 * 512, GOOD)] {
+        let (mut chain, coinbases) = grown(REGTEST, 94);
+        let mut block = child(&chain, 94, &[]);
+        block.header.time = chain.entry(1).header.time + passed;
+        assert_eq!(give(&mut chain, &seal(block)), GOOD);
+        for _ in 96..103 {
+            let next = chain.entry(chain.tip()).height + 1;
+            let mut block = child(&chain, chain.tip(), &[]);
+            // Two more blocks for the coin to be ripe, which leave the median where it is.
+            if next == 96 || next == 97 {
+                block.header.time = chain.entry(95).header.time;
+            }
+            assert_eq!(give(&mut chain, &seal(block)), GOOD);
+        }
+        assert_eq!(chain.median_time(102), chain.entry(95).header.time as i64);
+        let block = child(&chain, 102, &[pay(vec![spend(&coinbases[3], 1 << 22 | 12)], 1)]);
+        assert_eq!(give(&mut chain, &block), expected);
+    }
+}
+
+#[test]
+fn the_first_of_equal_blocks_stays() {
+    let disk = FaultyDisk::new(1);
+    let mut chain = Chain::open(disk.clone(), REGTEST, 1).unwrap();
+    let first = child(&chain, 0, &[]);
+    let mut second = first.clone();
+    second.header.time += 1;
+    let second = seal(second);
+    assert_eq!(give(&mut chain, &first), GOOD);
+    assert_eq!(give(&mut chain, &second), GOOD);
+    assert_eq!(state(&chain).0, shown(&first.header.hash()));
+    drop(chain);
+    let chain = Chain::open(disk, REGTEST, 1).unwrap();
+    assert_eq!(state(&chain).0, shown(&first.header.hash()));
+}
+
+#[test]
+fn testnet4_goes_by_the_first_block() {
+    let hard = 0x1c05_a3f4;
+    for (network, base) in [(TESTNET4, hard), (Network { bip94: false, ..TESTNET4 }, TESTNET4.easiest)] {
+        let mut chain = open(network);
+        for height in 1..4032u32 {
+            let Entry { header, hash, .. } = chain.entry(height as usize - 1);
+            let bits = if height == 2016 { hard } else { network.easiest };
+            let header = Header { previous: *hash, time: header.time + 500, bits, ..*header };
+            chain.insert_header(header, height as usize - 1);
+        }
+        assert_eq!(chain.next_bits(4031, 0), network.retarget(base, 2015 * 500));
+    }
+}
+
+#[test]
+fn outputs_that_never_become_coins() {
+    let (mut chain, coinbases) = grown(REGTEST, 100);
+    let mut tx = pay(vec![spend(&coinbases[1], 0)], 0);
+    let scripts = [vec![], vec![TRUE; 10_000], vec![TRUE; 10_001], vec![0x6a], vec![TRUE, 0x6a]];
+    tx.outputs = scripts.into_iter().map(|script| TxOut { value: 0, script }).collect();
+    let block = child(&chain, chain.tip(), &[tx.clone()]);
+    assert_eq!(give(&mut chain, &block), GOOD);
+    let is_coin = |index| chain.coins().get(&OutPoint { txid: tx.txid(), index }).is_some();
+    assert_eq!([0, 1, 2, 3, 4].map(is_coin), [true, true, false, false, true]);
+}
+
+#[test]
+fn forms_of_solutions() {
+    // One byte after a good solution spoils it, though no signature covers it.
+    let mut block = Block::decode(&read("signet-1.block")).unwrap();
+    let at = commitment(&block.txs[0]).unwrap();
+    let script = &mut block.txs[0].outputs[at].script;
+    assert!(script[38] < 0x4b || script[38] == 0x4c);
+    let size = if script[38] == 0x4c { 39 } else { 38 };
+    script[size] += 1;
+    script.push(0);
+    assert!(!is_solved(&block, &SIGNET));
+    // The challenge that anybody meets needs none, but what is there has to be a script and a witness.
+    let anybody = Network { challenge: Some("51"), ..SIGNET };
+    let chain = open(REGTEST);
+    for (pushes, expected) in [
+        ("", true),
+        ("04ecc7daa2", true),
+        ("06ecc7daa20000", true),
+        ("05ecc7daa200", false),
+        ("07ecc7daa2000000", false),
+        ("06ecc7daa2000005ecc7daa2ff", true),
+        ("05ecc7daa2ff06ecc7daa20000", false),
+    ] {
+        let mut block = commit(child(&chain, 0, &[]));
+        block.txs[0].outputs[1].script.extend(unhex(pushes).unwrap());
+        assert_eq!(is_solved(&block, &anybody), expected, "{pushes}");
+    }
+}

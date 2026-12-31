@@ -333,7 +333,7 @@ impl<D: Disk> Chain<D> {
     }
 
     /// The first header has itself for a parent.
-    fn insert_header(&mut self, header: Header, parent: usize) -> usize {
+    pub(crate) fn insert_header(&mut self, header: Header, parent: usize) -> usize {
         let at = self.entries.len();
         let own = target_of(header.bits).map_or([0; 32], |target| work_of(&target));
         let (height, work, is_failed) = match self.entries.get(parent) {
