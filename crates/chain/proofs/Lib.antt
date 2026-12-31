@@ -1,23 +1,29 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
+pub mod Compact
 pub mod Targets
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
 from Rattle.chain.crate.needs use
+    work-bits_of-loop-byte-init-goal, work-bits_of-loop-byte-preserved-goal, work-bits_of-returns-goal,
     work-target_of-loop-at-init-goal, work-target_of-loop-at-preserved-goal, work-target_of-returns-clause-none-goal,
     work-target_of-returns-clause-some-goal, work-target_of-returns-then-add-gt31-clause-none-goal,
     work-target_of-returns-then-shr-eq1-clause-none-goal
+from Rattle.chain.crate.proofs.Compact use grown, read_more, read_none, size_is, three
 from Rattle.chain.crate.proofs.Targets use
     all_digits, all_zeros, below_all, is_meant, is_small, not_zero, one_more, others_stay, too_large, with_byte, zero_at
 from Rattle.chain.specs use stands_for
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Rattle.core.specs.Numbers.Bits use of_big_endian
 from RattleLanguage.Target use address_space
 from RattleStatements.ThisTarget use usize_bits_cases
 from native.Bits use bit_and-two-pow-sub-one
+from native.List use length-append
 from native.Nat use mod-eq_of_lt
+from std.List use [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from std.Logic use inl, inr
 from std.Option use none-ne-some, some-injective
-from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub work-target_of-returns-then-shr-eq1-clause-none {𝓁} : work-target_of-returns-then-shr-eq1-clause-none-goal {𝓁}
 work-target_of-returns-then-shr-eq1-clause-none known =
@@ -76,3 +82,43 @@ work-target_of-returns-clause-none known =
       | inr (inl zero) ↦ not_zero _ _ known.if-word-eq0.is (sym whole ∙ zero)
       | inr (inr large) ↦ grind only (large, worth, below, known.ranges-loop-at.target-length)
     ]))
+
+pub work-bits_of-loop-byte-init {𝓁} : work-bits_of-loop-byte-init-goal {𝓁}
+work-bits_of-loop-byte-init known = ([], grind (known.into_iter.ensures.value), omega only,
+      (omega only, λ never. absurd (omega only never), omega only))
+
+pub work-bits_of-loop-byte-preserved {𝓁} : work-bits_of-loop-byte-preserved-goal {𝓁}
+work-bits_of-loop-byte-preserved known =
+    let (before, all, count, read) = known.loop-byte.invariant in
+    let byte = known.in-Some.field-0.now in
+    let next : known.loop-byte.byte-iterator ≡ byte ∷ known.borrow-next.new =
+      grind (known.next.ensures.value, known.in-Some.is) in
+    let now = known.after-if-size-gt0 in
+    let whole = all ∙ ap (λ rest. before ++ rest) next ∙ sym (append_assoc before (byte ∷ []) known.borrow-next.new) in
+    let longer = length-append before (byte ∷ []) in
+    elim now.branch [
+      | inl way ↦ (before ++ byte ∷ [], whole, grind (longer, count, way.size-is, way.size.is),
+          grown before byte (way.size-is ∙ way.size.is) way.word-is (read_more _ _ _ byte _ read known.ranges-byte.byte
+            (elim way.after-if-size-gt0-2.branch [
+              | inl some ↦ inl some.if-size-gt0.is
+              | inr digit ↦ inr digit.if-byte-ne0.is
+            ])
+            (λ few. grind (way.if-size-lt3.branch, few)) (λ many. grind (way.if-size-lt3.branch, many))))
+      | inr way ↦ (before ++ byte ∷ [], whole, grind (longer, count, way.size-is),
+          grown before byte way.size-is way.word-is
+            (read_none _ _ _ byte read way.if-size-gt0.is way.if-byte-ne0.is))
+    ]
+
+pub work-bits_of-returns {𝓁} : work-bits_of-returns-goal {𝓁}
+work-bits_of-returns known =
+    let (before, all, count, read) = known.loop-byte.invariant in
+    let done : known.args.target.now ≡ before =
+      grind (all, known.next.ensures.value, known.in-None.is, append-nil before) in
+    let size = size_is _ _ read.0 read.1 in
+    let first = three _ _ _ read in
+    let word = known.word.is ∙ grind (known.saturating_sub.ensures.value, first.1) ∙ first.0 in
+    let sign = bit_and-two-pow-sub-one 1 (known.word.result / 2 ^ 23) in
+    rw (done, size, ← word) (elim known.if-shr-eq1.branch [
+      | inl way ↦ way.value-is ∙ grind (sign, way.if-shr-eq1.is)
+      | inr way ↦ way.value-is ∙ grind (sign, way.if-shr-eq1.is)
+    ])

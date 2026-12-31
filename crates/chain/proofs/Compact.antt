@@ -1,0 +1,95 @@
+-- `GetCompact` from a loop over the bytes.
+mod Compact where
+
+from Prim.Native.Nat use log2, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.chain.specs use bytes_of
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from native.Bits use log2_self-le, lt-log2_self, two-pow-le-two-pow
+from native.List use length, length-append
+from native.Nat use div-div-eq-div-mul, div-lt_iff_lt-mul, lt_of_not-le, one-le-pow, pow-add, pow-suc
+from std.Logic use inl, inr, ◌⊎◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub one_after : (bytes : List ℕ) (byte : ℕ) → of_big_endian (bytes ++ byte ∷ []) ≡ of_big_endian bytes * 256 + byte
+one_after [] byte = omega
+one_after (first ∷ rest) byte =
+    grind (one_after rest byte, length-append rest (byte ∷ []), pow-suc 256 (length rest))
+
+-- What the loop knows of the number of the bytes so far.
+abbrev pub IsRead : (number size word : ℕ) → Type 0
+IsRead number size word =
+  (number < 256 ^ size) × (0 < size → 256 ^ (size - 1) ≤ number) × (word ≡ number / 256 ^ (size - 3))
+
+same : (one other : ℕ) → one ≡ other → 256 ^ one ≡ 256 ^ other
+same _ _ = ap (λ size. 256 ^ size)
+
+pub read_more : (number size word byte word' : ℕ) → IsRead number size word → byte < 256 → (0 < size) ⊎ ¬ (byte ≡ 0)
+    → (size < 3 → word' ≡ word * 256 + byte) → (3 ≤ size → word' ≡ word)
+    → IsRead (number * 256 + byte) (size + 1) word'
+read_more number size word byte word' (below, least, is) fits begins few many =
+    (omega only (below, fits, pow-suc 256 size), λ _. starts size below least begins, digits size is few many)
+  where
+  starts : (size : ℕ) → number < 256 ^ size → (0 < size → 256 ^ (size - 1) ≤ number) → (0 < size) ⊎ ¬ (byte ≡ 0)
+      → 256 ^ (size + 1 - 1) ≤ number * 256 + byte
+  starts zero _ _ begins =
+      elim begins [ inl never ↦ absurd (omega only never) | inr some_digit ↦ omega only some_digit ]
+  starts (suc size) _ least _ =
+      omega only (least (omega only), pow-suc 256 size, same (suc size - 1) size (omega only),
+        same (suc size + 1 - 1) (suc size) (omega only))
+  digits : (size : ℕ) → word ≡ number / 256 ^ (size - 3) → (size < 3 → word' ≡ word * 256 + byte)
+      → (3 ≤ size → word' ≡ word) → word' ≡ (number * 256 + byte) / 256 ^ (size + 1 - 3)
+  digits zero is few _ = omega only (is, few (omega only))
+  digits (suc zero) is few _ = omega only (is, few (omega only))
+  digits (suc (suc zero)) is few _ = omega only (is, few (omega only))
+  digits (suc (suc (suc more))) is _ many =
+      let whole : (number * 256 + byte) / 256 ≡ number = omega only fits in
+      many (omega only) ∙ is ∙ ap (λ by. number / by) (same _ more (omega only))
+        ∙ ap (λ n. n / 256 ^ more) (sym whole) ∙ div-div-eq-div-mul _ 256 (256 ^ more)
+        ∙ ap (λ by. (number * 256 + byte) / by)
+          (omega only (pow-suc 256 more, same (suc (suc (suc more)) + 1 - 3) (suc more) (omega only)))
+
+-- Before the first byte that isn't 0.
+pub read_none : (number size word byte : ℕ) → IsRead number size word → size ≤ 0 → byte ≡ 0
+    → IsRead (number * 256 + byte) size word
+read_none number zero word byte (below, _, is) _ none =
+    (omega only (below, none), λ never. absurd (omega only never), omega only (below, none, is))
+read_none number (suc _) word byte _ none _ = absurd (omega only none)
+
+pub grown : (before : List ℕ) (byte : ℕ) {size word size' word' : ℕ} → size' ≡ size → word' ≡ word
+    → IsRead (of_big_endian before * 256 + byte) size word → IsRead (of_big_endian (before ++ byte ∷ [])) size' word'
+grown before byte same_size same_word read = rw (one_after before byte, same_size, same_word) read
+
+in_bits : (size : ℕ) → 256 ^ size ≡ 2 ^ (8 * size)
+in_bits zero = refl
+in_bits (suc size) = grind (pow-suc 256 size, in_bits size, pow-add 2 8 (8 * size))
+
+pub size_is : (number size : ℕ) → number < 256 ^ size → (0 < size → 256 ^ (size - 1) ≤ number) → bytes_of number ≡ size
+size_is zero zero _ _ = refl
+size_is zero (suc size) _ least = absurd (omega only (least (omega only), one-le-pow size 256 (omega only)))
+size_is (suc number) zero below _ = absurd (omega only below)
+size_is (suc number) (suc size) below least =
+    let n = suc number in
+    let low : 8 * size < suc (log2 n) = lt_of_not-le λ less.
+      omega only (lt-log2_self n, two-pow-le-two-pow _ _ less, least (omega only), in_bits size,
+        same (suc size - 1) size (omega only)) in
+    let high : log2 n < 8 * suc size = lt_of_not-le λ more.
+      omega only (log2_self-le n (omega only), two-pow-le-two-pow _ _ more, below, in_bits (suc size)) in
+    grind only (low, high)
+
+-- The first three bytes, also if there are fewer.
+pub three : (number size word : ℕ) → IsRead number size word
+    → (word * 2 ^ (8 * (3 - size)) ≡ number * 256 ^ (3 - size) / 256 ^ (size - 3))
+      × (word * 2 ^ (8 * (3 - size)) < 2 ^ 24)
+three number zero word (below, _, is) = omega only (below, is)
+three number (suc zero) word (below, _, is) = omega only (below, is)
+three number (suc (suc zero)) word (below, _, is) = omega only (below, is)
+three number (suc (suc (suc more))) word (below, _, is) =
+    let whole : 256 ^ suc (suc (suc more)) ≡ 256 ^ 3 * 256 ^ more = same _ _ (omega only) ∙ pow-add 256 3 more in
+    let small : number / 256 ^ more < 256 ^ 3 =
+      (div-lt_iff_lt-mul (one-le-pow more 256 (omega only))).1 (rw (← whole) below) in
+    let digits : word ≡ number / 256 ^ more = is ∙ ap (λ by. number / by) (same _ more (omega only)) in
+    let none : 3 - suc (suc (suc more)) ≡ 0 = omega in
+    let shifted : word * 2 ^ (8 * (3 - suc (suc (suc more)))) ≡ word = rw none omega in
+    (shifted ∙ is ∙ rw none (ap (λ n. n / 256 ^ (suc (suc (suc more)) - 3)) (omega only)),
+      omega only (small, digits, shifted))

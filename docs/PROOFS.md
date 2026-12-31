@@ -16,6 +16,7 @@ no use after free and no data race. That is what Rattle's Rust dialect proves wi
   the coins are worth beyond the outputs, and not negative.
 - `target_of`: it gives the number that Core's `SetCompact` makes of the bits, and none exactly where Core refuses them: for the
   bit of the sign, for 0 and for more than 256 bits. It never panics, and it ends.
+- `bits_of`: it gives what Core's `GetCompact` makes of the number. It never panics, and it ends.
 
 **Not proved**: that anything is correct, but for the contracts above, and that the code doesn't panic, end or run for ever. The
 tests and the runs beside Core speak for that.

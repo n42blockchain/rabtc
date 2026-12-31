@@ -1,8 +1,8 @@
-from Prim.Native.Nat use ℕ, ◌%◌, ◌-◌, ◌≤◌
+from Prim.Native.Nat use log2, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌≤◌
 from Rattle.base.types use tx-TxOut
 from Rattle.chain.types use coins-Coin
 from Rattle.core.specs.Numbers.Bits use of_big_endian
-from RattleGenerated.Prelude use List, [], cond, ltb, pos, ℤ, ⊤, ◌*◌, ◌+ℤ◌, ◌/◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤ℤ◌, ◌⊎◌
+from RattleGenerated.Prelude use List, [], cond, eqb, ltb, pos, ℤ, ⊤, ◌*◌, ◌+ℤ◌, ◌/◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤ℤ◌, ◌⊎◌
 
 -- `GetBlockSubsidy` of Core: 50 coins, halved after each interval, and nothing from the 64th halving on.
 abbrev pub subsidy : ℕ → ℕ → ℤ
@@ -35,3 +35,17 @@ is_no_target compact = (compact / 2 ^ 23 % 2 ≡ 1) ⊎ (meant compact ≡ 0) �
 
 abbrev pub stands_for : ℕ → List ℕ → Type 0
 stands_for compact target = of_big_endian target ≡ meant compact
+
+-- `GetCompact` of Core: the size in bytes, and the first three of them, or one less if the first bit would be
+-- that of the sign.
+abbrev pub bytes_of : ℕ → ℕ
+bytes_of number = cond (eqb number 0) 0 (log2 number / 8 + 1)
+
+abbrev pub joined : ℕ → ℕ → ℕ
+joined word size = cond (eqb (word / 2 ^ 23 % 2) 1) (word / 256 + (size + 1) * 2 ^ 24) (word + size * 2 ^ 24)
+
+abbrev pub compact : List ℕ → ℕ
+compact target =
+  let number = of_big_endian target in
+  let size = bytes_of number in
+  joined (number * 256 ^ (3 - size) / 256 ^ (size - 3)) size

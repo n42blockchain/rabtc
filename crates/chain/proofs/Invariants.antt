@@ -1,12 +1,13 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ℕ, ◌%◌
-from Rattle.chain.crate.given use check-check_inputs-given, work-target_of-given
+from Prim.Native.Nat use ℕ, ◌%◌, ◌≤◌
+from Rattle.chain.crate.given use check-check_inputs-given, work-bits_of-given, work-target_of-given
+from Rattle.chain.crate.proofs.Compact use IsRead
 from Rattle.chain.specs use coins_fit, paid, worth
 from Rattle.core.specs.Numbers.Bits use of_big_endian
-from RattleGenerated.Prelude use pos, ◌*◌, ◌+◌, ◌+ℤ◌, ◌<◌, ◌^◌, ◌≡◌
-from native.List use get_elem?
+from RattleGenerated.Prelude use List, pos, ◌*◌, ◌++◌, ◌+◌, ◌+ℤ◌, ◌<◌, ◌^◌, ◌≡◌
+from native.List use get_elem?, length
 from std.Option use some
 
 abbrev pub check-check_inputs {𝓁} : check-check_inputs-given {𝓁, _}
@@ -25,4 +26,11 @@ work-target_of = record {
   loop-at = λ now.
     (of_big_endian now.target ≡ now.word % 256 ^ now.at * 256 ^ now.first) ×
     ((place : ℕ) → place + now.first + now.at < 32 → get_elem? now.target place ≡ some 0);
+}
+
+abbrev pub work-bits_of {𝓁} : work-bits_of-given {𝓁, _}
+work-bits_of = record {
+  loop-byte = λ now.
+    (before : List ℕ) × (now.target.now ≡ before ++ now.byte-iterator) ×
+    (now.size ≤ length before) × IsRead (of_big_endian before) now.size now.word;
 }
