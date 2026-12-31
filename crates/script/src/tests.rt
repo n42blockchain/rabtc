@@ -1,7 +1,7 @@
 //! The vectors are in testdata/, whose README says where each file is from. Tests run in the folder above it.
 
 use crate::code::{without, OP_CODESEPARATOR};
-use crate::run::is_true;
+use crate::run::{is_strict_der, is_true};
 use crate::{check_transaction, count_sigops, flags, opcode_name, push, push_number, sigop_cost, verify};
 use crate::{Error, Input, Spending, MAX_MONEY};
 use base::codec::write_bytes;
@@ -301,6 +301,8 @@ fn spending_by_key_of_bip341() {
             let spending = Spending::new(&tx, &spent).unwrap();
             let hash = Input::new(&spending, index).unwrap().taproot_hash(kind, None, None).unwrap();
             assert_eq!(hex(&hash), text(member(input, &["intermediary", "sigHash"])));
+            let has_hash = |kind: &u8| Input::new(&spending, 0).unwrap().taproot_hash(*kind, None, None).is_some();
+            assert_eq!((0..=255).filter(has_hash).collect::<Vec<u8>>(), [0, 1, 2, 3, 0x81, 0x82, 0x83]);
             let witness = member(input, &["expected", "witness"]).list().unwrap();
             tx.inputs[index].witness = witness.iter().map(|item| unhex(text(item)).unwrap()).collect();
             assert_eq!(run(&tx, &spent, index, ALL), Ok(()));
@@ -329,6 +331,34 @@ fn edges_of_forms() {
         let key = "0x21 0x0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798 CHECKSIG NOT";
         assert_eq!(signature(size).len(), size as usize);
         assert_eq!(spend(input, TxOut { value: 0, script: script(key) }, Vec::new(), flags::DERSIG), expected);
+    }
+    // A zero in front is there only if the number would be negative without it.
+    for (form, expected) in [
+        ("30070202000102010101", false),
+        ("30070201010202000101", false),
+        ("30070202008002010101", true),
+        ("30070201010202008001", true),
+    ] {
+        assert_eq!(is_strict_der(&unhex(form).unwrap()), expected, "{form}");
+    }
+    // The length of a push decides how it is written.
+    for (size, start) in [
+        (75, vec![75]),
+        (76, vec![0x4c, 76]),
+        (255, vec![0x4c, 255]),
+        (256, vec![0x4d, 0, 1]),
+        (0xffff, vec![0x4d, 255, 255]),
+        (0x1_0000, vec![0x4e, 0, 0, 1, 0]),
+    ] {
+        let mut script = Vec::new();
+        push(&mut script, &vec![7; size]);
+        assert_eq!(script, [start, vec![7; size]].concat());
+    }
+    // Before Taproot, anybody could spend its outputs.
+    let output = TxOut { value: 0, script: [&[0x51, 32], [1u8; 32].as_slice()].concat() };
+    for witness in [Vec::new(), vec![vec![1]]] {
+        assert_eq!(spend(Vec::new(), output.clone(), witness.clone(), ALL & !flags::TAPROOT), Ok(()));
+        assert!(spend(Vec::new(), output.clone(), witness, ALL).is_err());
     }
     // Behind the hash of a script, Taproot and the output for fees mean nothing yet.
     for program in [[&[0x51, 32], [1u8; 32].as_slice()].concat(), vec![0x51, 2, 0x4e, 0x73]] {
@@ -514,6 +544,9 @@ fn lone_transactions() {
 fn costs_of_sigops() {
     let many = script("1 0 0 2 CHECKMULTISIGVERIFY");
     assert_eq!((count_sigops(&many, true), count_sigops(&many, false)), (2, 20));
+    for (keys, expected) in [(0, 20), (1, 1), (16, 16), (17, 20)] {
+        assert_eq!(count_sigops(&script(&format!("{keys} CHECKMULTISIG")), true), expected);
+    }
     assert_eq!(count_sigops(&script("CHECKSIG 0x02 0xac CHECKSIG"), true), 1);
     let cost = |input_script: Vec<u8>, output: Vec<u8>, witness: Vec<Vec<u8>>, rules| {
         let from = OutPoint { txid: [1; 32], index: 0 };

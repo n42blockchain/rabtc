@@ -1,6 +1,7 @@
 //! The vectors are in testdata/, whose README says where each file is from. Tests run in the folder above it.
 
 use crate::check::{check_witnesses, commitment};
+use crate::network::may_repeat;
 use crate::signet::is_solved;
 use crate::table::{Table, MOST_FILES};
 use crate::work::{is_enough, takes_longer, work_of};
@@ -171,6 +172,8 @@ fn work_and_limits() {
     let shown_work = |bits| hex(&work_of(&target_of(bits).unwrap())).trim_start_matches('0').to_string();
     assert_eq!(shown_work(0x1d00_ffff), "100010001");
     assert_eq!(shown_work(0x207f_ffff), "2");
+    // 194,933,597,107.
+    assert_eq!(shown_work(0x1c05_a3f4), "2d62f2a3b3");
     assert_eq!(shown_work(0x0101_0000), format!("8{}", "0".repeat(63)));
     // A hash may be as high as the target, and the target as high as the limit.
     let mut hash = target_of(0x1d00_ffff).unwrap();
@@ -216,6 +219,31 @@ fn first_blocks_and_subsidies() {
     // From Core's validation_tests.
     let total: i64 = (0..14_000_000).step_by(1000).map(|height| MAIN.subsidy(height) * 1000).sum();
     assert_eq!(total, 2_099_999_997_690_000);
+}
+
+/// The numbers of Core's `chainparams.cpp` and `validation.cpp`.
+#[test]
+fn numbers_of_the_main_network() {
+    let heights = [MAIN.bip34, MAIN.bip65, MAIN.bip66, MAIN.csv, MAIN.segwit];
+    assert_eq!(heights, [227_931, 388_381, 363_725, 419_328, 481_824]);
+    let (first, second) = (
+        "00000000000a4d0a398161ffc163c503763b1f4360639393e0e4c8e300e0caec",
+        "00000000000743f190a18c5577a3c2d2a1f610ae9601ac046a38084ccb7cd721",
+    );
+    assert!(may_repeat(first, 91_842) && may_repeat(second, 91_880));
+    assert!(!may_repeat(first, 91_880) && !may_repeat(second, 91_842));
+}
+
+#[test]
+fn the_middle_of_eleven_times() {
+    // The first of twelve blocks has the latest time, and mustn't count for the last.
+    let mut chain = open(REGTEST);
+    for at in 0..12 {
+        let Entry { header, hash, .. } = chain.entry(at);
+        let time = START as u32 + if at == 0 { 100_000 } else { at as u32 + 1 };
+        chain.insert_header(Header { previous: *hash, time, ..*header }, at);
+    }
+    assert_eq!(chain.median_time(12), START + 7);
 }
 
 #[test]
@@ -676,11 +704,6 @@ fn easy_blocks() {
     let time = headers[at].time;
     assert_eq!(chain.next_bits(at, time + 1200), headers[at].bits);
     assert_eq!(chain.next_bits(at, time + 1201), easy);
-    // After an easy one, the last other bits count again.
-    let after = (at..headers.len() - 1).find(|at| headers[*at].bits == easy && headers[at - 1].bits != easy);
-    if let Some(after) = after {
-        assert_eq!(chain.next_bits(after, headers[after].time + 1), headers[after - 1].bits);
-    }
     let strict = Network { allows_easy: false, ..TESTNET4 };
     let mut chain = open(strict);
     chain.accept_headers(&headers[..5], DUMPED).unwrap();
@@ -863,6 +886,34 @@ fn weight_of_a_block() {
     assert_eq!(give(&mut chain, &blocks[0]), "bad-blk-weight");
     // This one gets as far as its coins, which don't exist.
     assert_eq!(give(&mut chain, &blocks[1]), "bad-txns-inputs-missingorspent");
+    // Without any witness, the size alone decides.
+    let mut block = child(&chain, 0, &[]);
+    block.txs[0].outputs[0].script = vec![0x6a; 900_000];
+    let missing = 1_000_000 - block.stripped_size();
+    for (more, expected) in [(1, "bad-blk-length"), (0, GOOD)] {
+        block.txs[0].outputs[0].script = vec![0x6a; 900_000 + missing + more];
+        assert_eq!(give(&mut chain, &seal(block.clone())), expected);
+    }
+}
+
+#[test]
+fn sigops_of_a_block() {
+    let (mut chain, coinbases) = grown(REGTEST, 101);
+    // So many operations in a script behind a hash, where each costs 1 and not 4. None of them runs.
+    let script = |count: usize| [&[0, 0x63], vec![0xac; count].as_slice(), &[0x68, TRUE]].concat();
+    let mut from = pay(vec![spend(&coinbases[1], 0)], 0);
+    from.outputs = [5, 4].map(|count| [&[0, 32], crypto::sha256(&script(count)).as_slice()].concat())
+        .map(|script| TxOut { value: 0, script }).to_vec();
+    let block = child(&chain, chain.tip(), &[from.clone()]);
+    assert_eq!(give(&mut chain, &block), GOOD);
+    for (index, count, expected) in [(0, 5, "bad-blk-sigops"), (1, 4, GOOD)] {
+        let mut tx = pay(vec![spend(&from, 0)], 0);
+        tx.inputs[0].from.index = index;
+        tx.inputs[0].witness = vec![script(count)];
+        tx.outputs[0].script = vec![0xac; 19_999];
+        let block = commit(child(&chain, chain.tip(), &[tx]));
+        assert_eq!(give(&mut chain, &block), expected);
+    }
 }
 
 #[test]
@@ -997,23 +1048,23 @@ fn first_heights_of_rules() {
 
 #[test]
 fn relative_locks_to_the_second() {
-    // The median time before block 3 is the time of block 1, and that before block 101 the time of block 95.
+    // The median time before block 4 is the time of block 2, and that before block 104 the time of block 95.
     for (passed, expected) in [(12 * 512 - 1, "bad-txns-nonfinal"), (12 * 512, GOOD)] {
         let (mut chain, coinbases) = grown(REGTEST, 94);
         let mut block = child(&chain, 94, &[]);
-        block.header.time = chain.entry(1).header.time + passed;
+        block.header.time = chain.entry(2).header.time + passed;
         assert_eq!(give(&mut chain, &seal(block)), GOOD);
-        for _ in 96..103 {
+        for _ in 96..104 {
             let next = chain.entry(chain.tip()).height + 1;
             let mut block = child(&chain, chain.tip(), &[]);
-            // Two more blocks for the coin to be ripe, which leave the median where it is.
-            if next == 96 || next == 97 {
+            // Three more blocks for the coin to be ripe, which leave the median where it is.
+            if next <= 98 {
                 block.header.time = chain.entry(95).header.time;
             }
             assert_eq!(give(&mut chain, &seal(block)), GOOD);
         }
-        assert_eq!(chain.median_time(102), chain.entry(95).header.time as i64);
-        let block = child(&chain, 102, &[pay(vec![spend(&coinbases[3], 1 << 22 | 12)], 1)]);
+        assert_eq!(chain.median_time(103), chain.entry(95).header.time as i64);
+        let block = child(&chain, 103, &[pay(vec![spend(&coinbases[4], 1 << 22 | 12)], 1)]);
         assert_eq!(give(&mut chain, &block), expected);
     }
 }
@@ -1046,6 +1097,8 @@ fn testnet4_goes_by_the_first_block() {
             chain.insert_header(header, height as usize - 1);
         }
         assert_eq!(chain.next_bits(4031, 0), network.retarget(base, 2015 * 500));
+        // After easy ones, the last other bits count again.
+        assert_eq!(chain.next_bits(4030, 0), hard);
     }
 }
 
