@@ -728,7 +728,7 @@ fn entry_json(pool: &Pool, id: &Hash) -> Json {
         ])),
         ("depends", ids_json(pool.parents(&entry.tx))),
         ("spentby", ids_json(pool.children(id))),
-        ("unbroadcast", Json::Bool(false)),
+        ("unbroadcast", Json::Bool(entry.is_unasked)),
     ])
 }
 
@@ -746,7 +746,7 @@ fn pool_info(pool: &mut Pool, now: i64) -> Json {
         ("mempoolminfee", Json::amount(least)),
         ("minrelaytxfee", Json::amount(MIN_RATE)),
         ("incrementalrelayfee", Json::amount(MIN_RATE)),
-        ("unbroadcastcount", Json::number(0)),
+        ("unbroadcastcount", Json::number(pool.ids().filter_map(|id| pool.get(id)).filter(|entry| entry.is_unasked).count())),
         ("permitbaremultisig", Json::Bool(true)),
         ("maxdatacarriersize", Json::number(100_000)),
         ("limitclustercount", Json::number(MAX_CLUSTER)),

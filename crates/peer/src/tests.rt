@@ -1754,6 +1754,76 @@ fn a_pair_is_tried_once() {
 }
 
 #[test]
+fn what_nobody_asked_for_is_told_again() {
+    let (mut node, all, now) = ripe(1);
+    let (own, other) = (spend(&all[0].txs[0], 1000, 0), spend(&all[1].txs[0], 1000, 0));
+    // The time for it goes on from the start. Nobody is there.
+    node.tick(now);
+    node.submit_tx(&own, now).unwrap();
+    node.tick(now + 1000);
+    let is_unasked = |node: &Node, tx: &Tx| node.pool.get(&tx.txid()).unwrap().is_unasked;
+    assert!(is_unasked(&node, &own));
+    (1..3).for_each(|id| meet(&mut node, id, false, true, now + 1000));
+    give(&mut node, 2, &other, now + 1000);
+    assert!(!is_unasked(&node, &other));
+    let named = |heard: Vec<(u64, Item)>, tx: &Tx| heard.iter().filter(|(_, item)| *item == (MSG_WTX, tx.wtxid())).map(|(id, _)| *id).collect::<Vec<u64>>();
+    // It comes between ten and fifteen minutes after the start, to both.
+    let (mut times, mut at) = (Vec::new(), now + 2000);
+    while at < now + 16 * MINUTE {
+        times.extend(named(heard_items(&mut node, "inv", at), &own).into_iter().map(|id| (id, at - now)));
+        at += 1000;
+    }
+    times.sort();
+    assert_eq!(times.iter().map(|(id, _)| *id).collect::<Vec<u64>>(), [1, 2]);
+    assert!(times.iter().all(|(_, after)| (10 * MINUTE..16 * MINUTE).contains(after)), "{times:?}");
+    // One who comes later hears of it too, as long as nobody asked.
+    let mut hear_later = |node: &mut Node, id: u64, start: i64| {
+        meet(node, id, false, true, start);
+        (0..1100).flat_map(|second| named(heard_items(node, "inv", start + second * 1000), &own)).collect::<Vec<u64>>()
+    };
+    assert_eq!(hear_later(&mut node, 3, at), [3]);
+    node.received(3, "getdata", &write_items(&[(MSG_WTX, own.wtxid())]), at + 20 * MINUTE).unwrap();
+    assert!(!is_unasked(&node, &own));
+    assert_eq!(hear_later(&mut node, 4, at + 20 * MINUTE), []);
+    // From one time to the next it is ten to fifteen minutes, all of them.
+    let waits: Vec<i64> = (3..200).map(|count| {
+        let start = at + count * 20 * MINUTE;
+        node.tick(start);
+        node.relay.retell - start
+    }).collect();
+    let (least, most) = (waits.iter().min().unwrap(), waits.iter().max().unwrap());
+    assert!((10 * MINUTE..11 * MINUTE).contains(least) && (14 * MINUTE..15 * MINUTE).contains(most), "{least} {most}");
+    // What is there already isn't given anew.
+    node.submit_tx(&own, at + 40 * MINUTE).unwrap();
+    assert!(!is_unasked(&node, &own));
+}
+
+#[test]
+fn what_nobody_asked_for_stays_so_over_a_reorg() {
+    let (mut node, all, now) = ripe(1);
+    let [waiting, mined, asked] = [0, 1, 2].map(|at| spend(&all[at].txs[0], 1000, 0));
+    node.tick(now);
+    node.submit_tx(&mined, now).unwrap();
+    let block = seal_block(node.pool.template(&node.chain, &pay_any(), now / 1000).block);
+    [&waiting, &asked].iter().for_each(|tx| node.submit_tx(tx, now).unwrap());
+    node.pool.set_unasked(&asked.txid(), false);
+    let is_unasked = |node: &Node, tx: &Tx| node.pool.get(&tx.txid()).unwrap().is_unasked;
+    assert!(is_unasked(&node, &waiting) && is_unasked(&node, &mined));
+    // One goes into a block, which two others then replace. As in Core, it comes back without the mark.
+    let tip = node.chain.entry(node.chain.tip()).header.clone();
+    assert_eq!(node.submit_block(block, now).unwrap(), None);
+    assert!(has(&node, &waiting) && !has(&node, &mined));
+    blocks(&tip, 120, 2, 2).into_iter().for_each(|block| drop(node.submit_block(block, now + 60 * MINUTE).unwrap()));
+    assert_eq!(node.chain.best().len(), 123);
+    assert_eq!([&waiting, &mined, &asked].map(|tx| is_unasked(&node, tx)), [true, false, false]);
+    // Whoever comes then is told of it when its time is there.
+    let later = now + 60 * MINUTE;
+    meet(&mut node, 1, false, true, later);
+    let heard: Vec<(u64, Item)> = (0..1100).flat_map(|second| heard_items(&mut node, "inv", later + second * 1000)).collect();
+    assert!(heard.contains(&(1, (MSG_WTX, waiting.wtxid()))));
+}
+
+#[test]
 fn news_have_a_limit() {
     let (mut node, _, now) = ripe(1);
     let all = blocks(&node.chain.entry(node.chain.tip()).header.clone(), 120, 900, 0);

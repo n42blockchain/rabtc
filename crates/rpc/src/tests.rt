@@ -95,7 +95,7 @@ fn compare_answers(name: &str) -> usize {
                     (None, None) => {}
                     (Some(ours), Some(theirs)) => {
                         // Core has these and we don't, so they were taken out of its answers.
-                        let ours = without(ours, method == "getblocktemplate");
+                        let ours = without(ours, method == "getblocktemplate", body);
                         let (ours, theirs) = (sorted(ours, &method), sorted(theirs, &method));
                         // Core also says what is wrong with an address, and where.
                         let is_wrong = |json: &Json| json.get("result").and_then(|result| result.get("isvalid")) == Some(&Json::Bool(false));
@@ -120,18 +120,18 @@ fn answers_as_core_gives_them() {
 
 #[test]
 fn packages_as_core_takes_them() {
-    assert_eq!(compare_answers("rpc-package.txt"), 105);
+    assert_eq!(compare_answers("rpc-package.txt"), 107);
 }
 
-/// Leaves out what depends on the program and not on the state.
-fn without(json: Json, is_template: bool) -> Json {
+/// Leaves out what depends on the program and not on the state, unless Core's answer has it.
+fn without(json: Json, is_template: bool, theirs: &str) -> Json {
     const GONE: [&str; 6] = ["unbroadcast", "unbroadcastcount", "usage", "verificationprogress", "capabilities", "vbavailable"];
     match json {
         Json::Object(members) => {
-            let stays = |name: &str| !GONE.contains(&name) && !(is_template && name == "version");
-            Json::Object(members.into_iter().filter(|(name, _)| stays(name)).map(|(name, value)| (name, without(value, is_template))).collect())
+            let stays = |name: &str| (!GONE.contains(&name) || theirs.contains(&format!("\"{name}\""))) && !(is_template && name == "version");
+            Json::Object(members.into_iter().filter(|(name, _)| stays(name)).map(|(name, value)| (name, without(value, is_template, theirs))).collect())
         }
-        Json::List(list) => Json::List(list.into_iter().map(|value| without(value, is_template)).collect()),
+        Json::List(list) => Json::List(list.into_iter().map(|value| without(value, is_template, theirs)).collect()),
         other => other,
     }
 }

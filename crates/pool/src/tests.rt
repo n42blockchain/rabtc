@@ -1112,11 +1112,12 @@ fn a_pool_comes_back_after_a_start() {
     let (tip, now) = (bench.chain.entry(bench.chain.tip()).hash, bench.now + 100);
     let ids: Vec<Hash> = bench.pool.ids().copied().collect();
     bench.pool.fees.best = 110;
+    bench.pool.set_unasked(&child.txid(), true);
     let kept = bench.pool.keep(&tip, now);
     let start = |now: i64| {
         let mut pool = Pool::new();
-        for (time, tx) in pool.recall(&kept, &tip, now).unwrap() {
-            pool.bring_back(&bench.chain, &tx, time, now).unwrap();
+        for kept in pool.recall(&kept, &tip, now).unwrap() {
+            pool.bring_back(&bench.chain, &kept, now).unwrap();
         }
         pool
     };
@@ -1124,6 +1125,7 @@ fn a_pool_comes_back_after_a_start() {
     assert_eq!(pool.ids().copied().collect::<Vec<Hash>>(), ids);
     let times = [&parent, &child, &other].map(|tx| pool.get(&tx.txid()).unwrap().time);
     assert_eq!(times, [bench.now - 50, bench.now, bench.now]);
+    assert_eq!([&parent, &child, &other].map(|tx| pool.get(&tx.txid()).unwrap().is_unasked), [false, true, false]);
     assert_eq!(pool.keep(&tip, now), kept);
     // The first is two weeks old, and its child can't come without it.
     assert_eq!(start(bench.now - 50 + 336 * 3600).ids().copied().collect::<Vec<Hash>>(), [other.txid()]);

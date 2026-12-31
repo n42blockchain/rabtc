@@ -6,11 +6,11 @@
 //! It only calls the addresses that it is told, and takes callers from this computer only. Who may read `.cookie` in
 //! the folder may ask it questions.
 
-use base::tx::Tx;
 use base::{hex, random, unhex, Hash};
 use chain::{Chain, Network, MAIN, REGTEST, SIGNET, TESTNET4};
 use peer::net::{self, Event};
 use peer::Peers;
+use pool::Kept;
 use rpc::{answer, call, http, Trouble};
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
@@ -133,16 +133,16 @@ fn serve(listener: TcpListener, secret: &str, events: Sender<Event<Folder>>) {
 }
 
 /// Fills the pool with what the last run left, in steps, so that others come in between.
-fn bring_back(mut left: std::vec::IntoIter<(i64, Tx)>, events: Sender<Event<Folder>>) {
+fn bring_back(mut left: std::vec::IntoIter<Kept>, events: Sender<Event<Folder>>) {
     let again = events.clone();
     let task = move |peers: &mut Peers<Folder>| {
         let start = Instant::now();
         while start.elapsed() < STEP {
-            let Some((time, tx)) = left.next() else {
+            let Some(kept) = left.next() else {
                 peers.pool.is_loaded = true;
                 return Ok(());
             };
-            peers.pool.bring_back(&peers.chain, &tx, time, net::now() / 1000)?;
+            peers.pool.bring_back(&peers.chain, &kept, net::now() / 1000)?;
         }
         bring_back(left, again);
         Ok(())

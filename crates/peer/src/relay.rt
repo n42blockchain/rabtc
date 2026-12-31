@@ -27,6 +27,8 @@ const TELL_INBOUND: i64 = 5 * SECOND;
 const TELL_OUTBOUND: i64 = 2 * SECOND;
 const TELL_RATE: i64 = 600 * SECOND;
 const TELL_CHANGED_RATE: i64 = 150 * SECOND;
+/// What nobody asked for is told of again after so long, and up to half of that more.
+const RETELL: i64 = 10 * MINUTE;
 /// What we tell of costs 1,000 and its size. That is regained each millisecond, up to so much, and may be exceeded once
 /// by the second.
 const REGAINED: i64 = 20;
@@ -105,6 +107,8 @@ pub(crate) struct Relay {
     news: Vec<Hash>,
     credit: i64,
     last_tick: i64,
+    /// When all are told again of what the owner gave and nobody asked for.
+    pub(crate) retell: i64,
 }
 
 impl<D: Disk> Peers<D> {
@@ -326,6 +330,7 @@ impl<D: Disk> Peers<D> {
             return Ok(());
         }
         self.pool.admit(&self.chain, tx, now / SECOND)?;
+        self.pool.set_unasked(&txid, true);
         self.accepted(txid, tx.wtxid());
         Ok(())
     }
@@ -392,13 +397,15 @@ impl<D: Disk> Peers<D> {
     }
 
     /// The transaction, if the peer may know that we have it.
-    pub(crate) fn tx_for(&self, id: u64, (kind, hash): Item) -> Option<Vec<u8>> {
-        let txid = if kind == MSG_WTX { self.pool.txid_of(&hash)? } else { &hash };
-        let entry = self.pool.get(txid)?;
+    pub(crate) fn tx_for(&mut self, id: u64, (kind, hash): Item) -> Option<Vec<u8>> {
+        let txid = if kind == MSG_WTX { *self.pool.txid_of(&hash)? } else { hash };
+        let entry = self.pool.get(&txid)?;
         if entry.turn >= self.peers.get(&id)?.side.turn {
             return None;
         }
-        Some(if kind == MSG_TX { entry.tx.encode_without_witness() } else { entry.tx.encode() })
+        let bytes = if kind == MSG_TX { entry.tx.encode_without_witness() } else { entry.tx.encode() };
+        self.pool.set_unasked(&txid, false);
+        Some(bytes)
     }
 
     /// Whether something happens that does so once in `average` milliseconds, if `passed` have gone by.
@@ -415,6 +422,11 @@ impl<D: Disk> Peers<D> {
             questions.entry(id).or_default().push((if is_wtxid { MSG_WTX } else { MSG_TX | WITNESS }, hash));
         }
         questions.into_iter().for_each(|(id, items)| self.send(id, "getdata", &write_items(&items)));
+        if now >= self.relay.retell {
+            let is_unasked = |id: &&Hash| self.pool.get(id).is_some_and(|entry| entry.is_unasked);
+            self.relay.news.extend(self.pool.ids().filter(is_unasked));
+            self.relay.retell = now + RETELL + (self.random() % (RETELL / 2) as u64) as i64;
+        }
         self.share_news(passed);
         let is_inbound_due = self.happens(passed, TELL_INBOUND);
         let is_syncing = self.is_syncing(now);

@@ -12,6 +12,7 @@ mod pool;
 mod template;
 
 pub use cluster::{Rate, MAX_CLUSTER, MAX_CLUSTER_WEIGHT};
+pub use keep::Kept;
 pub use pool::{Answer, Entry, Pool, Refusal, Verdict, Why, LIMIT, MAX_PACKAGE, MIN_RATE};
 pub use template::Template;
 

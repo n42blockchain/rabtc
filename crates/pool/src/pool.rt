@@ -44,6 +44,8 @@ pub struct Entry {
     pub height: u32,
     /// In which order it came.
     pub turn: u64,
+    /// Whether the owner gave it, and no peer has asked for it yet.
+    pub is_unasked: bool,
     pub(crate) place: Place,
 }
 
@@ -445,7 +447,7 @@ impl Pool {
         }
         let sigops = sigop_cost(tx, &spent, flags::STANDARD);
         let (place, turn) = ((Reverse(Rate { fee: 0, size: 1 }), 0, 0), self.turns + news.len() as u64);
-        let entry = Entry { tx: tx.clone(), wtxid, fee, weight: tx.weight(), sigops, time: now, height: next - 1, turn, place };
+        let entry = Entry { tx: tx.clone(), wtxid, fee, weight: tx.weight(), sigops, time: now, height: next - 1, turn, is_unasked: false, place };
         // An output that nobody would spend is only fine if it is sure to be spent at once, for lack of a fee.
         if fee != 0 && tx.outputs.iter().any(is_dust) {
             return Err(refused("dust"));
@@ -708,6 +710,12 @@ impl Pool {
         Ok(Answer { reason, verdicts })
     }
 
+    pub fn set_unasked(&mut self, txid: &Hash, is_unasked: bool) {
+        if let Some(entry) = self.entries.get_mut(txid) {
+            entry.is_unasked = is_unasked;
+        }
+    }
+
     pub(crate) fn came_at(&mut self, txid: &Hash, time: i64) {
         if let Some(entry) = self.entries.get_mut(txid) {
             entry.time = time;
@@ -855,7 +863,7 @@ impl Pool {
             match self.check(chain, std::slice::from_ref(&entry.tx), now, mode).map_err(Stop::refusal) {
                 Ok(mut plan) => {
                     let new = &mut plan.entries[0].1;
-                    (new.time, new.height, new.turn) = (entry.time, entry.height, entry.turn);
+                    (new.time, new.height, new.turn, new.is_unasked) = (entry.time, entry.height, entry.turn, entry.is_unasked);
                     self.apply(plan);
                 }
                 Err(Refusal { why: Why::Disk(error), .. }) => return Err(error),
