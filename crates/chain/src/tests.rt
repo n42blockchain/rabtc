@@ -1,6 +1,7 @@
 //! The vectors are in testdata/, whose README says where each file is from. Tests run in the folder above it.
 
 use crate::check::{check_witnesses, commitment};
+use crate::coins::{long_amount, short_amount};
 use crate::network::may_repeat;
 use crate::signet::is_solved;
 use crate::table::{Table, MOST_FILES};
@@ -9,7 +10,7 @@ use crate::*;
 use base::block::{Block, Header};
 use base::tx::{OutPoint, Tx, TxIn, TxOut, NOWHERE};
 use base::{hex, sha256d, shown, unhex};
-use prim::{Reader, Writer};
+use prim::{DecodeError, Reader, Writer};
 use script::{push, push_number, MAX_BLOCK_WEIGHT, OP_RETURN};
 use std::collections::BTreeMap;
 use store::disk::{Disk, DiskError};
@@ -786,6 +787,65 @@ fn values_of_a_block() {
         block.txs[0].outputs[0].value = value;
         assert_eq!(give(&mut chain, &seal(block)), expected);
     }
+}
+
+/// Core's `ccoins_serialization` and `compress_tests`, at 361336edc54e.
+#[test]
+fn coins_as_core_writes_them() {
+    let read = |text: &str| {
+        let bytes = unhex(text).unwrap();
+        let mut input = Reader::new(&bytes);
+        let coin = Coin::read(&mut input)?;
+        assert_eq!(input.remaining(), 0);
+        Ok::<Coin, DecodeError>(coin)
+    };
+    let write = |coin: &Coin| {
+        let mut out = Writer::new();
+        coin.write(&mut out);
+        hex(&out.finish())
+    };
+    for (text, height, is_coinbase, value, script) in [
+        ("97f23c835800816115944e077fe7c803cfa57f29b36bf87c1d35", 203998, false, 60000000000, "76a914816115944e077fe7c803cfa57f29b36bf87c1d3588ac"),
+        ("8ddf77bbd123008c988f1a4a4de2161e0f50aac7f17e7f9555caa4", 120891, true, 110397, "76a9148c988f1a4a4de2161e0f50aac7f17e7f9555caa488ac"),
+        ("000006", 0, false, 0, ""),
+        // Core's `varints_bitpatterns` has 80 and 1234 in hex as these.
+        ("80000006", 64, false, 0, ""),
+        ("a3340006", 0x91a, false, 0, ""),
+    ] {
+        let coin = Coin { output: TxOut { value, script: unhex(script).unwrap() }, height, is_coinbase };
+        assert_eq!((read(text), write(&coin)), (Ok(coin), text.to_string()));
+    }
+    for text in ["000007", "00008a95c0bb00", "00ffffffffffffffffffff06", ""] {
+        assert!(read(text).is_err(), "{text}");
+    }
+
+    for (amount, short) in [(0, 0), (1, 1), (COIN as u64 / 100, 7), (COIN as u64, 9), (50 * COIN as u64, 0x32), (21_000_000 * COIN as u64, 0x140_6f40)] {
+        assert_eq!((short_amount(amount), long_amount(short)), (short, amount));
+    }
+    for (unit, count) in [(1, 100_000), (COIN as u64 / 100, 10_000), (COIN as u64, 10_000), (50 * COIN as u64, 420_000)] {
+        assert!((1..=count).all(|number| long_amount(short_amount(number * unit)) == number * unit));
+    }
+    assert!((0..100_000).all(|short| short_amount(long_amount(short)) == short));
+
+    // The keys of the curve's base point and, with the last bit of its y changed, of none.
+    let x = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    let y = "483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4";
+    let minus_y = "b7c52588d95c3b9aa25b0403f1eef75702e84bb7597aabe663b82f6f04ef2777";
+    let hash = "816115944e077fe7c803cfa57f29b36bf87c1d35";
+    for (script, form) in [
+        (format!("a914{hash}87"), format!("01{hash}")),
+        (format!("21{}{x}ac", "02"), format!("02{x}")),
+        (format!("21{}{x}ac", "03"), format!("03{x}")),
+        (format!("4104{x}{y}b8ac"), format!("04{x}")),
+        (format!("4104{x}{minus_y}ac"), format!("05{x}")),
+        (format!("4104{x}{y}b9ac"), format!("494104{x}{y}b9ac")),
+        (format!("0014{hash}"), format!("1c0014{hash}")),
+    ] {
+        let coin = Coin { output: TxOut { value: 1, script: unhex(&script).unwrap() }, height: 1, is_coinbase: false };
+        assert_eq!((write(&coin), read(&format!("0201{form}"))), (format!("0201{form}"), Ok(coin)));
+    }
+    // This x is of no point.
+    assert!(read(&format!("020104{}05", "00".repeat(31))).is_err());
 }
 
 #[test]

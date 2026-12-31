@@ -25,7 +25,7 @@ use store::log::{Log, LogError};
 /// and a block that broke a rule.
 const HEADERS: u8 = 1;
 const BLOCK: u8 = 2;
-const CONNECT: u8 = 3;
+const CONNECT: u8 = 6;
 const DISCONNECT: u8 = 4;
 const FAILED: u8 = 5;
 /// The coins that a block spends can take far more room than the block, and a record holds 8 MiB.
@@ -39,7 +39,7 @@ const KEPT: u32 = 288;
 /// some 0.9 GB.
 const BYTES_FOR_CHANGE: u64 = 80;
 /// A snapshot begins with this. It changes with what follows it.
-const FORMAT: u64 = 0x7261_6274_6300_0002;
+const FORMAT: u64 = 0x7261_6274_6300_0003;
 /// So much work has to be on top of a block whose scripts aren't checked, in seconds.
 const TWO_WEEKS: u32 = 14 * 24 * 60 * 60;
 /// How far ahead of the clock a block may be, in seconds.
@@ -243,7 +243,7 @@ impl<D: Disk> Chain<D> {
                 let at = self.find(&input.array().map_err(unreadable)?).ok_or_else(|| corrupt("an unknown block"))?;
                 self.set_failed(at);
             }
-            _ => return Err(corrupt(&format!("record {number} is of no kind"))),
+            _ => return Err(corrupt(&format!("record {number} is of no kind, or from an older version"))),
         }
         Ok(())
     }

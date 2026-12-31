@@ -1,6 +1,7 @@
 //! The coins: all outputs that nobody has spent.
 
 use crate::table::Table;
+use base::key::read_key;
 use base::tx::{OutPoint, Tx, TxOut};
 use base::Hash;
 use prim::{DecodeError, Reader, Writer};
@@ -16,15 +17,67 @@ pub struct Coin {
     pub is_coinbase: bool,
 }
 
+/// Core's `VARINT`: 7 bits a byte, the highest first. All but the last have the top bit, and count one more.
+fn write_number(out: &mut Writer, mut number: u64) {
+    let mut bytes = vec![number as u8 & 0x7f];
+    while number > 0x7f {
+        number = (number >> 7) - 1;
+        bytes.insert(0, number as u8 | 0x80);
+    }
+    out.fixed(&bytes);
+}
+
+fn read_number(input: &mut Reader) -> Result<u64, DecodeError> {
+    let mut number = 0u64;
+    loop {
+        let byte = input.u8()? as u64;
+        if byte < 0x80 {
+            return Ok(number + byte);
+        }
+        number = number.checked_add(byte - 0x7f).and_then(|number| number.checked_mul(128)).ok_or(DecodeError::Invalid)?;
+    }
+}
+
+/// Core's `CompressAmount`: the zeros at the end, up to 9, become one digit.
+pub(crate) fn short_amount(amount: u64) -> u64 {
+    let zeros = (1..10).take_while(|zeros| amount % 10u64.pow(*zeros) == 0).count();
+    let amount = amount / 10u64.pow(zeros as u32);
+    if zeros == 9 { amount * 10 } else { (amount / 10 * 9 + amount % 10 - 1) * 10 + zeros as u64 + 1 }
+}
+
+pub(crate) fn long_amount(short: u64) -> u64 {
+    let Some(rest) = short.checked_sub(1) else { return 0 };
+    let (rest, zeros) = (rest / 10, rest % 10);
+    (if zeros == 9 { rest + 1 } else { rest / 9 * 10 + rest % 9 + 1 }).wrapping_mul(10u64.pow(zeros as u32))
+}
+
 impl Coin {
+    /// As Core writes a coin to its database: a script of a known form is that form's number and what it pays to.
     pub(crate) fn write(&self, out: &mut Writer) {
-        out.u32(self.height);
-        out.bool(self.is_coinbase);
-        self.output.write(out);
+        write_number(out, (self.height as u64) << 1 | self.is_coinbase as u64);
+        write_number(out, short_amount(self.output.value as u64));
+        let (form, rest) = match self.output.script.as_slice() {
+            [0x76, 0xa9, 20, hash @ .., 0x88, 0xac] if hash.len() == 20 => (0, hash),
+            [0xa9, 20, hash @ .., 0x87] if hash.len() == 20 => (1, hash),
+            [33, sign @ (2 | 3), x @ .., 0xac] if x.len() == 32 => (*sign as u64, x),
+            [65, key @ .., 0xac] if key.len() == 65 && key[0] == 4 && read_key(key).is_some() => (4 | (key[64] & 1) as u64, &key[1..33]),
+            script => (script.len() as u64 + 6, script),
+        };
+        write_number(out, form);
+        out.fixed(rest);
     }
 
     pub(crate) fn read(input: &mut Reader) -> Result<Coin, DecodeError> {
-        Ok(Coin { height: input.u32()?, is_coinbase: input.bool()?, output: TxOut::read(input)? })
+        let (code, value) = (read_number(input)?, long_amount(read_number(input)?) as i64);
+        let whole = |x: &[u8], sign| Some([&[65, 4], read_key(&[&[sign], x].concat())?.to_x_y().as_slice(), &[0xac]].concat());
+        let script = match read_number(input)? {
+            0 => [&[0x76, 0xa9, 20], input.take(20)?, &[0x88, 0xac]].concat(),
+            1 => [&[0xa9, 20], input.take(20)?, &[0x87]].concat(),
+            sign @ (2 | 3) => [&[33, sign as u8], input.take(32)?, &[0xac]].concat(),
+            form @ (4 | 5) => whole(input.take(32)?, form as u8 - 2).ok_or(DecodeError::Invalid)?,
+            size => input.take((size - 6) as usize)?.to_vec(),
+        };
+        Ok(Coin { output: TxOut { value, script }, height: (code >> 1) as u32, is_coinbase: code & 1 == 1 })
     }
 }
 
