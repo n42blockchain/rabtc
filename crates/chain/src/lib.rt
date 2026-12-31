@@ -1,0 +1,20 @@
+#![dialect(Rust)]
+
+//! The chain of blocks and the coins that it leaves: which blocks are valid, which chain is the best, and all of it on
+//! the disk. Everything here takes untrusted input, and returns instead of panicking.
+
+mod chain;
+mod check;
+mod coins;
+mod network;
+mod signet;
+mod work;
+
+pub use chain::{Chain, Entry, Fail};
+pub use check::{check_block, check_inputs, is_final, sequence_locks_end, Reject};
+pub use coins::{Coin, Coins};
+pub use network::{Network, MAIN, REGTEST, SIGNET, TESTNET4};
+pub use work::{bits_of, target_of, Work};
+
+#[cfg(test)]
+mod tests;

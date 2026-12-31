@@ -1,0 +1,173 @@
+//! What differs between the networks, from Core's `kernel/chainparams.cpp`.
+
+use crate::work::{bits_of, scale, target_of};
+use base::block::{Block, Header};
+use base::tx::{Tx, TxIn, TxOut, NOWHERE};
+use base::unhex;
+use script::{flags, push, push_number, OP_CHECKSIG};
+
+const TIMES: &str = "The Times 03/Jan/2009 Chancellor on brink of second bailout for banks";
+const TIMES_KEY: &str = "04678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5f";
+
+#[derive(Clone, Copy, Debug)]
+pub struct Network {
+    /// The easiest bits, and the target of which these are the digits.
+    pub(crate) easiest: u32,
+    pub(crate) limit: [u8; 32],
+    /// How long the blocks between two changes of the difficulty should take, in seconds. A block should take 600.
+    pub(crate) timespan: u32,
+    pub(crate) never_changes: bool,
+    /// Whether a block may be easy that comes 20 minutes after the last.
+    pub(crate) allows_easy: bool,
+    /// Whether the rules of BIP 94 are on.
+    pub(crate) bip94: bool,
+    pub(crate) halving: u32,
+    /// The first heights with the rules of BIP 34, 65, 66, 112 and 141.
+    pub(crate) bip34: u32,
+    pub(crate) bip65: u32,
+    pub(crate) bip66: u32,
+    pub(crate) csv: u32,
+    pub(crate) segwit: u32,
+    /// The script that the solution of each block has to meet (BIP 325).
+    pub(crate) challenge: Option<&'static str>,
+    /// Its time, bits and nonce.
+    pub(crate) genesis: [u32; 3],
+    pub(crate) genesis_text: &'static str,
+    pub(crate) genesis_key: &'static str,
+}
+
+const fn limit(first: [u8; 5], others: u8) -> [u8; 32] {
+    let mut limit = [others; 32];
+    let mut at = 0;
+    while at < 5 {
+        limit[at] = first[at];
+        at += 1;
+    }
+    limit
+}
+
+pub const MAIN: Network = Network {
+    easiest: 0x1d00_ffff,
+    limit: limit([0, 0, 0, 0, 0xff], 0xff),
+    timespan: 14 * 24 * 60 * 60,
+    never_changes: false,
+    allows_easy: false,
+    bip94: false,
+    halving: 210_000,
+    bip34: 227_931,
+    bip65: 388_381,
+    bip66: 363_725,
+    csv: 419_328,
+    segwit: 481_824,
+    challenge: None,
+    genesis: [1_231_006_505, 0x1d00_ffff, 2_083_236_893],
+    genesis_text: TIMES,
+    genesis_key: TIMES_KEY,
+};
+
+pub const TESTNET4: Network = Network {
+    allows_easy: true,
+    bip94: true,
+    genesis: [1_714_777_860, 0x1d00_ffff, 393_743_547],
+    genesis_text: "03/May/2024 000000000000000000001ebd58c244970b3aa9d783bb001011fbe8ea8e98e00e",
+    genesis_key: "000000000000000000000000000000000000000000000000000000000000000000",
+    ..ALL_RULES
+};
+
+pub const SIGNET: Network = Network {
+    easiest: 0x1e03_77ae,
+    limit: limit([0, 0, 0x03, 0x77, 0xae], 0),
+    challenge: Some("512103ad5e0edad18cb1f0fc0d28a3d4f1f3e445640337489abb10404f2d1e086be430210359ef5021964fe22d6f8e05b2463c9540ce96883fe3b278760f048f5189f2e6c452ae"),
+    genesis: [1_598_918_400, 0x1e03_77ae, 52_613_770],
+    ..ALL_RULES
+};
+
+pub const REGTEST: Network = Network {
+    easiest: 0x207f_ffff,
+    limit: limit([0x7f, 0xff, 0xff, 0xff, 0xff], 0xff),
+    timespan: 24 * 60 * 60,
+    never_changes: true,
+    allows_easy: true,
+    halving: 150,
+    segwit: 0,
+    genesis: [1_296_688_602, 0x207f_ffff, 2],
+    ..ALL_RULES
+};
+
+/// The main network with all rules from the first block on.
+const ALL_RULES: Network = Network { bip34: 1, bip65: 1, bip66: 1, csv: 1, segwit: 1, ..MAIN };
+
+/// The two blocks of the main network that break a later rule, with the flags that hold for them.
+const EXCEPTIONS: [(&str, u32); 2] = [
+    ("00000000000002dc756eebf4f49723ed8d30cc28a5f108eb94b1ba88ac4f9c22", 0),
+    ("0000000000000000000f14c35b2d841e986ab5441de8c585d5ffe55ea1e395ad", flags::P2SH | flags::WITNESS),
+];
+
+/// The two blocks of the main network whose coinbase is a copy of an earlier one that nobody had spent (BIP 30).
+const REPEATS: [(u32, &str); 2] = [
+    (91_842, "00000000000a4d0a398161ffc163c503763b1f4360639393e0e4c8e300e0caec"),
+    (91_880, "00000000000743f190a18c5577a3c2d2a1f610ae9601ac046a38084ccb7cd721"),
+];
+
+impl Network {
+    /// How many blocks have the same difficulty.
+    pub(crate) fn interval(&self) -> u32 {
+        self.timespan / 600
+    }
+
+    /// The bits that follow these, if the blocks between two changes took so many seconds.
+    pub(crate) fn retarget(&self, bits: u32, took: i64) -> u32 {
+        let span = self.timespan as i64;
+        let old = target_of(bits).unwrap_or(self.limit);
+        bits_of(&scale(&old, took.clamp(span / 4, span * 4) as u32, self.timespan).min(self.limit))
+    }
+
+    pub fn genesis(&self) -> Block {
+        let bytes = |hex: &str| unhex(hex).unwrap_or_default();
+        let (mut script, mut output) = (Vec::new(), Vec::new());
+        push(&mut script, &0x1d00_ffffu32.to_le_bytes());
+        push(&mut script, &[4]);
+        push(&mut script, self.genesis_text.as_bytes());
+        push(&mut output, &bytes(self.genesis_key));
+        output.push(OP_CHECKSIG);
+        let input = TxIn { from: NOWHERE, script, sequence: u32::MAX, witness: Vec::new() };
+        let outputs = vec![TxOut { value: self.subsidy(0), script: output }];
+        let tx = Tx { version: 1, inputs: vec![input], outputs, lock_time: 0 };
+        let [time, bits, nonce] = self.genesis;
+        let header = Header { version: 1, previous: [0; 32], merkle_root: tx.txid(), time, bits, nonce };
+        Block { header, txs: vec![tx] }
+    }
+
+    /// What a block at this height may make, in satoshis.
+    pub fn subsidy(&self, height: u32) -> i64 {
+        (50i64 * 100_000_000).checked_shr(height / self.halving).unwrap_or(0)
+    }
+
+    /// The flags for the scripts of a block.
+    pub(crate) fn rules(&self, shown: &str, height: u32) -> u32 {
+        let exception = EXCEPTIONS.iter().find(|(hash, _)| *hash == shown);
+        let mut rules = exception.map_or(flags::P2SH | flags::WITNESS | flags::TAPROOT, |(_, rules)| *rules);
+        for (first, flag) in [
+            (self.bip66, flags::DERSIG),
+            (self.bip65, flags::CHECKLOCKTIMEVERIFY),
+            (self.csv, flags::CHECKSEQUENCEVERIFY),
+            (self.segwit, flags::NULLDUMMY),
+        ] {
+            if height >= first {
+                rules |= flag;
+            }
+        }
+        rules
+    }
+}
+
+pub(crate) fn may_repeat(shown: &str, height: u32) -> bool {
+    REPEATS.contains(&(height, shown))
+}
+
+/// What BIP 34 wants at the start of the coinbase's script.
+pub(crate) fn height_script(height: u32) -> Vec<u8> {
+    let mut script = Vec::new();
+    push_number(&mut script, height as i64);
+    script
+}

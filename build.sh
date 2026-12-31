@@ -7,7 +7,7 @@ set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"
 
 N42_RA=c330193e
-REUSED=(prim crypto secp)
+REUSED=(prim crypto secp store)
 
 export RATTLE_SOURCE=${RATTLE_SOURCE:-$(realpath ../rattle/rattle)}
 tree=$PWD/build/tree

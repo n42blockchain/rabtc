@@ -1,0 +1,644 @@
+//! The tree of headers, the best chain in it, and the coins after its last block.
+//!
+//! All of it comes from a log, where each change is a record. Any first part of the log leads to a state that was once
+//! right, so a crash only takes the end away. Snapshots of the state spare reading the log from its start.
+
+use crate::check::{check_block, check_inputs, check_witnesses, check_work, invalid, is_final, maybe};
+use crate::check::{sequence_locks_end, Reject, MAX_SIGOPS_COST};
+use crate::coins::{Coin, Coins};
+use crate::network::{height_script, may_repeat, Network};
+use crate::work::{add, target_of, work_of, Work};
+use base::block::{Block, Header};
+use base::tx::{OutPoint, TxOut};
+use base::{shown, Hash};
+use prim::parts::in_parts;
+use prim::{DecodeError, Reader, Writer};
+use script::{sigop_cost, verify, Input, Spending, MAX_BLOCK_WEIGHT, MAX_MONEY};
+use std::collections::{BTreeSet, HashMap};
+use store::disk::Disk;
+use store::log::{Log, LogError};
+
+/// The records: headers, a block, the coins that a block spent as it joined the best chain, the last block leaving it,
+/// and a block that broke a rule.
+const HEADERS: u8 = 1;
+const BLOCK: u8 = 2;
+const CONNECT: u8 = 3;
+const DISCONNECT: u8 = 4;
+const FAILED: u8 = 5;
+/// The coins that a block spends can take far more room than the block, and a record holds 8 MiB.
+const PART: usize = 4 << 20;
+/// How far ahead of the best chain a block may be that nobody asked for.
+const FAR: u32 = 288;
+/// How far ahead of the clock a block may be, in seconds.
+const MAX_FUTURE: i64 = 2 * 60 * 60;
+/// How far before its parent the first block with a new difficulty may be (BIP 94).
+const MAX_TIMEWARP: i64 = 600;
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Fail {
+    Rejected(Reject),
+    /// The disk failed. The chain may not be used any more, and the process has to end.
+    Disk(LogError),
+}
+
+impl From<Reject> for Fail {
+    fn from(reject: Reject) -> Fail {
+        Fail::Rejected(reject)
+    }
+}
+
+impl From<LogError> for Fail {
+    fn from(error: LogError) -> Fail {
+        Fail::Disk(error)
+    }
+}
+
+/// A header in the tree. Others name it by its number, which is higher than its parent's.
+pub struct Entry {
+    pub header: Header,
+    pub hash: Hash,
+    pub height: u32,
+    /// Of the chain up to here.
+    pub work: Work,
+    /// The first has itself.
+    pub parent: usize,
+    /// The record with the block, or 0.
+    block: u64,
+    /// The first record with the coins that it spent, or 0.
+    spent: u64,
+    /// In which order the blocks came whose ancestors are all here, or 0. The first of equal ones wins.
+    turn: u64,
+    pub is_failed: bool,
+}
+
+impl Entry {
+    pub fn has_block(&self) -> bool {
+        self.block != 0
+    }
+}
+
+pub struct Chain<D> {
+    network: Network,
+    log: Log<D>,
+    /// A snapshot follows so many bytes of the log.
+    every: u64,
+    written: u64,
+    entries: Vec<Entry>,
+    by_hash: HashMap<Hash, usize>,
+    /// The best chain, by height.
+    best: Vec<usize>,
+    coins: Coins,
+    /// The blocks whose ancestors are all here and that didn't fail: the best is the last.
+    candidates: BTreeSet<(Work, u64, usize)>,
+    /// The blocks that came before an ancestor, by their parent.
+    waiting: HashMap<usize, Vec<usize>>,
+    turns: u64,
+}
+
+fn corrupt(what: &str) -> LogError {
+    LogError::Corrupt(what.to_string())
+}
+
+impl<D: Disk> Chain<D> {
+    /// Opens what is on this disk, or starts with the first block. A snapshot follows each `every` bytes of the log.
+    pub fn open(disk: D, network: Network, every: u64) -> Result<Chain<D>, LogError> {
+        let (log, recovered) = Log::open(disk, every)?;
+        let mut chain = Chain {
+            network,
+            log,
+            every,
+            written: 0,
+            entries: Vec::new(),
+            by_hash: HashMap::new(),
+            best: Vec::new(),
+            coins: Coins::default(),
+            candidates: BTreeSet::new(),
+            waiting: HashMap::new(),
+            turns: 0,
+        };
+        let genesis = network.genesis();
+        let mut next = 1;
+        if let Some(snapshot) = recovered.snapshot {
+            chain.read_state(&snapshot.state).map_err(|_| corrupt("the snapshot can't be read"))?;
+            next = snapshot.number + 1;
+        } else {
+            chain.insert_header(genesis.header, 0);
+            chain.best.push(0);
+            if chain.log.last() == 0 {
+                chain.write(BLOCK, &genesis.encode())?;
+            }
+        }
+        if chain.entries[0].header != genesis.header {
+            return Err(corrupt("this is the chain of another network"));
+        }
+        let mut parts = Vec::new();
+        for number in next..=chain.log.last() {
+            let record = chain.log.read(number)?;
+            chain.written += record.len() as u64;
+            chain.replay(number, &record, &mut parts)?;
+        }
+        // Between a block's arrival and its place in the chain, there may have been a crash.
+        chain.activate()?;
+        chain.commit()?;
+        Ok(chain)
+    }
+
+    fn write(&mut self, kind: u8, body: &[u8]) -> Result<u64, LogError> {
+        self.written += body.len() as u64;
+        self.log.append(&[&[kind], body].concat())
+    }
+
+    /// Does again what a record says, which was checked before it was written.
+    fn replay(&mut self, number: u64, record: &[u8], parts: &mut Vec<u8>) -> Result<(), LogError> {
+        let unreadable = |_| corrupt(&format!("record {number} can't be read"));
+        let mut input = Reader::new(record);
+        let kind = input.u8().map_err(unreadable)?;
+        if kind != CONNECT {
+            parts.clear();
+        }
+        match kind {
+            HEADERS => {
+                while input.remaining() > 0 {
+                    let header = Header::read(&mut input).map_err(unreadable)?;
+                    let parent = self.find(&header.previous).ok_or_else(|| corrupt("a header has no parent"))?;
+                    self.insert_header(header, parent);
+                }
+            }
+            BLOCK => {
+                let header = Header::read(&mut input).map_err(unreadable)?;
+                let at = self.find(&header.hash()).ok_or_else(|| corrupt("a block has no header"))?;
+                self.insert_block(at, number);
+            }
+            CONNECT => {
+                let at = self.find(&input.array().map_err(unreadable)?).ok_or_else(|| corrupt("an unknown block"))?;
+                if parts.is_empty() {
+                    self.entries[at].spent = number;
+                }
+                parts.push(0);
+                if input.bool().map_err(unreadable)? {
+                    parts.clear();
+                    let block = self.block(at)?;
+                    for tx in &block.txs {
+                        self.coins.apply(tx, tx.txid(), self.entries[at].height);
+                    }
+                    self.best.push(at);
+                }
+            }
+            DISCONNECT => self.disconnect()?,
+            FAILED => {
+                let at = self.find(&input.array().map_err(unreadable)?).ok_or_else(|| corrupt("an unknown block"))?;
+                self.set_failed(at);
+            }
+            _ => return Err(corrupt(&format!("record {number} is of no kind"))),
+        }
+        Ok(())
+    }
+
+    /// Makes all changes so far durable.
+    fn commit(&mut self) -> Result<(), LogError> {
+        self.log.commit()?;
+        if self.written >= self.every {
+            self.written = 0;
+            // One that is too large isn't needed: opening then reads more of the log.
+            match self.log.snapshot(&self.write_state()) {
+                Ok(_) | Err(LogError::TooLarge) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn write_state(&self) -> Vec<u8> {
+        let mut out = Writer::new();
+        out.u64(self.entries.len() as u64);
+        for entry in &self.entries {
+            entry.header.write(&mut out);
+            out.u64(entry.block);
+            out.u64(entry.spent);
+            out.u64(entry.turn);
+            out.bool(entry.is_failed);
+        }
+        out.u64(self.tip() as u64);
+        self.coins.write(&mut out);
+        out.finish()
+    }
+
+    fn read_state(&mut self, state: &[u8]) -> Result<(), DecodeError> {
+        let mut input = Reader::new(state);
+        for _ in 0..input.u64()? {
+            let header = Header::read(&mut input)?;
+            let parent = if self.entries.is_empty() { Some(0) } else { self.find(&header.previous) };
+            let at = self.insert_header(header, parent.ok_or(DecodeError::Invalid)?);
+            let entry = &mut self.entries[at];
+            (entry.block, entry.spent) = (input.u64()?, input.u64()?);
+            (entry.turn, entry.is_failed) = (input.u64()?, input.bool()?);
+            self.turns = self.turns.max(entry.turn);
+            if entry.turn != 0 && !entry.is_failed {
+                self.candidates.insert((entry.work, u64::MAX - entry.turn, at));
+            } else if entry.block != 0 && entry.turn == 0 {
+                self.waiting.entry(entry.parent).or_default().push(at);
+            }
+        }
+        let mut at = input.u64()? as usize;
+        if at >= self.entries.len() {
+            return Err(DecodeError::Invalid);
+        }
+        while at != 0 {
+            self.best.push(at);
+            at = self.entries[at].parent;
+        }
+        self.best.push(0);
+        self.best.reverse();
+        self.coins = Coins::read(&mut input)?;
+        input.finish()
+    }
+
+    pub fn network(&self) -> &Network {
+        &self.network
+    }
+
+    pub fn coins(&self) -> &Coins {
+        &self.coins
+    }
+
+    pub fn entry(&self, at: usize) -> &Entry {
+        &self.entries[at]
+    }
+
+    pub fn find(&self, hash: &Hash) -> Option<usize> {
+        self.by_hash.get(hash).copied()
+    }
+
+    /// The best chain, by height. It is never empty.
+    pub fn best(&self) -> &[usize] {
+        &self.best
+    }
+
+    pub fn tip(&self) -> usize {
+        self.best[self.best.len() - 1]
+    }
+
+    pub fn is_in_best(&self, at: usize) -> bool {
+        self.best.get(self.entries[at].height as usize) == Some(&at)
+    }
+
+    /// The block of an entry that has one.
+    pub fn block(&self, at: usize) -> Result<Block, LogError> {
+        let record = self.log.read(self.entries[at].block)?;
+        Block::decode(record.get(1..).unwrap_or_default()).map_err(|_| corrupt("a block can't be read"))
+    }
+
+    /// The median of the times of a block and the ten before it.
+    pub fn median_time(&self, at: usize) -> i64 {
+        let (mut times, mut at) = (Vec::new(), at);
+        while times.len() < 11 {
+            times.push(self.entries[at].header.time);
+            if at == 0 {
+                break;
+            }
+            at = self.entries[at].parent;
+        }
+        times.sort();
+        times[times.len() / 2] as i64
+    }
+
+    /// The bits that a child of this block has to have, if its time is this.
+    pub fn next_bits(&self, parent: usize, time: u32) -> u32 {
+        let (network, last) = (&self.network, &self.entries[parent]);
+        let interval = network.interval();
+        if (last.height + 1) % interval != 0 {
+            if !network.allows_easy {
+                return last.header.bits;
+            }
+            if time as i64 > last.header.time as i64 + 2 * 600 {
+                return network.easiest;
+            }
+            // The last that wasn't let off.
+            let mut entry = last;
+            while entry.height % interval != 0 && entry.header.bits == network.easiest {
+                entry = &self.entries[entry.parent];
+            }
+            return entry.header.bits;
+        }
+        if network.never_changes {
+            return last.header.bits;
+        }
+        let mut first = last;
+        for _ in 1..interval {
+            first = &self.entries[first.parent];
+        }
+        // The first block is never let off, so BIP 94 takes its bits.
+        let bits = if network.bip94 { first.header.bits } else { last.header.bits };
+        network.retarget(bits, last.header.time as i64 - first.header.time as i64)
+    }
+
+    /// The first header has itself for a parent.
+    fn insert_header(&mut self, header: Header, parent: usize) -> usize {
+        let at = self.entries.len();
+        let own = target_of(header.bits).map_or([0; 32], |target| work_of(&target));
+        let (height, work, is_failed) = match self.entries.get(parent) {
+            Some(parent) => (parent.height + 1, add(&parent.work, &own), parent.is_failed),
+            None => (0, own, false),
+        };
+        let hash = header.hash();
+        self.entries.push(Entry { header, hash, height, work, parent, block: 0, spent: 0, turn: 0, is_failed });
+        self.by_hash.insert(hash, at);
+        at
+    }
+
+    fn insert_block(&mut self, at: usize, record: u64) {
+        self.entries[at].block = record;
+        let parent = self.entries[at].parent;
+        if at != 0 && self.entries[parent].turn == 0 {
+            self.waiting.entry(parent).or_default().push(at);
+            return;
+        }
+        let mut ready = vec![at];
+        while let Some(at) = ready.pop() {
+            self.turns += 1;
+            let entry = &mut self.entries[at];
+            entry.turn = self.turns;
+            if !entry.is_failed {
+                self.candidates.insert((entry.work, u64::MAX - entry.turn, at));
+            }
+            ready.extend(self.waiting.remove(&at).unwrap_or_default());
+        }
+    }
+
+    /// With all that follow it.
+    fn set_failed(&mut self, at: usize) {
+        self.entries[at].is_failed = true;
+        for later in at..self.entries.len() {
+            if self.entries[self.entries[later].parent].is_failed {
+                self.entries[later].is_failed = true;
+            }
+            let entry = &self.entries[later];
+            if entry.is_failed {
+                self.candidates.remove(&(entry.work, u64::MAX - entry.turn, later));
+            }
+        }
+    }
+
+    fn fail(&mut self, at: usize) -> Result<(), LogError> {
+        let hash = self.entries[at].hash;
+        self.write(FAILED, &hash)?;
+        self.set_failed(at);
+        Ok(())
+    }
+
+    /// Takes headers, each of which follows a known one or one before it. The numbers are theirs in the tree. If one is
+    /// refused, those before it stay. `now` is the time of the clock.
+    pub fn accept_headers(&mut self, headers: &[Header], now: i64) -> Result<Vec<usize>, Fail> {
+        let numbers = self.take_headers(headers, now);
+        if !matches!(numbers, Err(Fail::Disk(_))) {
+            self.commit()?;
+        }
+        numbers
+    }
+
+    fn take_headers(&mut self, headers: &[Header], now: i64) -> Result<Vec<usize>, Fail> {
+        let (mut numbers, mut added) = (Vec::new(), Writer::new());
+        let mut result = Ok(());
+        for header in headers {
+            match self.check_header(header, now) {
+                Ok((Some(at), _)) => numbers.push(at),
+                Ok((None, parent)) => {
+                    header.write(&mut added);
+                    numbers.push(self.insert_header(*header, parent));
+                }
+                Err(reject) => {
+                    result = Err(reject);
+                    break;
+                }
+            }
+        }
+        let added = added.finish();
+        if !added.is_empty() {
+            self.write(HEADERS, &added)?;
+        }
+        result?;
+        Ok(numbers)
+    }
+
+    /// Its number if it is known, and that of its parent.
+    fn check_header(&self, header: &Header, now: i64) -> Result<(Option<usize>, usize), Reject> {
+        if let Some(at) = self.find(&header.hash()) {
+            let entry = &self.entries[at];
+            return if entry.is_failed { Err(invalid("duplicate-invalid")) } else { Ok((Some(at), entry.parent)) };
+        }
+        check_work(header, &self.network)?;
+        let parent = self.find(&header.previous).ok_or_else(|| maybe("prev-blk-not-found"))?;
+        if self.entries[parent].is_failed {
+            return Err(invalid("bad-prevblk"));
+        }
+        if header.bits != self.next_bits(parent, header.time) {
+            return Err(invalid("bad-diffbits"));
+        }
+        let (network, time) = (&self.network, header.time as i64);
+        let height = self.entries[parent].height + 1;
+        if time <= self.median_time(parent) {
+            return Err(invalid("time-too-old"));
+        }
+        let is_first = height % network.interval() == 0;
+        if network.bip94 && is_first && time < self.entries[parent].header.time as i64 - MAX_TIMEWARP {
+            return Err(invalid("time-timewarp-attack"));
+        }
+        if time > now.saturating_add(MAX_FUTURE) {
+            return Err(maybe("time-too-new"));
+        }
+        for (first, version) in [(network.bip34, 2), (network.bip66, 3), (network.bip65, 4)] {
+            if height >= first && header.version < version {
+                return Err(invalid(&format!("bad-version(0x{:08x})", header.version as u32)));
+            }
+        }
+        Ok((None, parent))
+    }
+
+    /// Takes a block, and moves to a better chain if it leads to one. It says whether the block is new here. One that
+    /// nobody asked for is left alone unless it could soon be the best. `now` is the time of the clock.
+    pub fn accept_block(&mut self, block: &Block, is_wanted: bool, now: i64) -> Result<bool, Fail> {
+        check_block(block, &self.network)?;
+        let at = self.take_headers(&[block.header], now)?[0];
+        let (entry, tip) = (&self.entries[at], &self.entries[self.tip()]);
+        let is_far = entry.height > tip.height.saturating_add(FAR);
+        if entry.has_block() || (!is_wanted && (entry.work < tip.work || is_far)) {
+            self.commit()?;
+            return Ok(false);
+        }
+        if let Err(reject) = self.check_place(block, entry.parent) {
+            if reject.is_final {
+                self.fail(at)?;
+            }
+            self.commit()?;
+            return Err(reject.into());
+        }
+        let record = self.write(BLOCK, &block.encode())?;
+        self.insert_block(at, record);
+        let failed = self.activate()?;
+        self.commit()?;
+        match failed {
+            Some(reject) if self.entries[at].is_failed => Err(reject.into()),
+            _ => Ok(true),
+        }
+    }
+
+    /// The rules that depend on where a block is, but not on the coins.
+    fn check_place(&self, block: &Block, parent: usize) -> Result<(), Reject> {
+        let (network, height) = (&self.network, self.entries[parent].height + 1);
+        let time = if height >= network.csv { self.median_time(parent) } else { block.header.time as i64 };
+        if !block.txs.iter().all(|tx| is_final(tx, height, time)) {
+            return Err(invalid("bad-txns-nonfinal"));
+        }
+        if height >= network.bip34 && !block.txs[0].inputs[0].script.starts_with(&height_script(height)) {
+            return Err(invalid("bad-cb-height"));
+        }
+        check_witnesses(block, height >= network.segwit)?;
+        if block.weight() > MAX_BLOCK_WEIGHT {
+            return Err(invalid("bad-blk-weight"));
+        }
+        Ok(())
+    }
+
+    /// Moves to the best chain, whose blocks are all here. It gives why the last block failed on the way, if one did.
+    fn activate(&mut self) -> Result<Option<Reject>, LogError> {
+        let mut failed = None;
+        while let Some((_, _, target)) = self.candidates.last().copied() {
+            if target == self.tip() {
+                break;
+            }
+            let (mut path, mut at) = (Vec::new(), target);
+            while !self.is_in_best(at) {
+                path.push(at);
+                at = self.entries[at].parent;
+            }
+            while self.tip() != at {
+                self.write(DISCONNECT, &[])?;
+                self.disconnect()?;
+            }
+            while let Some(at) = path.pop() {
+                let block = self.block(at)?;
+                match self.connect(at, &block) {
+                    Ok(spent) => self.write_spent(at, &spent)?,
+                    Err(reject) => {
+                        self.fail(at)?;
+                        failed = Some(reject);
+                        break;
+                    }
+                }
+                self.best.push(at);
+            }
+        }
+        Ok(failed)
+    }
+
+    fn write_spent(&mut self, at: usize, spent: &[Vec<Coin>]) -> Result<(), LogError> {
+        let mut out = Writer::new();
+        spent.iter().flatten().for_each(|coin| coin.write(&mut out));
+        let bytes = out.finish();
+        let hash = self.entries[at].hash;
+        let count = bytes.len().div_ceil(PART).max(1);
+        for part in 0..count {
+            let piece = &bytes[part * PART..bytes.len().min((part + 1) * PART)];
+            let record = self.write(CONNECT, &[hash.as_slice(), &[(part + 1 == count) as u8], piece].concat())?;
+            if part == 0 {
+                self.entries[at].spent = record;
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes the last block from the best chain, which isn't the first of all.
+    fn disconnect(&mut self) -> Result<(), LogError> {
+        let at = self.tip();
+        let block = self.block(at)?;
+        let (mut bytes, mut number) = (Vec::new(), self.entries[at].spent);
+        loop {
+            let record = self.log.read(number)?;
+            let (head, piece) = record.split_at_checked(34).ok_or_else(|| corrupt("spent coins can't be read"))?;
+            bytes.extend_from_slice(piece);
+            number += 1;
+            if head[33] == 1 {
+                break;
+            }
+        }
+        let mut input = Reader::new(&bytes);
+        let mut read = || {
+            let mut spent = vec![Vec::new()];
+            for tx in &block.txs[1..] {
+                spent.push(tx.inputs.iter().map(|_| Coin::read(&mut input)).collect::<Result<Vec<Coin>, _>>()?);
+            }
+            Ok(spent)
+        };
+        let spent = read().map_err(|_: DecodeError| corrupt("spent coins can't be read"))?;
+        self.coins.undo(&block.txs, spent);
+        self.best.pop();
+        Ok(())
+    }
+
+    /// Checks a child of the tip against the coins and changes them. It gives the coins that each transaction spent. If
+    /// the block breaks a rule, the coins stay as they were.
+    fn connect(&mut self, at: usize, block: &Block) -> Result<Vec<Vec<Coin>>, Reject> {
+        let mut spent = Vec::new();
+        match self.connect_all(at, block, &mut spent) {
+            Ok(()) => Ok(spent),
+            Err(reject) => {
+                self.coins.undo(&block.txs, spent);
+                Err(reject)
+            }
+        }
+    }
+
+    fn connect_all(&mut self, at: usize, block: &Block, all_spent: &mut Vec<Vec<Coin>>) -> Result<(), Reject> {
+        let (height, parent, name) = (self.entries[at].height, self.entries[at].parent, shown(&self.entries[at].hash));
+        let ids: Vec<Hash> = block.txs.iter().map(|tx| tx.txid()).collect();
+        if !may_repeat(&name, height) {
+            let is_there = |txid: Hash, index: usize| self.coins.get(&OutPoint { txid, index: index as u32 }).is_some();
+            if block.txs.iter().zip(&ids).any(|(tx, id)| (0..tx.outputs.len()).any(|index| is_there(*id, index))) {
+                return Err(invalid("bad-txns-BIP30"));
+            }
+        }
+        let rules = self.network.rules(&name, height);
+        let time = self.median_time(parent);
+        let (mut fees, mut sigops) = (0, 0);
+        let mut spendings = Vec::new();
+        for (tx, id) in block.txs.iter().zip(&ids) {
+            let mut spent = Vec::new();
+            if !tx.is_coinbase() {
+                spent = self.coins.spent_by(tx).ok_or_else(|| invalid("bad-txns-inputs-missingorspent"))?;
+                fees += check_inputs(tx, &spent, height).map_err(invalid)?;
+                if fees > MAX_MONEY {
+                    return Err(invalid("bad-txns-accumulated-fee-outofrange"));
+                }
+                let time_before = |height: u32| self.median_time(self.best[height.saturating_sub(1) as usize]);
+                let (last_height, last_time) = sequence_locks_end(tx, &spent, time_before);
+                if height >= self.network.csv && (last_height >= height as i64 || last_time >= time) {
+                    return Err(invalid("bad-txns-nonfinal"));
+                }
+            }
+            let outputs: Vec<TxOut> = spent.iter().map(|coin| coin.output.clone()).collect();
+            sigops += sigop_cost(tx, &outputs, rules);
+            if sigops > MAX_SIGOPS_COST {
+                return Err(invalid("bad-blk-sigops"));
+            }
+            if !tx.is_coinbase() {
+                spendings.push((tx, outputs));
+            }
+            self.coins.apply(tx, *id, height);
+            all_spent.push(spent);
+        }
+        let made = block.txs[0].outputs.iter().map(|output| output.value).sum::<i64>();
+        if made > fees + self.network.subsidy(height) {
+            return Err(invalid("bad-cb-amount"));
+        }
+        let spendings: Vec<Spending> = spendings.iter().filter_map(|(tx, spent)| Spending::new(tx, spent)).collect();
+        let inputs: Vec<(&Spending, usize)> =
+            spendings.iter().flat_map(|spending| (0..spending.spent.len()).map(move |index| (spending, index))).collect();
+        let check = |(spending, index): &(&Spending, usize)| {
+            Input::new(spending, *index).and_then(|mut input| verify(&mut input, rules).err())
+        };
+        match in_parts(&inputs, 16, check).into_iter().flatten().next() {
+            Some(error) => Err(invalid(&format!("block-script-verify-flag-failed ({})", error.text()))),
+            None => Ok(()),
+        }
+    }
+}

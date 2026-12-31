@@ -1,0 +1,132 @@
+//! The rules for a block and its transactions, apart from where they stand in the chain.
+
+use crate::coins::Coin;
+use crate::network::Network;
+use crate::signet::is_solved;
+use crate::work::is_enough;
+use base::block::{Block, Header};
+use base::sha256d;
+use base::tx::Tx;
+use script::{check_transaction, sigop_cost, MAX_BLOCK_WEIGHT, MAX_MONEY};
+
+pub(crate) const MAX_SIGOPS_COST: usize = 80_000;
+/// How many blocks a coin of a coinbase waits, itself included.
+const MATURITY: u32 = 100;
+/// From here on, a lock time is one of the clock and not a height.
+const FIRST_TIME: u32 = 500_000_000;
+
+/// Why a header or block isn't taken, with Core's reason.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Reject {
+    pub reason: String,
+    /// Whether this holds for all blocks with the same id, for ever. It doesn't if the id doesn't cover what is wrong,
+    /// if the block came too early, or if its parent isn't known.
+    pub is_final: bool,
+}
+
+pub(crate) fn invalid(reason: &str) -> Reject {
+    Reject { reason: reason.to_string(), is_final: true }
+}
+
+pub(crate) fn maybe(reason: &str) -> Reject {
+    Reject { reason: reason.to_string(), is_final: false }
+}
+
+pub(crate) fn check_work(header: &Header, network: &Network) -> Result<(), Reject> {
+    if is_enough(&header.hash(), header.bits, &network.limit) { Ok(()) } else { Err(invalid("high-hash")) }
+}
+
+/// What can be told of a block alone.
+pub fn check_block(block: &Block, network: &Network) -> Result<(), Reject> {
+    check_work(&block.header, network)?;
+    if !is_solved(block, network) {
+        return Err(invalid("bad-signet-blksig"));
+    }
+    match block.merkle_root() {
+        (root, _) if root != block.header.merkle_root => return Err(maybe("bad-txnmrklroot")),
+        (_, true) => return Err(maybe("bad-txns-duplicate")),
+        _ => {}
+    }
+    if block.txs.is_empty() || block.stripped_size() * 4 > MAX_BLOCK_WEIGHT {
+        return Err(invalid("bad-blk-length"));
+    }
+    if !block.txs[0].is_coinbase() {
+        return Err(invalid("bad-cb-missing"));
+    }
+    if block.txs[1..].iter().any(|tx| tx.is_coinbase()) {
+        return Err(invalid("bad-cb-multiple"));
+    }
+    for tx in &block.txs {
+        check_transaction(tx).map_err(invalid)?;
+    }
+    if block.txs.iter().map(|tx| sigop_cost(tx, &[], 0)).sum::<usize>() > MAX_SIGOPS_COST {
+        return Err(invalid("bad-blk-sigops"));
+    }
+    Ok(())
+}
+
+/// Which output of the coinbase commits to the witnesses (BIP 141): the last of this form.
+pub(crate) fn commitment(coinbase: &Tx) -> Option<usize> {
+    let is_one = |script: &[u8]| script.len() >= 38 && script[..6] == [0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
+    coinbase.outputs.iter().rposition(|output| is_one(&output.script))
+}
+
+/// `block` has a coinbase. The verdicts aren't final, since the id of a block doesn't cover its witnesses.
+pub(crate) fn check_witnesses(block: &Block, is_active: bool) -> Result<(), Reject> {
+    let coinbase = &block.txs[0];
+    if let (true, Some(at)) = (is_active, commitment(coinbase)) {
+        let [reserved] = coinbase.inputs[0].witness.as_slice() else { return Err(maybe("bad-witness-nonce-size")) };
+        if reserved.len() != 32 {
+            return Err(maybe("bad-witness-nonce-size"));
+        }
+        if sha256d(&[block.witness_root().as_slice(), reserved].concat()) != coinbase.outputs[at].script[6..38] {
+            return Err(maybe("bad-witness-merkle-match"));
+        }
+    } else if block.txs.iter().any(|tx| tx.has_witness()) {
+        return Err(maybe("unexpected-witness"));
+    }
+    Ok(())
+}
+
+/// Whether a transaction may be in a block with this height, where `time` is what lock times are compared with.
+pub fn is_final(tx: &Tx, height: u32, time: i64) -> bool {
+    let now = if tx.lock_time < FIRST_TIME { height as i64 } else { time };
+    tx.lock_time == 0 || (tx.lock_time as i64) < now || tx.inputs.iter().all(|input| input.sequence == u32::MAX)
+}
+
+/// The fee of a transaction that `check_transaction` passed, if these are the coins that it spends, at this height.
+pub fn check_inputs(tx: &Tx, spent: &[Coin], height: u32) -> Result<i64, &'static str> {
+    let mut total = 0;
+    for coin in spent {
+        if coin.is_coinbase && height.saturating_sub(coin.height) < MATURITY {
+            return Err("bad-txns-premature-spend-of-coinbase");
+        }
+        if !(0..=MAX_MONEY).contains(&coin.output.value) || total > MAX_MONEY - coin.output.value {
+            return Err("bad-txns-inputvalues-outofrange");
+        }
+        total += coin.output.value;
+    }
+    let fee = total - tx.outputs.iter().map(|output| output.value).sum::<i64>();
+    if fee < 0 { Err("bad-txns-in-belowout") } else { Ok(fee) }
+}
+
+/// The last height and the last time at which the relative locks of BIP 68 still keep the transaction out, or -1.
+/// `time_before` gives the median time before the block with a height.
+pub fn sequence_locks_end(tx: &Tx, spent: &[Coin], time_before: impl Fn(u32) -> i64) -> (i64, i64) {
+    let (mut height, mut time) = (-1, -1);
+    if tx.version < 2 {
+        return (height, time);
+    }
+    for (input, coin) in tx.inputs.iter().zip(spent) {
+        let count = (input.sequence & 0xffff) as i64;
+        if input.sequence & 1 << 31 != 0 {
+            continue;
+        }
+        if input.sequence & 1 << 22 != 0 {
+            time = time.max(time_before(coin.height) + count * 512 - 1);
+        } else {
+            height = height.max(coin.height as i64 + count - 1);
+        }
+    }
+    (height, time)
+}

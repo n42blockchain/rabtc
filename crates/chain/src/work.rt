@@ -1,0 +1,92 @@
+//! Numbers of 256 bits for targets and work, as big-endian bytes, so that they compare as numbers.
+
+use base::Hash;
+
+/// How many hashes a chain took, on average.
+pub type Work = [u8; 32];
+
+/// The target that a header's bits stand for. `None` if it is negative, zero or too large.
+pub fn target_of(bits: u32) -> Option<[u8; 32]> {
+    let size = (bits >> 24) as usize;
+    let word = if size < 3 { (bits & 0x7f_ffff) >> (8 * (3 - size)) } else { bits & 0x7f_ffff };
+    if word == 0 || bits & 0x80_0000 != 0 {
+        return None;
+    }
+    let mut target = [0u8; 32];
+    for (at, byte) in word.to_le_bytes().into_iter().enumerate() {
+        if byte != 0 {
+            *target.get_mut(31usize.checked_sub(size.max(3) - 3 + at)?)? = byte;
+        }
+    }
+    Some(target)
+}
+
+/// The bits for this target, which lose all but its first digits.
+pub fn bits_of(target: &[u8; 32]) -> u32 {
+    let zeros = target.iter().take_while(|byte| **byte == 0).count();
+    let digit = |at: usize| target.get(zeros + at).map_or(0, |byte| *byte as u32);
+    let (word, size) = (digit(0) << 16 | digit(1) << 8 | digit(2), 32 - zeros as u32);
+    // The highest bit would be a sign.
+    if word & 0x80_0000 != 0 { word >> 8 | (size + 1) << 24 } else { word | size << 24 }
+}
+
+/// The target times `times` and divided by `by`, which are below 2^24 and not 0. As in Core, what a product has beyond
+/// 256 bits is lost, but the limits of the networks allow none.
+pub(crate) fn scale(target: &[u8; 32], times: u32, by: u32) -> [u8; 32] {
+    let (mut scaled, mut carry, mut rest) = (*target, 0u32, 0u64);
+    for byte in scaled.iter_mut().rev() {
+        let product = *byte as u64 * times as u64 + carry as u64;
+        *byte = product as u8;
+        carry = (product >> 8) as u32;
+    }
+    for byte in &mut scaled {
+        rest = rest << 8 | *byte as u64;
+        *byte = (rest / by as u64) as u8;
+        rest %= by as u64;
+    }
+    scaled
+}
+
+/// The sum without what is beyond 256 bits.
+pub(crate) fn add(a: &Work, b: &Work) -> Work {
+    let (mut sum, mut carry) = (*a, 0u32);
+    for (byte, other) in sum.iter_mut().zip(b).rev() {
+        carry += *byte as u32 + *other as u32;
+        *byte = carry as u8;
+        carry >>= 8;
+    }
+    sum
+}
+
+fn complement(number: &Work) -> Work {
+    number.map(|byte| !byte)
+}
+
+/// 2^256 / (target + 1), for a target below 2^255.
+pub(crate) fn work_of(target: &[u8; 32]) -> Work {
+    const ONE: Work = {
+        let mut one = [0; 32];
+        one[31] = 1;
+        one
+    };
+    let divisor = add(target, &ONE);
+    // As 2^256 doesn't fit, it is (2^256 - 1 - target) / (target + 1) + 1.
+    let (dividend, minus_divisor) = (complement(target), add(&complement(&divisor), &ONE));
+    let (mut quotient, mut rest) = ([0u8; 32], [0u8; 32]);
+    for at in 0..256 {
+        rest = add(&rest, &rest);
+        rest[31] |= dividend[at / 8] >> (7 - at % 8) & 1;
+        if rest >= divisor {
+            rest = add(&rest, &minus_divisor);
+            quotient[at / 8] |= 0x80 >> (at % 8);
+        }
+    }
+    add(&quotient, &ONE)
+}
+
+/// Whether the hash of a header meets the target of its bits, which may not be easier than the network allows.
+pub(crate) fn is_enough(hash: &Hash, bits: u32, limit: &[u8; 32]) -> bool {
+    let mut number = *hash;
+    number.reverse();
+    target_of(bits).is_some_and(|target| target <= *limit && number <= target)
+}

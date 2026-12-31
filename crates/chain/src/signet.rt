@@ -1,0 +1,72 @@
+//! The solution of a signet's block (BIP 325): a virtual transaction that spends the network's challenge.
+
+use crate::check::commitment;
+use crate::network::Network;
+use base::block::{merkle_root, Block};
+use base::codec::{read_bytes, read_list};
+use base::tx::{OutPoint, Tx, TxIn, TxOut, NOWHERE};
+use base::unhex;
+use prim::{Reader, Writer};
+use script::{flags, next_op, push, verify, Input, Spending, OP_RETURN};
+
+const MARK: [u8; 4] = [0xec, 0xc7, 0xda, 0xa2];
+const RULES: u32 = flags::P2SH | flags::WITNESS | flags::DERSIG | flags::NULLDUMMY;
+
+/// Also if the network needs no solutions.
+pub(crate) fn is_solved(block: &Block, network: &Network) -> bool {
+    let Some(challenge) = network.challenge.and_then(unhex) else { return true };
+    if block.header.previous == [0; 32] && *block == network.genesis() {
+        return true;
+    }
+    let check = || {
+        let mut coinbase = block.txs.first()?.clone();
+        let at = commitment(&coinbase)?;
+        let (script, solution) = without_solution(&coinbase.outputs[at].script);
+        coinbase.outputs[at].script = script;
+        let mut ids = vec![coinbase.txid()];
+        ids.extend(block.txs[1..].iter().map(|tx| tx.txid()));
+
+        let mut signed = Writer::new();
+        signed.u32(block.header.version as u32);
+        signed.fixed(&block.header.previous);
+        signed.fixed(&merkle_root(ids).0);
+        signed.u32(block.header.time);
+        let mut data = vec![0];
+        push(&mut data, &signed.finish());
+        let spent = one(NOWHERE, data, Vec::new(), challenge);
+
+        let (mut script, mut witness) = (Vec::new(), Vec::new());
+        // Without one, a challenge that anybody meets is still met.
+        if let Some(solution) = solution {
+            let mut input = Reader::new(&solution);
+            script = read_bytes(&mut input).ok()?;
+            witness = read_list(&mut input, read_bytes).ok()?;
+            input.finish().ok()?;
+        }
+        let solving = one(OutPoint { txid: spent.txid(), index: 0 }, script, witness, vec![OP_RETURN]);
+        let spending = Spending::new(&solving, &spent.outputs)?;
+        verify(&mut Input::new(&spending, 0)?, RULES).ok()
+    };
+    check().is_some()
+}
+
+fn one(from: OutPoint, script: Vec<u8>, witness: Vec<Vec<u8>>, output: Vec<u8>) -> Tx {
+    let inputs = vec![TxIn { from, script, sequence: 0, witness }];
+    Tx { version: 0, inputs, outputs: vec![TxOut { value: 0, script: output }], lock_time: 0 }
+}
+
+/// The script without what follows the first mark, and that. As in Core, a script with one is written anew.
+fn without_solution(script: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
+    let (mut rest, mut kept, mut solution) = (script, Vec::new(), None);
+    while let Some((op, data)) = next_op(&mut rest) {
+        match data.strip_prefix(&MARK) {
+            Some(found) if solution.is_none() && !found.is_empty() => {
+                solution = Some(found.to_vec());
+                push(&mut kept, &MARK);
+            }
+            _ if data.is_empty() => kept.push(op),
+            _ => push(&mut kept, data),
+        }
+    }
+    if solution.is_some() { (kept, solution) } else { (script.to_vec(), None) }
+}

@@ -2,5 +2,7 @@
 prim lib
 crypto lib
 secp lib crypto
+store lib prim crypto
 base lib prim crypto secp
 script lib prim crypto secp base
+chain lib prim crypto secp store base script

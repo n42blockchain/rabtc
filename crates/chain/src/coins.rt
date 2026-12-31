@@ -1,0 +1,99 @@
+//! The coins: all outputs that nobody has spent.
+
+use base::tx::{OutPoint, Tx, TxOut};
+use base::Hash;
+use prim::{DecodeError, Reader, Writer};
+use script::{MAX_SCRIPT, OP_RETURN};
+use std::collections::HashMap;
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Coin {
+    pub output: TxOut,
+    /// Of the block that made it.
+    pub height: u32,
+    pub is_coinbase: bool,
+}
+
+impl Coin {
+    pub(crate) fn write(&self, out: &mut Writer) {
+        out.u32(self.height);
+        out.bool(self.is_coinbase);
+        self.output.write(out);
+    }
+
+    pub(crate) fn read(input: &mut Reader) -> Result<Coin, DecodeError> {
+        Ok(Coin { height: input.u32()?, is_coinbase: input.bool()?, output: TxOut::read(input)? })
+    }
+}
+
+#[derive(Default)]
+pub struct Coins(HashMap<OutPoint, Coin>);
+
+/// No script can spend such an output, so it never becomes a coin.
+fn is_unspendable(script: &[u8]) -> bool {
+    script.first() == Some(&OP_RETURN) || script.len() > MAX_SCRIPT
+}
+
+impl Coins {
+    pub fn get(&self, from: &OutPoint) -> Option<&Coin> {
+        self.0.get(from)
+    }
+
+    /// In no order.
+    pub fn iter(&self) -> impl Iterator<Item = (&OutPoint, &Coin)> {
+        self.0.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The coins that the transaction spends, in the order of its inputs. `None` if one is missing.
+    pub fn spent_by(&self, tx: &Tx) -> Option<Vec<Coin>> {
+        tx.inputs.iter().map(|input| self.get(&input.from).cloned()).collect()
+    }
+
+    /// Takes away the coins that the transaction spends, and adds its outputs.
+    pub(crate) fn apply(&mut self, tx: &Tx, txid: Hash, height: u32) {
+        let is_coinbase = tx.is_coinbase();
+        for input in &tx.inputs {
+            self.0.remove(&input.from);
+        }
+        for (index, output) in tx.outputs.iter().enumerate() {
+            if !is_unspendable(&output.script) {
+                let coin = Coin { output: output.clone(), height, is_coinbase };
+                self.0.insert(OutPoint { txid, index: index as u32 }, coin);
+            }
+        }
+    }
+
+    /// Takes back `apply` for the first transactions of a block, of which `spent` has the coins of each.
+    pub(crate) fn undo(&mut self, txs: &[Tx], spent: Vec<Vec<Coin>>) {
+        for (tx, spent) in txs.iter().zip(spent).rev() {
+            let txid = tx.txid();
+            for index in 0..tx.outputs.len() {
+                self.0.remove(&OutPoint { txid, index: index as u32 });
+            }
+            for (input, coin) in tx.inputs.iter().zip(spent) {
+                self.0.insert(input.from, coin);
+            }
+        }
+    }
+
+    pub(crate) fn write(&self, out: &mut Writer) {
+        out.u64(self.0.len() as u64);
+        for (from, coin) in &self.0 {
+            from.write(out);
+            coin.write(out);
+        }
+    }
+
+    pub(crate) fn read(input: &mut Reader) -> Result<Coins, DecodeError> {
+        let mut coins = HashMap::new();
+        for _ in 0..input.u64()? {
+            let from = OutPoint { txid: input.array()?, index: input.u32()? };
+            coins.insert(from, Coin::read(input)?);
+        }
+        Ok(Coins(coins))
+    }
+}

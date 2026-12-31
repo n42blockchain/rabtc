@@ -1,0 +1,384 @@
+//! The vectors are in testdata/, whose README says where each file is from. Tests run in the folder above it.
+
+use crate::check::{check_witnesses, commitment};
+use crate::signet::is_solved;
+use crate::work::{is_enough, work_of};
+use crate::*;
+use base::block::{Block, Header};
+use base::tx::{OutPoint, Tx, TxIn, TxOut, NOWHERE};
+use base::{hex, sha256d, shown, unhex};
+use script::{push_number, MAX_BLOCK_WEIGHT};
+use store::disk::{Disk, Folder};
+use store::faulty::FaultyDisk;
+use store::log::LogError;
+
+/// When Core ran `feature_block.py`.
+const DUMPED: i64 = 1_798_695_575;
+const COIN: i64 = 100_000_000;
+
+fn read(name: &str) -> Vec<u8> {
+    std::fs::read(format!("testdata/{name}")).unwrap()
+}
+
+fn number(hash: &str) -> [u8; 32] {
+    unhex(hash).unwrap().try_into().unwrap()
+}
+
+fn open(network: Network) -> Chain<FaultyDisk> {
+    Chain::open(FaultyDisk::new(1), network, 1 << 30).unwrap()
+}
+
+fn reason<T: std::fmt::Debug>(result: Result<T, Fail>) -> String {
+    match result {
+        Err(Fail::Rejected(reject)) => reject.reason,
+        other => format!("{other:?}"),
+    }
+}
+
+/// The blocks of `feature_block.py`: bytes, the tip after it, and Core's reason.
+fn recorded() -> Vec<(Vec<u8>, String, String)> {
+    let (packed, mut all, mut at) = (read("feature_block.bin"), Vec::new(), 0);
+    let word = |at: usize| u32::from_le_bytes(packed[at..at + 4].try_into().unwrap()) as usize;
+    while at < packed.len() {
+        let (length, distance) = (word(at), word(at + 4));
+        at += 8;
+        if distance == 0 {
+            all.extend_from_slice(&packed[at..at + length]);
+            at += length;
+        }
+        for _ in 0..if distance == 0 { 0 } else { length } {
+            all.push(all[all.len() - distance]);
+        }
+    }
+    let (mut blocks, mut rest) = (Vec::new(), all.as_slice());
+    for line in String::from_utf8(read("feature_block.txt")).unwrap().lines() {
+        let words: Vec<&str> = line.splitn(3, ' ').collect();
+        let (block, later) = rest.split_at(words[0].parse().unwrap());
+        rest = later;
+        blocks.push((block.to_vec(), words[1].to_string(), words[2].to_string()));
+    }
+    assert!(rest.is_empty());
+    blocks
+}
+
+fn recorded_network() -> Network {
+    Network { bip34: 2, ..REGTEST }
+}
+
+/// All coins in order, so that two sets can be compared.
+fn coins<D: Disk>(chain: &Chain<D>) -> [u8; 32] {
+    let mut all: Vec<Vec<u8>> = chain.coins().iter().map(|(from, coin)| format!("{from:?} {coin:?}").into_bytes()).collect();
+    all.sort();
+    sha256d(&all.concat())
+}
+
+fn state<D: Disk>(chain: &Chain<D>) -> (String, [u8; 32]) {
+    (shown(&chain.entry(chain.tip()).hash), coins(chain))
+}
+
+#[test]
+fn compact_targets() {
+    // From Core's arith_uint256_tests.
+    for bits in [0, 0x0012_3456, 0x0100_3456, 0x0200_0056, 0x0300_0000, 0x0400_0000, 0x0092_3456, 0x0180_3456] {
+        assert_eq!(target_of(bits), None, "{bits:x}");
+    }
+    for bits in [0x0280_0056, 0x0380_0000, 0x0480_0000, 0x01fe_dcba, 0x0492_3456, 0xff12_3456, 0x2300_0100, 0x2200_ffff + 0x1_0000] {
+        assert_eq!(target_of(bits), None, "{bits:x}");
+    }
+    for (bits, end, again) in [
+        (0x0112_3456, "12", 0x0112_0000),
+        (0x0212_3456, "1234", 0x0212_3400),
+        (0x0312_3456, "123456", 0x0312_3456),
+        (0x0412_3456, "12345600", 0x0412_3456),
+        (0x0500_9234, "92340000", 0x0500_9234),
+        (0x2012_3456, "1234560000000000000000000000000000000000000000000000000000000000", 0x2012_3456),
+    ] {
+        let target = target_of(bits).unwrap();
+        assert_eq!(hex(&target), format!("{end:0>64}"));
+        assert_eq!(bits_of(&target), again);
+    }
+    // The largest ones that fit, where the digits stand in the last places.
+    assert_eq!(target_of(0x2100_ffff).map(|target| target[..3].to_vec()), Some(vec![0xff, 0xff, 0]));
+    assert_eq!(target_of(0x2200_00ff).map(|target| target[..2].to_vec()), Some(vec![0xff, 0]));
+    assert_eq!(target_of(0x2101_0000), None);
+}
+
+#[test]
+fn work_and_limits() {
+    let shown_work = |bits| hex(&work_of(&target_of(bits).unwrap())).trim_start_matches('0').to_string();
+    assert_eq!(shown_work(0x1d00_ffff), "100010001");
+    assert_eq!(shown_work(0x207f_ffff), "2");
+    assert_eq!(shown_work(0x0101_0000), format!("8{}", "0".repeat(63)));
+    // A hash may be as high as the target, and the target as high as the limit.
+    let mut hash = target_of(0x1d00_ffff).unwrap();
+    hash.reverse();
+    assert!(is_enough(&hash, 0x1d00_ffff, &MAIN.limit));
+    assert!(!is_enough(&hash, 0x1d00_fffe, &MAIN.limit));
+    hash[0] = 1;
+    assert!(!is_enough(&hash, 0x1d00_ffff, &MAIN.limit));
+    assert!(!is_enough(&[0; 32], 0x1d01_0000, &MAIN.limit));
+    assert!(!is_enough(&[0; 32], 0, &MAIN.limit));
+}
+
+#[test]
+fn changes_of_difficulty() {
+    // From Core's pow_tests: bits, the times of the first and the last block, and the bits after them.
+    for (bits, first, last, next) in [
+        (0x1d00_ffff, 1_261_130_161, 1_262_152_739, 0x1d00_d86a),
+        (0x1d00_ffff, 1_231_006_505, 1_233_061_996, 0x1d00_ffff),
+        (0x1c05_a3f4, 1_279_008_237, 1_279_297_671, 0x1c01_68fd),
+        (0x1c38_7f6f, 1_263_163_443, 1_269_211_443i64, 0x1d00_e1fd),
+    ] {
+        assert_eq!(MAIN.retarget(bits, last - first), next);
+    }
+    assert_eq!(MAIN.retarget(0x1c05_a3f4, -5), 0x1c01_68fd);
+}
+
+#[test]
+fn first_blocks_and_subsidies() {
+    for (network, hash) in [
+        (MAIN, "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"),
+        (TESTNET4, "00000000da84f2bafbbc53dee25a72ae507ff4914b867c565be350b0da8bf043"),
+        (SIGNET, "00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6"),
+        (REGTEST, "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206"),
+    ] {
+        let genesis = network.genesis();
+        assert_eq!(shown(&genesis.header.hash()), hash);
+        assert_eq!(check_block(&genesis, &network), Ok(()));
+    }
+    let values = [(0, 50 * COIN), (209_999, 50 * COIN), (210_000, 25 * COIN), (6_929_999, 1), (6_930_000, 0), (u32::MAX, 0)];
+    for (height, value) in values {
+        assert_eq!(MAIN.subsidy(height), value);
+    }
+    // From Core's validation_tests.
+    let total: i64 = (0..14_000_000).step_by(1000).map(|height| MAIN.subsidy(height) * 1000).sum();
+    assert_eq!(total, 2_099_999_997_690_000);
+}
+
+#[test]
+fn flags_by_height() {
+    use script::flags::*;
+    let first = P2SH | WITNESS | TAPROOT;
+    let all = first | DERSIG | CHECKLOCKTIMEVERIFY | CHECKSEQUENCEVERIFY | NULLDUMMY;
+    for (height, rules) in [
+        (363_724, first),
+        (363_725, first | DERSIG),
+        (388_381, first | DERSIG | CHECKLOCKTIMEVERIFY),
+        (419_328, all & !NULLDUMMY),
+        (481_823, all & !NULLDUMMY),
+        (481_824, all),
+    ] {
+        assert_eq!(MAIN.rules("", height), rules);
+    }
+    assert_eq!(MAIN.rules("00000000000002dc756eebf4f49723ed8d30cc28a5f108eb94b1ba88ac4f9c22", 170_060), 0);
+    let later = "0000000000000000000f14c35b2d841e986ab5441de8c585d5ffe55ea1e395ad";
+    assert_eq!(MAIN.rules(later, 692_261), all & !TAPROOT);
+}
+
+/// Real headers over two changes of the difficulty.
+fn takes_headers(network: Network, name: &str) {
+    let bytes = read(name);
+    let headers: Vec<Header> = bytes.chunks(80).map(|bytes| Header::read(&mut prim::Reader::new(bytes)).unwrap()).collect();
+    assert!(headers.len() > 2 * 2016);
+    let now = headers.iter().map(|header| header.time as i64).max().unwrap();
+    let mut chain = open(network);
+    let numbers = chain.accept_headers(&headers, now).unwrap();
+    assert_eq!(numbers, (0..headers.len()).collect::<Vec<usize>>());
+    assert_eq!(chain.accept_headers(&headers[5..9], now), Ok(vec![5, 6, 7, 8]));
+    for at in 1..headers.len() {
+        assert_eq!(chain.next_bits(at - 1, headers[at].time), headers[at].bits, "{at}");
+    }
+    assert!(headers.iter().any(|header| header.bits != headers[0].bits));
+    // Only the headers are here, so the chain hasn't moved.
+    assert_eq!(chain.tip(), 0);
+    let changed = Header { nonce: headers[7].nonce ^ 1, ..headers[7] };
+    assert_eq!(reason(chain.accept_headers(&[changed], now)), "high-hash");
+    let mut chain = open(network);
+    assert_eq!(reason(chain.accept_headers(&headers[2..3], now)), "prev-blk-not-found");
+}
+
+#[test]
+fn headers_of_testnet4() {
+    takes_headers(TESTNET4, "testnet4.headers");
+}
+
+#[test]
+fn headers_of_signet() {
+    takes_headers(SIGNET, "signet.headers");
+}
+
+#[test]
+fn solutions_of_signet() {
+    let (first, large) = (read("signet-1.block"), read("signet-250000.block"));
+    let (first, large) = (Block::decode(&first).unwrap(), Block::decode(&large).unwrap());
+    assert!(large.txs.len() > 1);
+    assert_eq!(check_witnesses(&large, true), Ok(()));
+    let mut chain = open(SIGNET);
+    assert_eq!(chain.accept_block(&first, true, first.header.time as i64), Ok(true));
+    assert_eq!(chain.best().len(), 2);
+    for block in [&first, &large] {
+        assert_eq!(check_block(block, &SIGNET), Ok(()));
+        let solved = |block: &Block| is_solved(block, &SIGNET);
+        assert!(solved(block));
+        // The signature covers the version, the previous block, the time and the transactions, but not the nonce.
+        let mut changed = block.clone();
+        changed.header.nonce ^= 1;
+        assert!(solved(&changed));
+        changed.header.time += 1;
+        assert!(!solved(&changed));
+        let mut changed = block.clone();
+        changed.txs[0].outputs[0].value -= 1;
+        assert!(!solved(&changed));
+        let mut changed = block.clone();
+        let at = commitment(&changed.txs[0]).unwrap();
+        let last = changed.txs[0].outputs[at].script.len() - 10;
+        changed.txs[0].outputs[at].script[last] ^= 1;
+        assert!(!solved(&changed));
+        changed.txs[0].outputs.remove(at);
+        assert!(!solved(&changed));
+        changed.txs.clear();
+        assert!(!solved(&changed));
+    }
+}
+
+/// Gives a recorded block to the chain, with its header first as Core's test does, and compares the verdict with Core's.
+fn replay<D: Disk>(chain: &mut Chain<D>, recorded: &(Vec<u8>, String, String), now: i64) {
+    let (bytes, tip, expected) = recorded;
+    let before = state(chain);
+    let verdict = match Block::decode(bytes) {
+        Ok(block) => {
+            let _ = chain.accept_headers(&[block.header], now);
+            match chain.accept_block(&block, true, now) {
+                Ok(_) => "ok".to_string(),
+                failed => reason(failed),
+            }
+        }
+        Err(_) => "unreadable".to_string(),
+    };
+    if tip != "-" {
+        assert_eq!(state(chain).0, *tip, "{verdict}");
+    }
+    // Core's test gives no reason for blocks that are good but not better, and for those that follow a bad one.
+    if !["-", "other"].contains(&expected.as_str()) {
+        assert_eq!(verdict, *expected);
+    }
+    if state(chain).0 == before.0 {
+        assert!(state(chain) == before, "other coins at the same tip");
+    }
+}
+
+/// Two blocks that Core's test sent with a later clock, and made invalid by hand afterwards.
+const LATER: std::ops::Range<usize> = 185..187;
+
+#[test]
+fn verdicts_of_feature_block() {
+    let disk = FaultyDisk::new(1);
+    let mut chain = Chain::open(disk.clone(), recorded_network(), 1 << 20).unwrap();
+    for (row, block) in recorded().iter().enumerate() {
+        if !LATER.contains(&row) {
+            replay(&mut chain, block, DUMPED);
+        }
+    }
+    let last = state(&chain);
+    drop(chain);
+    let chain = Chain::open(disk, recorded_network(), 1 << 20).unwrap();
+    assert!(state(&chain) == last);
+}
+
+#[test]
+fn a_block_from_the_future_can_come_again() {
+    let mut chain = open(recorded_network());
+    for (row, block) in recorded()[..LATER.end].iter().enumerate() {
+        replay(&mut chain, block, if LATER.contains(&row) { DUMPED + 2 * 60 * 60 } else { DUMPED });
+    }
+}
+
+/// Lets each operation on the disk be the last before a crash. What comes back is the state before or after the block
+/// that was on its way, and from there the chain goes on as if nothing had happened.
+fn crashes(part: u64, restart: fn(&FaultyDisk)) {
+    // Up to the first spends, reorgs and refusals.
+    let blocks = &recorded()[..154];
+    let first = 98;
+    let open = |disk: &FaultyDisk| Chain::open(disk.clone(), recorded_network(), 1 << 13);
+    let mut states = Vec::new();
+    let disk = FaultyDisk::new(part);
+    let mut chain = open(&disk).unwrap();
+    let mut start = 0;
+    for (row, (bytes, ..)) in blocks.iter().enumerate() {
+        if row == first {
+            start = disk.operations();
+        }
+        let _ = Block::decode(bytes).map(|block| chain.accept_block(&block, true, DUMPED));
+        states.push(state(&chain));
+    }
+    let end = disk.operations();
+    assert!(end > start + 100);
+    drop(chain);
+    for crash in (start + part..end).step_by(4) {
+        let disk = FaultyDisk::new(crash);
+        let mut chain = open(&disk).unwrap();
+        let mut row = 0;
+        let mut has_crashed = false;
+        while row < blocks.len() {
+            if row == first && !has_crashed {
+                disk.crash_after(crash.saturating_sub(disk.operations()));
+            }
+            let result = Block::decode(&blocks[row].0).map(|block| chain.accept_block(&block, true, DUMPED));
+            if disk.has_crashed() {
+                assert!(!has_crashed);
+                has_crashed = true;
+                assert!(matches!(result, Ok(Err(Fail::Disk(_)))), "{result:?}");
+                drop(chain);
+                restart(&disk);
+                chain = open(&disk).unwrap();
+                let now = state(&chain);
+                assert!(now == states[row] || now == states[row - 1], "crash {crash} at row {row}: {}", now.0);
+                // The peer sends it again.
+                continue;
+            }
+            assert!(state(&chain) == states[row], "crash {crash}, row {row}: {result:?}");
+            row += 1;
+        }
+        assert!(has_crashed, "crash {crash}");
+    }
+}
+
+#[test]
+fn killed_anywhere_0() {
+    crashes(0, FaultyDisk::restart_after_kill);
+}
+
+#[test]
+fn killed_anywhere_1() {
+    crashes(1, FaultyDisk::restart_after_kill);
+}
+
+#[test]
+fn killed_anywhere_2() {
+    crashes(2, FaultyDisk::restart_after_kill);
+}
+
+#[test]
+fn killed_anywhere_3() {
+    crashes(3, FaultyDisk::restart_after_kill);
+}
+
+#[test]
+fn power_lost_anywhere_0() {
+    crashes(0, FaultyDisk::restart_after_power_loss);
+}
+
+#[test]
+fn power_lost_anywhere_1() {
+    crashes(1, FaultyDisk::restart_after_power_loss);
+}
+
+#[test]
+fn power_lost_anywhere_2() {
+    crashes(2, FaultyDisk::restart_after_power_loss);
+}
+
+#[test]
+fn power_lost_anywhere_3() {
+    crashes(3, FaultyDisk::restart_after_power_loss);
+}
