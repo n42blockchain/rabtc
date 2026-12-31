@@ -7,12 +7,12 @@
 //! the folder may ask it questions.
 
 use base::tx::Tx;
-use base::{hex, unhex, Hash};
+use base::{hex, random, unhex, Hash};
 use chain::{Chain, Network, MAIN, REGTEST, SIGNET, TESTNET4};
 use peer::net::{self, Event};
 use peer::Peers;
 use rpc::{answer, call, http, Trouble};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::mpsc::{channel, Sender};
@@ -80,12 +80,6 @@ fn settings(arguments: impl Iterator<Item = String>) -> Result<Settings, String>
     // In Core it is the one below for each network.
     let rpc_port = rpc_port.unwrap_or(network.port - 1);
     Ok(Settings { folder, network, port: port.unwrap_or(network.port), rpc_port, prune, has_index, targets })
-}
-
-fn random() -> std::io::Result<[u8; 32]> {
-    let mut bytes = [0; 32];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(bytes)
 }
 
 fn listen(port: u16) -> Result<TcpListener, String> {

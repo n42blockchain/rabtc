@@ -1,9 +1,10 @@
 //! The vectors are in testdata/, whose README says where each file is from. Tests run in the folder above it.
 
 use crate::code::{without, OP_CODESEPARATOR};
+use crate::known::{Kind, Known};
 use crate::run::{is_strict_der, is_true};
 use crate::{check_transaction, count_sigops, flags, opcode_name, push, push_number, sigop_cost, verify};
-use crate::{Error, Input, Spending, MAX_MONEY};
+use crate::{Error, Input, Leaf, Spending, MAX_MONEY};
 use base::codec::write_bytes;
 use base::json::{parse, Json};
 use base::key::tweak;
@@ -306,6 +307,10 @@ fn spending_by_key_of_bip341() {
             let witness = member(input, &["expected", "witness"]).list().unwrap();
             tx.inputs[index].witness = witness.iter().map(|item| unhex(text(item)).unwrap()).collect();
             assert_eq!(run(&tx, &spent, index, ALL), Ok(()));
+            // The same signature for another transaction.
+            tx.lock_time ^= 1;
+            assert_eq!(run(&tx, &spent, index, ALL), Err(Error::SchnorrSig));
+            tx.lock_time ^= 1;
             tx.inputs[index].witness[0][5] ^= 1;
             assert_eq!(run(&tx, &spent, index, ALL), Err(Error::SchnorrSig));
             tx.inputs[index].witness[0].push(0);
@@ -381,6 +386,85 @@ fn edges_of_forms() {
         let found = spend(input, output, vec![vec![1]], ALL);
         assert_eq!(found, Err(Error::DiscourageUpgradableWitnessProgram));
     }
+}
+
+/// All of Core's vectors again, when the good signatures of the first time are known.
+#[test]
+fn known_signatures_change_no_verdict() {
+    for _ in 0..2 {
+        [script_tests, tx_valid, tx_invalid, spending_by_key_of_bip341, spends_of_a_core_node].iter().for_each(|test| test());
+    }
+}
+
+/// The script takes the key from the witness, so nothing else tells that it is another one.
+#[test]
+fn a_signature_is_known_for_its_key_only() {
+    let keys = ["79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798", "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"];
+    let [one, two]: [[u8; 32]; 2] = keys.map(|key| unhex(key).unwrap().try_into().unwrap());
+    let source = script("CHECKSIG");
+    let leaf = tagged("TapLeaf", &[&[0xc0], &sized(&source)]);
+    let (key, is_odd) = tweak(&one, Some(&leaf)).unwrap();
+    let spent = [TxOut { value: 1, script: [&[0x51, 0x20], key.as_slice()].concat() }];
+    let from = OutPoint { txid: [1; 32], index: 0 };
+    let mut tx = Tx { version: 2, inputs: vec![TxIn { from, script: Vec::new(), sequence: 0, witness: Vec::new() }], outputs: spent.to_vec(), lock_time: 0 };
+    let hash = Input::new(&Spending::new(&tx, &spent).unwrap(), 0).unwrap().taproot_hash(0, None, Some(&Leaf { hash: leaf, separator: u32::MAX })).unwrap();
+    // With 1 for the secret key and for the nonce, s is one more than the challenge.
+    let mut s = tagged("BIP0340/challenge", &[&one, &one, &hash]);
+    assert!(s[0] < 255 && s[31] < 255);
+    s[31] += 1;
+    for (key, expected) in [(one, Ok(())), (two, Err(Error::SchnorrSig)), (one, Ok(()))] {
+        let control = [&[0xc0 | is_odd as u8], one.as_slice()].concat();
+        tx.inputs[0].witness = vec![[one, s].concat(), key.to_vec(), source.clone(), control];
+        assert_eq!(run(&tx, &spent, 0, ALL), expected);
+    }
+}
+
+#[test]
+fn only_the_same_good_signature_is_known() {
+    let known = Known::new([7; 32]);
+    let ask = |known: &Known, kind: Kind, hash: u8, key: &[u8], signature: &[u8], is_good: bool| {
+        let mut was_asked = false;
+        let mut check = || {
+            was_asked = true;
+            is_good
+        };
+        let found = known.is_good(kind, &[hash; 32], key, signature, &mut check);
+        assert!(found == is_good || !was_asked);
+        (found, was_asked)
+    };
+    let (key, signature) = ([2u8, 3, 4], [5u8, 6, 7]);
+    // A bad one is checked each time, a good one once.
+    for _ in 0..2 {
+        assert_eq!(ask(&known, Kind::Ecdsa, 1, &key, &signature, false), (false, true));
+    }
+    assert_eq!(ask(&known, Kind::Ecdsa, 1, &key, &signature, true), (true, true));
+    assert_eq!(ask(&known, Kind::Ecdsa, 1, &key, &signature, false), (true, false));
+    // Whatever else is different, it is another one, also if the bytes of both are the same in a row.
+    assert_eq!(ask(&known, Kind::Schnorr, 1, &key, &signature, false), (false, true));
+    assert_eq!(ask(&known, Kind::Ecdsa, 2, &key, &signature, false), (false, true));
+    for (key, signature) in [
+        ([2u8, 3, 5].as_slice(), [5u8, 6, 7].as_slice()),
+        (&[2, 3, 4], &[5, 6, 8]),
+        (&[2, 3, 4], &[5, 6]),
+        (&[2, 3], &[4, 5, 6, 7]),
+        (&[2, 3, 4, 5], &[6, 7]),
+    ] {
+        assert_eq!(ask(&known, Kind::Ecdsa, 1, key, signature, false), (false, true));
+    }
+    // Another start has another salt, so other places. Of a few thousand, all are still known.
+    let others = Known::new([8; 32]);
+    for number in 0..5000u32 {
+        assert_eq!(ask(&known, Kind::Ecdsa, 3, &key, &number.to_le_bytes(), true), (true, true));
+        others.is_good(Kind::Ecdsa, &[3; 32], &key, &number.to_le_bytes(), || true);
+    }
+    assert!((0..5000u32).all(|number| ask(&known, Kind::Ecdsa, 3, &key, &number.to_le_bytes(), true) == (true, false)));
+    assert!(known.names().is_disjoint(&others.names()) && known.names().len() == 5001);
+    // With many more than there are places, it stays as large, and the latest are known.
+    let count = 1u32 << 20;
+    (0..count).for_each(|number| assert!(known.is_good(Kind::Ecdsa, &[4; 32], &key, &number.to_le_bytes(), || true)));
+    let still = (count - 100_000..count).filter(|number| ask(&known, Kind::Ecdsa, 4, &key, &number.to_le_bytes(), false).0).count();
+    assert!(still > 85_000, "{still}");
+    assert!((500_000..=1 << 19).contains(&known.names().len()), "{}", known.names().len());
 }
 
 /// Two of Core's cases in `script_tests.json`, changed.

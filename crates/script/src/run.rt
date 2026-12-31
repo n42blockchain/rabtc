@@ -1,6 +1,7 @@
 //! The machine that runs a script.
 
 use crate::code::*;
+use crate::known::{is_good, Kind};
 use crate::{flags, Error, Input, Leaf};
 use base::key::{has_low_s, verify_ecdsa, verify_schnorr};
 use base::{hash160, sha256d, Hash};
@@ -455,7 +456,7 @@ impl<'a, 'b> Machine<'a, 'b> {
         }
         let Some((kind, bytes)) = last else { return Ok(false) };
         let hash = self.input.ecdsa_hash(code, *kind as u32, is_v0);
-        Ok(verify_ecdsa(key, &hash, bytes))
+        Ok(is_good(Kind::Ecdsa, &hash, key, bytes, || verify_ecdsa(key, &hash, bytes)))
     }
 
     /// `key` has 32 bytes.
@@ -470,8 +471,9 @@ impl<'a, 'b> Machine<'a, 'b> {
         let leaf = leaf.map(|hash| Leaf { hash, separator: self.separator });
         let hash =
             self.input.taproot_hash(kind, annex.as_ref(), leaf.as_ref()).ok_or(Error::SchnorrSigHashtype)?;
-        let (Ok(key), Ok(bytes)) = (key.try_into(), bytes.try_into()) else { return Err(Error::SchnorrSig) };
-        if verify_schnorr(key, &hash, bytes) { Ok(()) } else { Err(Error::SchnorrSig) }
+        let (Ok(key), Ok(bytes)) = (<&[u8; 32]>::try_from(key), <&[u8; 64]>::try_from(bytes)) else { return Err(Error::SchnorrSig) };
+        let is_good = is_good(Kind::Schnorr, &hash, key, bytes, || verify_schnorr(key, &hash, bytes));
+        if is_good { Ok(()) } else { Err(Error::SchnorrSig) }
     }
 
     /// BIP 65.

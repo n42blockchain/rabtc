@@ -1,0 +1,66 @@
+//! Signatures that were good once, so that a block doesn't check again what the pool did.
+
+use base::{random, Hash};
+use crypto::Sha256;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+
+/// 16 MiB, as Core's cache of signatures.
+const PLACES: usize = 1 << 19;
+/// In how many of them one may stand.
+const CHOICE: usize = 4;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Kind {
+    Ecdsa = 1,
+    Schnorr = 2,
+}
+
+/// The names of good signatures. A place without one has zeros.
+pub(crate) struct Known {
+    salt: Hash,
+    places: Mutex<Vec<Hash>>,
+}
+
+impl Known {
+    pub(crate) fn new(salt: Hash) -> Known {
+        Known { salt, places: Mutex::new(vec![[0; 32]; PLACES]) }
+    }
+
+    fn places(&self) -> MutexGuard<'_, Vec<Hash>> {
+        self.places.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn names(&self) -> std::collections::HashSet<Hash> {
+        self.places().iter().copied().filter(|place| *place != [0; 32]).collect()
+    }
+
+    /// Whether the signature is good, which `check` tells if it isn't known. The name has all that decides it, and the
+    /// length of the key, so that no byte can count for the key once and for the signature another time.
+    pub(crate) fn is_good(&self, kind: Kind, hash: &Hash, key: &[u8], signature: &[u8], check: impl FnOnce() -> bool) -> bool {
+        let mut name = Sha256::new();
+        let length = (key.len() as u32).to_le_bytes();
+        [&self.salt, [kind as u8].as_slice(), hash, &length, key, signature].iter().for_each(|part| name.update(part));
+        let name = name.finish();
+        let first = u32::from_le_bytes([name[0], name[1], name[2], name[3]]) as usize % (PLACES / CHOICE) * CHOICE;
+        if self.places()[first..first + CHOICE].contains(&name) {
+            return true;
+        }
+        if !check() {
+            return false;
+        }
+        let choice = &mut self.places()[first..first + CHOICE];
+        let at = choice.iter().position(|place| *place == [0; 32]).unwrap_or(name[4] as usize % CHOICE);
+        choice[at] = name;
+        true
+    }
+}
+
+/// As `is_good`, for the whole program. Without a salt that nobody can guess, each signature is checked.
+pub(crate) fn is_good(kind: Kind, hash: &Hash, key: &[u8], signature: &[u8], check: impl FnOnce() -> bool) -> bool {
+    static KNOWN: OnceLock<Option<Known>> = OnceLock::new();
+    match KNOWN.get_or_init(|| random().ok().map(Known::new)) {
+        Some(known) => known.is_good(kind, hash, key, signature, check),
+        None => check(),
+    }
+}

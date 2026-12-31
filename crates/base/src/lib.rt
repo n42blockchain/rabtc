@@ -10,9 +10,17 @@ pub mod key;
 pub mod tx;
 
 use crypto::{ripemd160, sha256, Sha256};
+use std::io::Read;
 
 /// In the order of its bytes. People see a hash of Bitcoin's reversed, as `shown` gives it.
 pub type Hash = [u8; 32];
+
+/// Bytes that nobody can guess.
+pub fn random() -> std::io::Result<[u8; 32]> {
+    let mut bytes = [0; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
 
 pub fn sha256d(bytes: &[u8]) -> Hash {
     sha256(&sha256(bytes))
