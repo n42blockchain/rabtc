@@ -296,7 +296,8 @@ impl<D: Disk> Chain<D> {
     }
 
     /// Adds the blocks that joined the best chain since the last time. Those that left it stay, as in Core, but only if
-    /// a snapshot came before the process ended.
+    /// a snapshot came before the process ended. Without one, a transaction only in such blocks may be missing, or an
+    /// earlier of its blocks is named.
     fn index_new(&mut self) -> Result<(), LogError> {
         while self.index.is_some() {
             let mut at = self.indexed;

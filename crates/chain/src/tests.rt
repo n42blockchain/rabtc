@@ -9,7 +9,7 @@ use base::block::{Block, Header};
 use base::tx::{OutPoint, Tx, TxIn, TxOut, NOWHERE};
 use base::{hex, sha256d, shown, unhex};
 use prim::{Reader, Writer};
-use script::{push_number, MAX_BLOCK_WEIGHT, OP_RETURN};
+use script::{push, push_number, MAX_BLOCK_WEIGHT, OP_RETURN};
 use std::collections::BTreeMap;
 use store::disk::{Disk, DiskError};
 use store::faulty::{FaultyDisk, Random};
@@ -1325,6 +1325,44 @@ fn transactions_by_id() {
     assert_eq!(give(&mut chain, &last), GOOD);
     assert_eq!(of(&chain, &twin), Some(twin.header.hash()));
     assert_eq!(of(&chain, &last), Some(last.header.hash()));
+}
+
+/// Several threads check the inputs of a block. The first of two faults decides, though the other is found sooner.
+#[test]
+fn the_first_fault_decides() {
+    let (mut chain, coinbases) = grown(REGTEST, 101);
+    // It hashes 520 bytes 60 times, and then leaves this on the stack.
+    let slow = |last: u8| {
+        let mut script = Vec::new();
+        push(&mut script, &[7; 520]);
+        script.extend([0x76, 0xa8, 0x75].repeat(60));
+        script.extend([0x75, last]);
+        script
+    };
+    let (false_at_end, not_verified) = (slow(0), vec![0, 0x69]);
+    for (first, second, expected) in [
+        (&false_at_end, &not_verified, "Script evaluated without error but finished with a false/empty top stack element"),
+        (&not_verified, &false_at_end, "Script failed an OP_VERIFY operation"),
+    ] {
+        let script_of = |at: usize| match at {
+            100 => first.clone(),
+            390 => second.clone(),
+            0..=199 => slow(TRUE),
+            _ => vec![TRUE],
+        };
+        let outputs = (0..400).map(|at| TxOut { value: 0, script: script_of(at) }).collect();
+        let from = Tx { version: 1, inputs: vec![spend(&coinbases[1], u32::MAX)], outputs, lock_time: 0 };
+        let input = |index| TxIn { from: OutPoint { txid: from.txid(), index }, script: Vec::new(), sequence: u32::MAX, witness: Vec::new() };
+        let to = pay((0..400).map(input).collect(), 0);
+        let block = child(&chain, chain.tip(), &[from, to]);
+        for _ in 0..5 {
+            // It is refused each time by another name.
+            let mut block = block.clone();
+            block.header.time += chain.count() as u32;
+            let found = give(&mut chain, &seal(block));
+            assert!(found.contains(&format!("block-script-verify-flag-failed ({expected})")), "{found}");
+        }
+    }
 }
 
 /// Blocks that each make some coins and spend those of the one before, on top of `parent`, which `source` has.
