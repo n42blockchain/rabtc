@@ -1216,8 +1216,8 @@ fn files_wait_for_the_join_if_it_never_ends() {
 }
 
 /// Files are joined, some of them not down to the oldest, while others come and name the same entries, or say that they
-/// are gone. Each operation on the disk is the last before a crash.
-fn crashes_while_joining(part: u64, restart: fn(&FaultyDisk)) {
+/// are gone. At each operation on the disk it stops.
+fn stops_while_joining(part: u64, stop: fn(&FaultyDisk, u64), restart: fn(&FaultyDisk)) {
     type Map = BTreeMap<[u8; 8], Vec<u8>>;
     // It gives all operations, or the last snapshot before the crash, and counts the joins that didn't reach the oldest.
     let run = |disk: &FaultyDisk, above: &mut u32| -> Result<(), (Vec<u8>, Map)> {
@@ -1258,7 +1258,7 @@ fn crashes_while_joining(part: u64, restart: fn(&FaultyDisk)) {
     assert!(run(&disk, &mut above).is_ok() && above > 3, "{above}");
     for crash in (part..disk.operations()).step_by(4) {
         let disk = FaultyDisk::new(crash);
-        disk.crash_after(crash);
+        stop(&disk, crash);
         let (state, map) = run(&disk, &mut 0).unwrap_err();
         restart(&disk);
         let mut input = Reader::new(&state);
@@ -1276,42 +1276,62 @@ fn crashes_while_joining(part: u64, restart: fn(&FaultyDisk)) {
 
 #[test]
 fn killed_while_joining_0() {
-    crashes_while_joining(0, FaultyDisk::restart_after_kill);
+    stops_while_joining(0, FaultyDisk::crash_after, FaultyDisk::restart_after_kill);
 }
 
 #[test]
 fn killed_while_joining_1() {
-    crashes_while_joining(1, FaultyDisk::restart_after_kill);
+    stops_while_joining(1, FaultyDisk::crash_after, FaultyDisk::restart_after_kill);
 }
 
 #[test]
 fn killed_while_joining_2() {
-    crashes_while_joining(2, FaultyDisk::restart_after_kill);
+    stops_while_joining(2, FaultyDisk::crash_after, FaultyDisk::restart_after_kill);
 }
 
 #[test]
 fn killed_while_joining_3() {
-    crashes_while_joining(3, FaultyDisk::restart_after_kill);
+    stops_while_joining(3, FaultyDisk::crash_after, FaultyDisk::restart_after_kill);
 }
 
 #[test]
 fn power_lost_while_joining_0() {
-    crashes_while_joining(0, FaultyDisk::restart_after_power_loss);
+    stops_while_joining(0, FaultyDisk::crash_after, FaultyDisk::restart_after_power_loss);
 }
 
 #[test]
 fn power_lost_while_joining_1() {
-    crashes_while_joining(1, FaultyDisk::restart_after_power_loss);
+    stops_while_joining(1, FaultyDisk::crash_after, FaultyDisk::restart_after_power_loss);
 }
 
 #[test]
 fn power_lost_while_joining_2() {
-    crashes_while_joining(2, FaultyDisk::restart_after_power_loss);
+    stops_while_joining(2, FaultyDisk::crash_after, FaultyDisk::restart_after_power_loss);
 }
 
 #[test]
 fn power_lost_while_joining_3() {
-    crashes_while_joining(3, FaultyDisk::restart_after_power_loss);
+    stops_while_joining(3, FaultyDisk::crash_after, FaultyDisk::restart_after_power_loss);
+}
+
+#[test]
+fn a_full_disk_while_joining_0() {
+    stops_while_joining(0, FaultyDisk::fail_after, |_| {});
+}
+
+#[test]
+fn a_full_disk_while_joining_1() {
+    stops_while_joining(1, FaultyDisk::fail_after, |_| {});
+}
+
+#[test]
+fn a_full_disk_while_joining_2() {
+    stops_while_joining(2, FaultyDisk::fail_after, |_| {});
+}
+
+#[test]
+fn a_full_disk_while_joining_3() {
+    stops_while_joining(3, FaultyDisk::fail_after, |_| {});
 }
 
 #[test]
