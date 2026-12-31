@@ -11,7 +11,7 @@ use pool::policy::fee_at;
 use pool::{Answer, Rate, Refusal, Why};
 use prim::Reader;
 use script::MAX_MONEY;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use store::disk::Disk;
 use store::log::LogError;
 
@@ -69,13 +69,23 @@ pub(crate) struct Side {
     told_least: i64,
 }
 
+/// A transaction that spends unknown outputs.
+pub(crate) struct Orphan {
+    tx: Tx,
+    /// Who gave it.
+    pub(crate) from: u64,
+    /// The ids of the parents that were missing when it came, and who was asked for them.
+    missing: Vec<Hash>,
+    asked: BTreeSet<u64>,
+}
+
 #[derive(Default)]
 pub(crate) struct Relay {
     pub(crate) hints: Hints,
     refused: Recent,
     mined: Recent,
-    /// Transactions that spend unknown outputs, by their ids with witnesses, and who gave them.
-    pub(crate) orphans: BTreeMap<Hash, (Tx, u64)>,
+    /// By their ids with witnesses.
+    pub(crate) orphans: BTreeMap<Hash, Orphan>,
     /// Orphans to be tried again.
     retry: Vec<Hash>,
     /// Ids that nobody was told of yet.
@@ -93,21 +103,24 @@ impl<D: Disk> Peers<D> {
     }
 
     /// A peer tells of a transaction.
-    pub(crate) fn hint(&mut self, id: u64, (kind, hash): Item, now: i64) -> Result<(), LogError> {
+    pub(crate) fn hint(&mut self, id: u64, (kind, hash): Item, now: i64) {
         let is_wtxid = kind == MSG_WTX;
-        let Some(peer) = self.peers.get_mut(&id).filter(|peer| peer.side.uses_wtxid == is_wtxid) else { return Ok(()) };
+        let Some(peer) = self.peers.get_mut(&id).filter(|peer| peer.side.uses_wtxid == is_wtxid) else { return };
         peer.side.known.add(&hash, MAX_KNOWN);
         if self.is_syncing(now) {
-            return Ok(());
+            return;
         }
-        if let Some((tx, _)) = self.relay.orphans.get(&hash).filter(|_| is_wtxid) {
-            // It should know the parents too.
-            let parents = self.missing_parents(tx)?;
-            self.want(id, &parents, false, now);
+        let count = self.relay.hints.count(id);
+        if let Some(orphan) = self.relay.orphans.get_mut(&hash).filter(|_| is_wtxid) {
+            // It should know the parents too. It is asked for them once, as soon as there is room for all.
+            if count + orphan.missing.len() <= MAX_HINTS && orphan.asked.insert(id) {
+                let mut parents = orphan.missing.clone();
+                parents.retain(|txid| !self.has_tx(txid, false));
+                self.want(id, &parents, false, now);
+            }
         } else if !self.has_tx(&hash, is_wtxid) {
             self.want(id, &[hash], is_wtxid, now);
         }
-        Ok(())
     }
 
     fn want(&mut self, id: u64, hashes: &[Hash], is_wtxid: bool, now: i64) {
@@ -170,7 +183,7 @@ impl<D: Disk> Peers<D> {
                     self.relay.refused.add(&wtxid, MAX_RECENT);
                 } else if self.relay.hints.count(id) + parents.len() <= MAX_HINTS {
                     self.want(id, &parents, false, now);
-                    self.keep_orphan(wtxid, tx, id);
+                    self.keep_orphan(wtxid, Orphan { tx, from: id, missing: parents, asked: [id].into() });
                 } else {
                     return Ok(());
                 }
@@ -198,14 +211,14 @@ impl<D: Disk> Peers<D> {
     }
 
     /// If there are too many, one leaves of the peer that gave the most.
-    fn keep_orphan(&mut self, wtxid: Hash, tx: Tx, id: u64) {
+    fn keep_orphan(&mut self, wtxid: Hash, orphan: Orphan) {
         let orphans = &mut self.relay.orphans;
-        orphans.insert(wtxid, (tx, id));
+        orphans.insert(wtxid, orphan);
         if orphans.len() > MAX_ORPHANS {
             let mut counts: BTreeMap<u64, usize> = BTreeMap::new();
-            orphans.values().for_each(|(_, from)| *counts.entry(*from).or_default() += 1);
+            orphans.values().for_each(|orphan| *counts.entry(orphan.from).or_default() += 1);
             let most = counts.into_iter().max_by_key(|(_, count)| *count).map(|(from, _)| from);
-            let first = orphans.iter().find(|(_, (_, from))| Some(*from) == most).map(|(wtxid, _)| *wtxid);
+            let first = orphans.iter().find(|(_, orphan)| Some(orphan.from) == most).map(|(wtxid, _)| *wtxid);
             first.and_then(|wtxid| orphans.remove(&wtxid));
         }
     }
@@ -216,7 +229,7 @@ impl<D: Disk> Peers<D> {
         relay.hints.forget(&txid);
         relay.hints.forget(&wtxid);
         relay.orphans.remove(&wtxid);
-        let children = relay.orphans.iter().filter(|(_, (tx, _))| tx.inputs.iter().any(|input| input.from.txid == txid));
+        let children = relay.orphans.iter().filter(|(_, orphan)| orphan.tx.inputs.iter().any(|input| input.from.txid == txid));
         relay.retry.extend(children.map(|(wtxid, _)| *wtxid));
         relay.news.push(txid);
     }
@@ -224,8 +237,8 @@ impl<D: Disk> Peers<D> {
     /// Tries one orphan again, so that many of them don't keep everybody waiting.
     pub(crate) fn retry_orphan(&mut self, now: i64) -> Result<(), LogError> {
         while let Some(wtxid) = self.relay.retry.pop() {
-            if let Some((tx, _)) = self.relay.orphans.get(&wtxid) {
-                return self.try_tx(tx.clone(), None, now);
+            if let Some(orphan) = self.relay.orphans.get(&wtxid) {
+                return self.try_tx(orphan.tx.clone(), None, now);
             }
         }
         Ok(())
@@ -298,7 +311,10 @@ impl<D: Disk> Peers<D> {
 
     pub(crate) fn relay_gone(&mut self, id: u64, now: i64) {
         self.relay.hints.gone(id, now);
-        self.relay.orphans.retain(|_, (_, from)| *from != id);
+        self.relay.orphans.retain(|_, orphan| {
+            orphan.asked.remove(&id);
+            orphan.from != id
+        });
     }
 
     /// The transaction, if the peer may know that we have it.

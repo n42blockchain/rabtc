@@ -8,7 +8,7 @@ use base::tx::{OutPoint, Tx, TxIn, TxOut, NOWHERE};
 use base::Hash;
 use chain::{add, is_enough, work_of_bits, Chain, Network, Work, REGTEST};
 use prim::{Reader, Writer};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use store::faulty::FaultyDisk;
 
 type Node = Peers<FaultyDisk>;
@@ -1519,7 +1519,7 @@ fn orphans_have_limits() {
     for mark in 30..150 {
         give(&mut node, 2, &orphan(mark), now);
     }
-    let count = |node: &Node, id: u64| node.relay.orphans.values().filter(|(_, from)| *from == id).count();
+    let count = |node: &Node, id: u64| node.relay.orphans.values().filter(|orphan| orphan.from == id).count();
     // Whoever gives the most loses the most.
     assert_eq!((count(&node, 1), count(&node, 2)), (30, 70));
     // With too many hints, a peer can't add orphans.
@@ -1530,6 +1530,58 @@ fn orphans_have_limits() {
     assert_eq!(count(&node, 3), 0);
     give(&mut node, 4, &orphan(200), now);
     assert_eq!(count(&node, 4), 1);
+}
+
+#[test]
+fn each_peer_is_asked_once_for_the_parents_of_an_orphan() {
+    let (mut node, all, now) = ripe(1);
+    for id in 1..5 {
+        meet(&mut node, id, false, true, now);
+    }
+    // As many parents as fit, and one that the chain has.
+    let mut orphan = spend(&all[0].txs[0], 1000, 0);
+    let input = orphan.inputs[0].clone();
+    let parent = spend(&all[1].txs[0], 1000, 0);
+    orphan.inputs.push(TxIn { from: OutPoint { txid: parent.txid(), index: 0 }, ..input.clone() });
+    orphan.inputs.extend((1..2300u32).map(|mark| {
+        let from = OutPoint { txid: base::sha256d(&mark.to_le_bytes()), index: 0 };
+        TxIn { from, ..input.clone() }
+    }));
+    give(&mut node, 1, &orphan, now);
+    let name = (MSG_WTX, orphan.wtxid());
+    assert_eq!((node.relay.orphans.len(), node.relay.hints.count(1)), (1, 2300));
+    // Naming it again and again does no more than once.
+    let many = write_items(&vec![name; 50_000]);
+    node.received(2, "inv", &many, now).unwrap();
+    assert_eq!(node.relay.hints.count(2), 2300);
+    // Not even after an answer, which lets the hints go, and not for the one that gave the orphan.
+    let parents: Vec<Item> = orphan.inputs[1..].iter().map(|input| (MSG_TX | WITNESS, input.from.txid)).collect();
+    let questions = |node: &mut Node, now: i64| -> BTreeSet<u64> { heard_items(node, "getdata", now).into_iter().map(|(id, _)| id).collect() };
+    let mut asked = questions(&mut node, now + DELAY);
+    for id in [1, 2] {
+        node.received(id, "notfound", &write_items(&parents), now + DELAY).unwrap();
+        asked.append(&mut questions(&mut node, now + DELAY));
+    }
+    assert_eq!(asked, [1, 2].into());
+    assert_eq!((node.relay.hints.count(1), node.relay.hints.count(2)), (0, 0));
+    for id in [1, 2] {
+        tell(&mut node, id, name, now + DELAY);
+        assert_eq!(node.relay.hints.count(id), 0);
+    }
+    // One that has no room for all of them is asked once it has.
+    let others: Vec<Item> = (0..2701u32).map(|mark| (MSG_WTX, base::sha256d(&(mark + 5000).to_le_bytes()))).collect();
+    node.received(3, "inv", &write_items(&others), now).unwrap();
+    node.received(3, "inv", &many, now).unwrap();
+    assert_eq!(node.relay.hints.count(3), 2701);
+    node.relay.hints.forget(&others[0].1);
+    tell(&mut node, 3, name, now);
+    assert_eq!(node.relay.hints.count(3), 5000);
+    // One that left and came back is another one. It isn't asked for what has come.
+    node.gone(2, now);
+    meet(&mut node, 2, false, true, now);
+    give(&mut node, 4, &parent, now);
+    tell(&mut node, 2, name, now);
+    assert_eq!(node.relay.hints.count(2), 2299);
 }
 
 #[test]

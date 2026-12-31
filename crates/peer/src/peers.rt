@@ -406,7 +406,7 @@ impl<D: Disk> Peers<D> {
             match kind & !WITNESS {
                 MSG_BLOCK => {}
                 MSG_TX | MSG_WTX => {
-                    self.hint(id, (kind, hash), now)?;
+                    self.hint(id, (kind, hash), now);
                     continue;
                 }
                 _ => continue,
