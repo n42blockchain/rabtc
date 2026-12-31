@@ -762,8 +762,8 @@ fn send<D: Disk>(peers: &mut Peers<D>, given: &Arguments, now: i64) -> Result<Js
         _ => Trouble::Fault(Fault { code: TX_REFUSED, text: refusal.reason }),
     };
     if max_fee > 0 && peers.pool.get(&txid).is_none() {
-        let plan = peers.pool.plan(&peers.chain, &tx, now / 1000).map_err(refused)?;
-        if plan.entry.fee > max_fee {
+        let entry = peers.pool.plan(&peers.chain, &tx, now / 1000).map_err(refused)?;
+        if entry.fee > max_fee {
             return Ok(fault(TX_FAILED, "Fee exceeds maximum configured by user (e.g. -maxtxfee, maxfeerate)")?);
         }
     }
@@ -784,8 +784,8 @@ fn test<D: Disk>(peers: &mut Peers<D>, given: &Arguments, now: i64) -> Result<Js
     let wtxid = text(shown(&tx.wtxid()));
     let mut members = vec![("txid", text(shown(&tx.txid()))), ("wtxid", wtxid.clone())];
     match peers.pool.plan(&peers.chain, &tx, now) {
-        Ok(plan) => {
-            let (fee, size) = (plan.entry.fee, plan.entry.size());
+        Ok(entry) => {
+            let (fee, size) = (entry.fee, entry.size());
             let max_fee = fee_at(max_rate, size);
             if max_fee > 0 && fee > max_fee {
                 members.extend([("allowed", Json::Bool(false)), ("reject-reason", text("max-fee-exceeded"))]);
@@ -794,7 +794,7 @@ fn test<D: Disk>(peers: &mut Peers<D>, given: &Arguments, now: i64) -> Result<Js
                     ("allowed", Json::Bool(true)),
                     ("vsize_adjusted", Json::number(size)),
                     ("vsize", Json::number(size)),
-                    ("vsize_bip141", Json::number(plan.entry.weight.div_ceil(4))),
+                    ("vsize_bip141", Json::number(entry.weight.div_ceil(4))),
                     ("fees", Json::object(vec![
                         ("base", Json::amount(fee)),
                         ("effective-feerate", Json::amount((fee as i128 * 1000 / size as i128) as i64)),

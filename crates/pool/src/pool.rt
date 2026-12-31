@@ -26,6 +26,9 @@ const MAX_TRUC_SIZE: usize = 10_000;
 const MAX_TRUC_CHILD_SIZE: usize = 1_000;
 /// So many bytes of blocks that left the best chain come back to the pool.
 const MAX_RETURNED: usize = 20_000_000;
+/// Of transactions that come together, how many and with how much weight.
+pub const MAX_PACKAGE: usize = 25;
+const MAX_PACKAGE_WEIGHT: usize = 404_000;
 
 /// Where a chunk stands in the order of all: its rate, its cluster and its number there.
 type Place = (Reverse<Rate>, u64, usize);
@@ -70,6 +73,8 @@ pub enum Why {
     Stripped,
     /// It spends outputs that aren't standard, whatever its witnesses are.
     Inputs,
+    /// It pays too little by itself, but others that come with it may pay for it.
+    Fee,
     Other,
     /// The disk failed, so nobody knows, and the process has to end.
     Disk(LogError),
@@ -88,16 +93,113 @@ impl From<LogError> for Refusal {
     }
 }
 
+fn too_cheap(reason: &str) -> Refusal {
+    Refusal { why: Why::Fee, ..refused(reason) }
+}
+
 fn refused(reason: &str) -> Refusal {
     Refusal { reason: reason.to_string(), why: Why::Other }
 }
 
-/// What the pool would look like with a transaction.
-pub struct Plan {
-    pub entry: Entry,
-    /// Those that leave for it.
-    pub replaced: Vec<Hash>,
+/// What the pool would look like with some transactions.
+struct Plan {
+    entries: Vec<(Hash, Entry)>,
+    /// Those that leave for them.
+    replaced: Vec<Hash>,
     clusters: Vec<Vec<Chunk>>,
+}
+
+/// How transactions are looked at.
+#[derive(Clone, Copy, Default)]
+struct Mode {
+    /// They come back from a block that left the chain, and need no fee.
+    is_back: bool,
+    /// Their scripts are good.
+    is_verified: bool,
+    /// None may pay more than this.
+    most: Option<Rate>,
+}
+
+/// One of some transactions that are looked at together.
+struct New {
+    txid: Hash,
+    entry: Entry,
+    spent: Vec<TxOut>,
+    /// Those in the pool, and those among the others.
+    parents: Vec<Hash>,
+    inner: Vec<Hash>,
+}
+
+/// Why some transactions aren't taken together, and which of them is at fault, if it is one.
+struct Stop {
+    reason: String,
+    tx: Option<(usize, Refusal)>,
+}
+
+impl Stop {
+    fn of(at: usize, refusal: Refusal) -> Stop {
+        Stop { reason: FAILED.to_string(), tx: Some((at, refusal)) }
+    }
+
+    fn all(reason: &str) -> Stop {
+        Stop { reason: reason.to_string(), tx: None }
+    }
+
+    fn refusal(self) -> Refusal {
+        self.tx.map_or_else(|| refused(&self.reason), |(_, refusal)| refusal)
+    }
+}
+
+const FAILED: &str = "transaction failed";
+
+/// What became of one transaction of a package.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Verdict {
+    /// It came in, together with those of these ids with witnesses, which pay so much as a whole.
+    New { fee: i64, size: usize, rate: Rate, with: Vec<Hash>, replaced: Vec<Hash> },
+    Old { fee: i64, size: usize },
+    /// The pool has it with other witnesses, and this id.
+    Other(Hash),
+    Refused(Refusal),
+}
+
+/// The verdicts are missing if the package as a whole has the wrong form. The reason is that of the package.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Answer {
+    pub reason: Option<String>,
+    pub verdicts: Vec<Verdict>,
+}
+
+fn needs(tx: &Tx, txid: &Hash) -> bool {
+    tx.inputs.iter().any(|input| input.from.txid == *txid)
+}
+
+/// What is wrong with the form of a package: it has to be a child, at the end, with some of its parents.
+fn wrong_form(txs: &[Tx]) -> Option<&'static str> {
+    if txs.len() > MAX_PACKAGE {
+        return Some("package-too-many-transactions");
+    }
+    if txs.len() > 1 && txs.iter().map(|tx| tx.weight()).sum::<usize>() > MAX_PACKAGE_WEIGHT {
+        return Some("package-too-large");
+    }
+    let ids: Vec<Hash> = txs.iter().map(|tx| tx.txid()).collect();
+    if ids.iter().collect::<BTreeSet<&Hash>>().len() < ids.len() {
+        return Some("package-contains-duplicates");
+    }
+    if txs.iter().enumerate().any(|(at, tx)| ids[at..].iter().any(|id| needs(tx, id))) {
+        return Some("package-not-sorted");
+    }
+    let mut spent = BTreeSet::new();
+    for tx in txs {
+        // One that spends the same twice is wrong by itself.
+        let own: BTreeSet<OutPoint> = tx.inputs.iter().map(|input| input.from).collect();
+        if own.is_empty() || own.iter().any(|from| spent.contains(from)) {
+            return Some("conflict-in-package");
+        }
+        spent.extend(own);
+    }
+    let is_family = txs.split_last().is_some_and(|(child, _)| ids[..ids.len() - 1].iter().all(|id| needs(child, id)));
+    (!is_family).then_some("package-not-child-with-parents")
 }
 
 pub struct Pool {
@@ -224,10 +326,12 @@ impl Pool {
         self.reach(ids, |entry, id| [self.parents(&entry.tx), self.children(id)].concat())
     }
 
-    /// The coins that the transaction spends, where those of the pool look as if they came with the next block.
-    fn coins<D: Disk>(&self, chain: &Chain<D>, tx: &Tx) -> Result<Option<Vec<Coin>>, LogError> {
+    /// The coins that the transaction spends, where those of the pool and of the news look as if they came with the next
+    /// block.
+    fn coins<D: Disk>(&self, chain: &Chain<D>, tx: &Tx, news: &[New]) -> Result<Option<Vec<Coin>>, LogError> {
         let height = chain.best().len() as u32;
-        let find = |from: &OutPoint| match self.entries.get(&from.txid) {
+        let of_news = |txid: &Hash| news.iter().find(|new| new.txid == *txid).map(|new| &new.entry);
+        let find = |from: &OutPoint| match self.entries.get(&from.txid).or_else(|| of_news(&from.txid)) {
             Some(entry) => {
                 let output = entry.tx.outputs.get(from.index as usize).cloned();
                 Ok(output.map(|output| Coin { output, height, is_coinbase: false }))
@@ -254,13 +358,14 @@ impl Pool {
         if self.least == 0.0 { MIN_RATE } else { (self.least.round() as i64).max(MIN_RATE) }
     }
 
-    /// Whether the transaction may come in, and what it changes. `now` is the clock's time in seconds.
-    pub fn plan<D: Disk>(&mut self, chain: &Chain<D>, tx: &Tx, now: i64) -> Result<Plan, Refusal> {
-        self.check(chain, tx, now, false, false)
+    /// Whether the transaction may come in, and as what. `now` is the clock's time in seconds.
+    pub fn plan<D: Disk>(&mut self, chain: &Chain<D>, tx: &Tx, now: i64) -> Result<Entry, Refusal> {
+        let mut plan = self.check(chain, std::slice::from_ref(tx), now, Mode::default()).map_err(Stop::refusal)?;
+        Ok(plan.entries.remove(0).1)
     }
 
-    /// One that `is_back` from a block that left the chain needs no fee. Once `is_verified`, its scripts are good.
-    fn check<D: Disk>(&mut self, chain: &Chain<D>, tx: &Tx, now: i64, is_back: bool, is_verified: bool) -> Result<Plan, Refusal> {
+    /// What can be said of a transaction without its fee and its scripts. Those before it in a package are the news.
+    fn check_one<D: Disk>(&self, chain: &Chain<D>, tx: &Tx, now: i64, news: &[New]) -> Result<New, Refusal> {
         check_transaction(tx).map_err(refused)?;
         // One outside of a block could make money from nothing.
         if tx.is_coinbase() {
@@ -278,8 +383,7 @@ impl Pool {
         if self.entries.contains_key(&txid) {
             return Err(refused("txn-same-nonwitness-data-in-mempool"));
         }
-        let mut conflicts: BTreeSet<Hash> = tx.inputs.iter().filter_map(|input| self.spenders.get(&input.from).copied()).collect();
-        let Some(coins) = self.coins(chain, tx)? else {
+        let Some(coins) = self.coins(chain, tx, news)? else {
             return Err(if chain.coins().has_any(txid, tx.outputs.len())? {
                 refused("txn-already-known")
             } else {
@@ -300,8 +404,8 @@ impl Pool {
             return Err(refused("bad-witness-nonstandard"));
         }
         let sigops = sigop_cost(tx, &spent, flags::STANDARD);
-        let place = (Reverse(Rate { fee: 0, size: 1 }), 0, 0);
-        let entry = Entry { tx: tx.clone(), wtxid, fee, weight: tx.weight(), sigops, time: now, height: next - 1, turn: self.turns, place };
+        let (place, turn) = ((Reverse(Rate { fee: 0, size: 1 }), 0, 0), self.turns + news.len() as u64);
+        let entry = Entry { tx: tx.clone(), wtxid, fee, weight: tx.weight(), sigops, time: now, height: next - 1, turn, place };
         // An output that nobody would spend is only fine if it is sure to be spent at once, for lack of a fee.
         if fee != 0 && tx.outputs.iter().any(is_dust) {
             return Err(refused("dust"));
@@ -309,66 +413,127 @@ impl Pool {
         if sigops > MAX_SIGOPS_COST {
             return Err(refused("bad-txns-too-many-sigops"));
         }
-        let size = entry.size();
-        if !is_back {
-            let least = self.min_rate(now);
-            if self.least != 0.0 && fee < fee_at(least, size) {
-                return Err(refused("mempool min fee not met"));
-            }
-            if fee < fee_at(MIN_RATE, size) {
-                return Err(refused("min relay fee not met"));
-            }
+        let inner = news.iter().map(|new| new.txid).filter(|id| needs(tx, id)).collect();
+        Ok(New { txid, entry, spent, parents: self.parents(tx), inner })
+    }
+
+    fn check_fee(&mut self, fee: i64, size: usize, now: i64) -> Result<(), Refusal> {
+        let least = self.min_rate(now);
+        if self.least != 0.0 && fee < fee_at(least, size) {
+            return Err(too_cheap("mempool min fee not met"));
         }
-        let parents = self.parents(tx);
-        let mut note = "";
-        if !is_back {
-            if let Some(sibling) = self.check_truc(tx, size, &parents, &conflicts)? {
-                conflicts.insert(sibling);
-                note = " (including sibling eviction)";
+        if fee < fee_at(MIN_RATE, size) {
+            return Err(too_cheap("min relay fee not met"));
+        }
+        Ok(())
+    }
+
+    /// Whether these may come in, all or none of them. If there are several, they count for the fee as a whole, and
+    /// parents come before their children.
+    fn check<D: Disk>(&mut self, chain: &Chain<D>, txs: &[Tx], now: i64, mode: Mode) -> Result<Plan, Stop> {
+        let is_single = txs.len() == 1;
+        let is_too_much = |entry: &Entry| mode.most.is_some_and(|most| Rate { fee: entry.fee, size: entry.size() as i64 } > most);
+        let (mut news, mut conflicts, mut note): (Vec<New>, BTreeSet<Hash>, &str) = (Vec::new(), BTreeSet::new(), "");
+        for (at, tx) in txs.iter().enumerate() {
+            let new = self.check_one(chain, tx, now, &news).map_err(|refusal| Stop::of(at, refusal))?;
+            let size = new.entry.size();
+            if is_single && !mode.is_back {
+                self.check_fee(new.entry.fee, size, now).map_err(|refusal| Stop::of(at, refusal))?;
             }
+            let mut own: BTreeSet<Hash> = tx.inputs.iter().filter_map(|input| self.spenders.get(&input.from).copied()).collect();
+            if !mode.is_back {
+                if let Some(sibling) = self.check_truc(tx, size, &new.parents, &own).map_err(|refusal| Stop::of(at, refusal))? {
+                    if !is_single {
+                        return Err(Stop::of(at, refused("TRUC-violation")));
+                    }
+                    own.insert(sibling);
+                    note = " (including sibling eviction)";
+                }
+            }
+            if !is_single && is_too_much(&new.entry) {
+                return Err(Stop::of(at, refused("max feerate exceeded")));
+            }
+            conflicts.append(&mut own);
+            news.push(new);
+        }
+        let (fee, size) = news.iter().fold((0, 0), |(fee, size), new| (fee + new.entry.fee, size + new.entry.size()));
+        if !is_single {
+            if self.breaks_truc(&news) {
+                return Err(Stop::all("TRUC-violation"));
+            }
+            self.check_fee(fee, size, now).map_err(|refusal| Stop::of(txs.len() - 1, refusal))?;
         }
 
+        // The reason for one transaction, and that for several.
+        let fail = |one: Refusal, all: &str| if is_single { Stop::of(0, one) } else { Stop::all(&format!("package RBF failed: {all}")) };
         let conflicts: Vec<Hash> = conflicts.into_iter().collect();
         let replaced = self.with_descendants(&conflicts);
+        let parents: Vec<Hash> = news.iter().flat_map(|new| new.parents.iter().copied()).collect();
         if !conflicts.is_empty() {
+            if !is_single && news.len() != 2 {
+                return Err(Stop::all("package RBF failed: package must be 1-parent-1-child"));
+            }
+            if !is_single && !parents.is_empty() {
+                return Err(Stop::all("package RBF failed: new transaction cannot have mempool ancestors"));
+            }
             let clusters: BTreeSet<u64> = conflicts.iter().map(|id| self.entries[id].place.1).collect();
             if clusters.len() > MAX_REPLACED_CLUSTERS {
-                return Err(refused(&format!("too many potential replacements{note}")));
+                let reason = "too many potential replacements";
+                return Err(fail(refused(&format!("{reason}{note}")), reason));
             }
             let lost = replaced.iter().map(|id| self.entries[id].fee).sum::<i64>();
             if fee - lost < fee_at(MIN_RATE, size) {
-                return Err(refused(&format!("insufficient fee{note}")));
+                return Err(fail(too_cheap(&format!("insufficient fee{note}")), "insufficient anti-DoS fees"));
+            }
+            let first = &news[0].entry;
+            let (whole, first) = (Rate { fee, size: size as i64 }, Rate { fee: first.fee, size: first.size() as i64 });
+            if !is_single && whole <= first {
+                return Err(Stop::all("package RBF failed: package feerate is less than or equal to parent feerate"));
             }
         }
         let near = self.clusters_of(&[parents.as_slice(), &conflicts].concat());
         let gone: BTreeSet<Hash> = replaced.iter().copied().collect();
         let mut members = self.members(near.iter().filter(|id| !gone.contains(*id)));
-        members.push(Member { id: txid, rate: entry.rate(), parents: parents.clone() });
-        let clusters = arrange(&members).ok_or_else(|| refused("too-large-cluster"))?;
+        members.extend(news.iter().map(|new| Member {
+            id: new.txid,
+            rate: new.entry.rate(),
+            parents: [new.parents.as_slice(), &new.inner].concat(),
+        }));
+        let Some(clusters) = arrange(&members) else {
+            let reason = "too-large-cluster";
+            return Err(if is_single { Stop::of(0, refused(reason)) } else { Stop::all(reason) });
+        };
         if !conflicts.is_empty() {
             let places: BTreeSet<Place> = near.iter().map(|id| self.entries[id].place).collect();
             let old: Vec<Rate> = places.iter().map(|place| place.0 .0).collect();
             let mut new: Vec<Rate> = clusters.iter().flatten().map(|chunk| chunk.rate).collect();
             new.sort_by(|a, b| b.cmp(a));
             if !is_better(&new, &old) {
-                return Err(refused("replacement-failed"));
+                return Err(fail(too_cheap("replacement-failed"), "insufficient feerate: does not improve feerate diagram"));
             }
             if self.with_ancestors(&parents).iter().any(|id| conflicts.contains(id)) {
-                return Err(refused("bad-txns-spends-conflicting-tx"));
+                return Err(Stop::of(0, refused("bad-txns-spends-conflicting-tx")));
             }
         }
-        if !is_back && !self.spends_dust_of(tx, &parents) {
-            return Err(refused("missing-ephemeral-spends"));
+        if is_single && is_too_much(&news[0].entry) {
+            return Err(Stop::of(0, refused("max feerate exceeded")));
         }
-        if let (false, Some(spending)) = (is_verified, Spending::new(tx, &spent)) {
+        if !mode.is_back {
+            if let Some(at) = news.iter().position(|new| !self.spends_dust_of(new, &news)) {
+                return Err(Stop { reason: "unspent-dust".to_string(), ..Stop::of(at, refused("missing-ephemeral-spends")) });
+            }
+        }
+        for (at, new) in news.iter().enumerate().filter(|_| !mode.is_verified) {
+            let (tx, spent) = (&new.entry.tx, &new.spent);
+            let Some(spending) = Spending::new(tx, spent) else { continue };
             let check = |at: usize| Input::new(&spending, at).and_then(|mut input| verify(&mut input, flags::STANDARD).err());
             if let Some(error) = (0..spent.len()).find_map(check) {
-                let is_stripped = !tx.has_witness() && needs_witness(tx, &spent);
+                let is_stripped = !tx.has_witness() && needs_witness(tx, spent);
                 let why = if is_stripped { Why::Stripped } else { Why::Other };
-                return Err(Refusal { reason: format!("mempool-script-verify-flag-failed ({})", error.text()), why });
+                return Err(Stop::of(at, Refusal { reason: format!("mempool-script-verify-flag-failed ({})", error.text()), why }));
             }
         }
-        Ok(Plan { entry, replaced, clusters })
+        Ok(Plan { entries: news.into_iter().map(|new| (new.txid, new.entry)).collect(), replaced, clusters })
     }
 
     /// The rules for version 3 (BIP 431). It may give another child of the parent, which has to make room for this one.
@@ -395,12 +560,33 @@ impl Pool {
         }
     }
 
-    /// Whether the transaction spends all dust of its parents here.
-    fn spends_dust_of(&self, tx: &Tx, parents: &[Hash]) -> bool {
-        parents.iter().all(|id| {
-            let outputs = self.entries[id].tx.outputs.iter().enumerate();
+    /// Whether several transactions break the rules for version 3 by what they are to each other. The last one is the
+    /// child of all others, and each has passed `check_truc`.
+    fn breaks_truc(&self, news: &[New]) -> bool {
+        let of_news = |id: &Hash| news.iter().find(|new| new.txid == *id).map(|new| &new.entry);
+        let is_truc = |id: &Hash| self.entries.get(id).or_else(|| of_news(id)).is_some_and(|entry| entry.tx.version == 3);
+        news.iter().any(|new| {
+            let parents = [new.parents.as_slice(), &new.inner].concat();
+            if parents.iter().any(|id| is_truc(id) != is_truc(&new.txid)) {
+                return true;
+            }
+            if parents.is_empty() || !is_truc(&new.txid) {
+                return false;
+            }
+            let has_child = news.iter().any(|other| needs(&other.entry.tx, &new.txid));
+            parents.len() > 1 || new.entry.size() > MAX_TRUC_CHILD_SIZE || has_child
+        })
+    }
+
+    /// Whether the transaction spends all dust of its parents, here and among the news.
+    fn spends_dust_of(&self, new: &New, news: &[New]) -> bool {
+        let tx = &new.entry.tx;
+        let here = new.parents.iter().map(|id| (*id, &self.entries[id].tx));
+        let inner = news.iter().filter(|other| new.inner.contains(&other.txid)).map(|other| (other.txid, &other.entry.tx));
+        here.chain(inner).all(|(id, parent)| {
+            let outputs = parent.outputs.iter().enumerate();
             outputs.filter(|(_, output)| is_dust(output)).all(|(index, _)| {
-                let from = OutPoint { txid: *id, index: index as u32 };
+                let from = OutPoint { txid: id, index: index as u32 };
                 tx.inputs.iter().any(|input| input.from == from)
             })
         })
@@ -416,16 +602,17 @@ impl Pool {
 
     /// Takes a transaction, if it may come in, and gives the ids of those that left for it.
     pub fn admit<D: Disk>(&mut self, chain: &Chain<D>, tx: &Tx, now: i64) -> Result<Vec<Hash>, Refusal> {
-        let plan = self.plan(chain, tx, now)?;
+        let plan = self.check(chain, std::slice::from_ref(tx), now, Mode::default()).map_err(Stop::refusal)?;
         let (txid, replaced) = (tx.txid(), plan.replaced.clone());
         let (tip, height) = (chain.entry(chain.tip()), chain.best().len());
         let is_current = tip.header.time as i64 >= now - 3 * 60 * 60 && height + 1 >= chain.leading().len();
         let is_alone = self.parents(tx).is_empty();
-        let (height, rate) = (plan.entry.height, plan.entry.fee as i128 * 1000 / plan.entry.size() as i128);
-        self.apply(txid, plan);
+        let entry = &plan.entries[0].1;
+        let (height, rate) = (entry.height, entry.fee as i128 * 1000 / entry.size() as i128);
+        self.apply(plan);
         self.shrink(now);
         if !self.entries.contains_key(&txid) {
-            return Err(refused("mempool full"));
+            return Err(too_cheap("mempool full"));
         }
         if is_current && is_alone {
             self.fees.came(txid, height, rate as f64);
@@ -433,17 +620,77 @@ impl Pool {
         Ok(replaced)
     }
 
-    fn apply(&mut self, txid: Hash, plan: Plan) {
-        self.remove(&plan.replaced);
-        self.oldest = self.oldest.min(plan.entry.time);
-        self.turns += 1;
-        self.memory += memory_of(&plan.entry.tx);
-        self.by_wtxid.insert(plan.entry.wtxid, txid);
-        for input in &plan.entry.tx.inputs {
-            self.spenders.insert(input.from, txid);
+    /// Takes a child with some of its parents, where the child may pay for them. Each comes in alone if it can, and the
+    /// others together or not at all. The estimates of fees don't learn from them.
+    pub fn admit_package<D: Disk>(&mut self, chain: &Chain<D>, txs: &[Tx], now: i64, most: Option<Rate>) -> Result<Answer, LogError> {
+        if let Some(reason) = wrong_form(txs) {
+            return Ok(Answer { reason: Some(reason.to_string()), verdicts: Vec::new() });
         }
-        self.entries.insert(txid, plan.entry);
+        let mode = Mode { most, ..Mode::default() };
+        let (mut reason, mut verdicts, mut left) = (None, Vec::new(), Vec::new());
+        for (at, tx) in txs.iter().enumerate() {
+            let old = self.entries.get(&tx.txid());
+            verdicts.push(match old {
+                Some(entry) if entry.wtxid == tx.wtxid() => Verdict::Old { fee: entry.fee, size: entry.size() },
+                Some(entry) => Verdict::Other(entry.wtxid),
+                None => match self.check(chain, std::slice::from_ref(tx), now, mode) {
+                    Ok(plan) => self.apply(plan).remove(0),
+                    Err(stop) => {
+                        let refusal = stop.refusal();
+                        match refusal.why {
+                            Why::Disk(error) => return Err(error),
+                            Why::Fee | Why::Missing if txs.len() > 1 => left.push(at),
+                            _ => reason = Some(FAILED.to_string()),
+                        }
+                        Verdict::Refused(refusal)
+                    }
+                },
+            });
+        }
+        if reason.is_none() && !left.is_empty() {
+            let others: Vec<Tx> = left.iter().map(|at| txs[*at].clone()).collect();
+            match self.check(chain, &others, now, mode) {
+                Ok(plan) => left.iter().zip(self.apply(plan)).for_each(|(at, verdict)| verdicts[*at] = verdict),
+                Err(stop) => {
+                    reason = Some(stop.reason);
+                    match stop.tx {
+                        Some((_, Refusal { why: Why::Disk(error), .. })) => return Err(error),
+                        Some((at, refusal)) => verdicts[left[at]] = Verdict::Refused(refusal),
+                        None => {}
+                    }
+                }
+            }
+        }
+        self.shrink(now);
+        for (tx, verdict) in txs.iter().zip(&mut verdicts) {
+            if !matches!(verdict, Verdict::Refused(_)) && !self.entries.contains_key(&tx.txid()) {
+                (reason, *verdict) = (Some(FAILED.to_string()), Verdict::Refused(refused("mempool full")));
+            }
+        }
+        Ok(Answer { reason, verdicts })
+    }
+
+    /// Changes the pool as planned, and says what became of each transaction.
+    fn apply(&mut self, plan: Plan) -> Vec<Verdict> {
+        self.remove(&plan.replaced);
+        let sum = |rate: Rate, entry: &Entry| rate + Rate { fee: entry.fee, size: entry.size() as i64 };
+        let rate = plan.entries.iter().fold(Rate { fee: 0, size: 0 }, |rate, (_, entry)| sum(rate, entry));
+        let with: Vec<Hash> = plan.entries.iter().map(|(_, entry)| entry.wtxid).collect();
+        let (mut verdicts, mut replaced) = (Vec::new(), plan.replaced);
+        for (txid, entry) in plan.entries {
+            let replaced = std::mem::take(&mut replaced);
+            verdicts.push(Verdict::New { fee: entry.fee, size: entry.size(), rate, with: with.clone(), replaced });
+            self.oldest = self.oldest.min(entry.time);
+            self.turns += 1;
+            self.memory += memory_of(&entry.tx);
+            self.by_wtxid.insert(entry.wtxid, txid);
+            for input in &entry.tx.inputs {
+                self.spenders.insert(input.from, txid);
+            }
+            self.entries.insert(txid, entry);
+        }
         self.arranged(plan.clusters);
+        verdicts
     }
 
     /// Gives the chunks of whole clusters their places.
@@ -547,9 +794,10 @@ impl Pool {
         while let Some(at) = path.pop().filter(|_| returned < MAX_RETURNED) {
             for tx in &chain.block(at)?.txs {
                 returned += tx.weight();
-                match self.check(chain, tx, now, true, false) {
+                let mode = Mode { is_back: true, ..Mode::default() };
+                match self.check(chain, std::slice::from_ref(tx), now, mode).map_err(Stop::refusal) {
                     Ok(plan) => {
-                        self.apply(tx.txid(), plan);
+                        self.apply(plan);
                     }
                     Err(Refusal { why: Why::Disk(error), .. }) => return Err(error),
                     Err(_) => {}
@@ -558,10 +806,12 @@ impl Pool {
         }
         for id in ids {
             let Some(entry) = old.remove(&id) else { continue };
-            match self.check(chain, &entry.tx, now, true, true) {
+            let mode = Mode { is_back: true, is_verified: true, most: None };
+            match self.check(chain, std::slice::from_ref(&entry.tx), now, mode).map_err(Stop::refusal) {
                 Ok(mut plan) => {
-                    (plan.entry.time, plan.entry.height, plan.entry.turn) = (entry.time, entry.height, entry.turn);
-                    self.apply(id, plan);
+                    let new = &mut plan.entries[0].1;
+                    (new.time, new.height, new.turn) = (entry.time, entry.height, entry.turn);
+                    self.apply(plan);
                 }
                 Err(Refusal { why: Why::Disk(error), .. }) => return Err(error),
                 Err(_) => {

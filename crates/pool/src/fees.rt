@@ -20,6 +20,7 @@ const WINDOW: usize = 6;
 const LEAST_SEEN: f64 = 0.75;
 
 /// Averages for all rates, by bucket, in which old blocks count ever less.
+#[derive(Debug)]
 struct Stats {
     decay: f64,
     /// So many blocks make a period.
@@ -124,6 +125,7 @@ impl Stats {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct Fees {
     /// The highest rate of each bucket.
     buckets: Vec<f64>,

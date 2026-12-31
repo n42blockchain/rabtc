@@ -9,6 +9,7 @@ use base::{hash160, shown, unhex, Hash};
 use chain::{check_block, is_enough, Chain, REGTEST};
 use crypto::sha256;
 use store::faulty::FaultyDisk;
+use std::collections::BTreeSet;
 
 type Node = Chain<FaultyDisk>;
 
@@ -46,8 +47,8 @@ fn replay(name: &str) {
             }
             "H" => assert_eq!(shown(&chain.entry(chain.tip()).hash), words[1], "{row}"),
             "C" => {
-                let plan = pool.plan(&chain, &Tx::decode(&bytes()).unwrap(), now);
-                let verdict = plan.map(|plan| format!("ok_{}_{}", plan.entry.size(), plan.entry.fee));
+                let entry = pool.plan(&chain, &Tx::decode(&bytes()).unwrap(), now);
+                let verdict = entry.map(|entry| format!("ok_{}_{}", entry.size(), entry.fee));
                 assert_eq!(verdict.unwrap_or_else(|refusal| refusal.reason.replace(' ', "_")), words[2], "{row}");
             }
             "X" | "I" => {
@@ -813,4 +814,234 @@ fn version_three_has_small_families() {
     other.blocks[105..].iter().for_each(|block| bench.take(block));
     assert!(bench.has(&mined) && bench.has(&child));
     assert_eq!(bench.admit(&sibling), "TRUC-violation");
+}
+
+/// All that can be seen of the pool, and the past of the fees.
+fn whole(bench: &mut Bench) -> String {
+    let least = bench.pool.min_rate(bench.now);
+    let pool = &bench.pool;
+    let mut ids: Vec<Hash> = pool.ids().copied().collect();
+    ids.sort();
+    let entries: Vec<String> = ids
+        .iter()
+        .map(|id| pool.get(id).unwrap())
+        .map(|entry| format!("{} {} {} {:?} {:?}", shown(&entry.wtxid), entry.time, entry.turn, entry.place, pool.children(&entry.tx.txid())))
+        .collect();
+    let spent = bench.blocks.iter().map(|block| pool.is_spent(&out(&block.txs[0], 0)) as u8).collect::<Vec<u8>>();
+    format!("{entries:?} {:?} {spent:?} {} {} {least} {:?}", pool.chunks, pool.memory(), pool.turn(), pool.fees)
+}
+
+impl Bench {
+    fn package(&mut self, txs: &[&Tx]) -> Answer {
+        self.package_up_to(txs, None)
+    }
+
+    fn package_up_to(&mut self, txs: &[&Tx], most: Option<Rate>) -> Answer {
+        let txs: Vec<Tx> = txs.iter().map(|tx| (*tx).clone()).collect();
+        self.pool.admit_package(&self.chain, &txs, self.now, most).unwrap()
+    }
+}
+
+/// The reason for the package, and for each transaction, where "new" and "old" are in the pool.
+fn told(answer: &Answer) -> (&str, Vec<&str>) {
+    fn of_one(verdict: &Verdict) -> &str {
+        match verdict {
+            Verdict::New { .. } => "new",
+            Verdict::Old { .. } => "old",
+            Verdict::Other(_) => "other",
+            Verdict::Refused(refusal) => &refusal.reason,
+        }
+    }
+    (answer.reason.as_deref().unwrap_or("ok"), answer.verdicts.iter().map(of_one).collect())
+}
+
+#[test]
+fn a_child_pays_for_its_parents() {
+    let mut bench = Bench::new(110);
+    let (poor, rich) = (spend(&[bench.coin(1)], &[REWARD]), spend(&[bench.coin(2)], &[REWARD - 500]));
+    let child = spend(&[out(&poor, 0), out(&rich, 0)], &[2 * REWARD - 2500]);
+    let before = whole(&mut bench);
+    assert_eq!(told(&bench.package(&[&poor])), ("transaction failed", vec!["min relay fee not met"]));
+    assert_eq!(whole(&mut bench), before);
+    let answer = bench.package(&[&poor, &rich, &child]);
+    assert_eq!(told(&answer), ("ok", vec!["new"; 3]));
+    // The one that pays for itself counts alone, and only once.
+    let size = |tx: &Tx| tx.weight().div_ceil(4);
+    let with = vec![poor.wtxid(), child.wtxid()];
+    let rate = Rate { fee: 2000, size: (size(&poor) + size(&child)) as i64 };
+    let new = |tx: &Tx, fee: i64| Verdict::New { fee, size: size(tx), rate, with: with.clone(), replaced: Vec::new() };
+    assert_eq!((&answer.verdicts[0], &answer.verdicts[2]), (&new(&poor, 0), &new(&child, 2000)));
+    let Verdict::New { rate, with, .. } = &answer.verdicts[1] else { panic!() };
+    assert!(rate.fee == 500 && *with == [rich.wtxid()]);
+    let turns: BTreeSet<u64> = [&poor, &rich, &child].map(|tx| bench.pool.get(&tx.txid()).unwrap().turn).into();
+    assert_eq!(turns, [0, 1, 2].into());
+    let chunk = bench.pool.get(&poor.txid()).unwrap().chunk();
+    assert!(chunk == bench.pool.get(&child.txid()).unwrap().chunk() && chunk.fee == 2500);
+    // Again, they are there, also with other witnesses.
+    let mut other = child.clone();
+    other.inputs[0].witness.push(vec![1]);
+    assert_eq!(told(&bench.package(&[&poor, &rich, &other])), ("ok", vec!["old", "old", "other"]));
+    bench.mine();
+    assert_eq!(bench.pool.len(), 0);
+}
+
+#[test]
+fn all_of_a_package_come_in_or_none() {
+    let mut bench = Bench::new(110);
+    let there = spend(&[bench.coin(9)], &[REWARD - 1000]);
+    assert_eq!(bench.admit(&there), "ok");
+    let poor = spend(&[bench.coin(1)], &[REWARD]);
+    let child = spend(&[out(&poor, 0)], &[REWARD - 2000]);
+    let before = whole(&mut bench);
+    // The last step of the last one: its script.
+    let mut wrong = child.clone();
+    wrong.inputs[0].witness = vec![vec![1], ANY.to_vec()];
+    let found = bench.package(&[&poor, &wrong]);
+    assert_eq!(told(&found).0, "transaction failed");
+    assert_eq!(told(&found).1[0], "min relay fee not met");
+    assert!(told(&found).1[1].starts_with("mempool-script-verify-flag-failed"), "{found:?}");
+    assert_eq!(whole(&mut bench), before);
+    // Too little for both, which is said of the child.
+    let cheap = spend(&[out(&poor, 0)], &[REWARD - 19]);
+    assert_eq!(told(&bench.package(&[&poor, &cheap])), ("transaction failed", vec!["min relay fee not met"; 2]));
+    assert_eq!(whole(&mut bench), before);
+    let most = Some(Rate { fee: 20_000, size: 1000 });
+    assert_eq!(told(&bench.package_up_to(&[&poor, &child], most)), ("transaction failed", vec!["min relay fee not met", "max feerate exceeded"]));
+    assert_eq!(whole(&mut bench), before);
+    let rich = spend(&[bench.coin(2)], &[REWARD - 1000]);
+    let most = Some(Rate { fee: 5000, size: 1000 });
+    let found = bench.package_up_to(&[&rich, &spend(&[out(&rich, 0)], &[REWARD - 1100])], most);
+    assert_eq!(told(&found), ("transaction failed", vec!["max feerate exceeded", "bad-txns-inputs-missingorspent"]));
+    assert_eq!(whole(&mut bench), before);
+    // A parent that can do so comes in alone, whatever becomes of its child.
+    let mut wrong = spend(&[out(&rich, 0)], &[REWARD - 2000]);
+    wrong.inputs[0].witness.push(ANY.to_vec());
+    let found = bench.package(&[&rich, &wrong]);
+    assert!(found.reason.as_deref() == Some("transaction failed") && told(&found).1[0] == "new", "{found:?}");
+    assert!(bench.has(&rich) && !bench.has(&wrong) && bench.pool.len() == 2);
+}
+
+#[test]
+fn a_package_has_a_form() {
+    let mut bench = Bench::new(130);
+    let parents: Vec<Tx> = (1..=25).map(|at| spend(&[bench.coin(at)], &[REWARD - 1000])).collect();
+    let all: Vec<OutPoint> = parents.iter().map(|tx| out(tx, 0)).collect();
+    let child = spend(&all[..24], &[REWARD]);
+    let stranger = spend(&[bench.coin(27)], &[REWARD - 1000]);
+    let rival = spend(&[bench.coin(1)], &[REWARD - 3000]);
+    let both = spend(&[all[0], out(&rival, 0)], &[REWARD]);
+    let mut large = parents[..2].to_vec();
+    for tx in &mut large {
+        tx.outputs.push(TxOut { value: 0, script: [&[0x6a], vec![0x51; 51_000].as_slice()].concat() });
+    }
+    let of_large = spend(&[out(&large[0], 0), out(&large[1], 0)], &[REWARD]);
+    let before = whole(&mut bench);
+    let many: Vec<&Tx> = parents.iter().chain([&child]).collect();
+    for (txs, reason) in [
+        (many, "package-too-many-transactions"),
+        (vec![&large[0], &large[1], &of_large], "package-too-large"),
+        (vec![&parents[0], &parents[0], &child], "package-contains-duplicates"),
+        (vec![&child, &parents[0]], "package-not-sorted"),
+        (vec![&parents[0], &rival, &both], "conflict-in-package"),
+        (vec![&parents[0], &stranger], "package-not-child-with-parents"),
+        (vec![], "package-not-child-with-parents"),
+    ] {
+        assert_eq!(told(&bench.package(&txs)), (reason, vec![]));
+        assert_eq!(whole(&mut bench), before);
+    }
+    let most: Vec<&Tx> = parents[..24].iter().chain([&child]).collect();
+    assert_eq!(told(&bench.package(&most)), ("ok", vec!["new"; 25]));
+}
+
+#[test]
+fn a_pair_replaces_what_pays_less() {
+    let mut bench = Bench::new(110);
+    let old = spend(&[bench.coin(1)], &[REWARD - 1000]);
+    let after = spend(&[out(&old, 0)], &[REWARD - 2000]);
+    assert_eq!((bench.admit(&old), bench.admit(&after)), ("ok".to_string(), "ok".to_string()));
+    let poor = spend(&[bench.coin(1)], &[REWARD - 1]);
+    let child = |fee: i64| spend(&[out(&poor, 0)], &[REWARD - 1 - fee]);
+    let before = whole(&mut bench);
+    // It pays for the 2,000 that leave, and for its own 192 bytes.
+    assert_eq!(told(&bench.package(&[&poor, &child(2018)])).0, "package RBF failed: insufficient anti-DoS fees");
+    let (second, free) = (spend(&[bench.coin(2)], &[REWARD]), spend(&[bench.coin(3)], &[REWARD - 1000]));
+    let three = spend(&[out(&poor, 0), out(&second, 0)], &[REWARD]);
+    assert_eq!(told(&bench.package(&[&poor, &second, &three])).0, "package RBF failed: package must be 1-parent-1-child");
+    assert_eq!(whole(&mut bench), before);
+    // A parent that pays more than the pair, but not enough to replace anything by itself.
+    let first = spend(&[bench.coin(1)], &[REWARD - 2005]);
+    let after_it = spend(&[out(&first, 0)], &[REWARD - 2020]);
+    assert_eq!(told(&bench.package(&[&first, &after_it])).0, "package RBF failed: package feerate is less than or equal to parent feerate");
+    assert_eq!(whole(&mut bench), before);
+    let answer = bench.package(&[&poor, &child(2019)]);
+    assert_eq!(told(&answer), ("ok", vec!["new"; 2]));
+    let gone = |verdict: &Verdict| match verdict {
+        Verdict::New { replaced, .. } => replaced.iter().copied().collect::<BTreeSet<Hash>>(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(gone(&answer.verdicts[0]), [old.txid(), after.txid()].into());
+    assert!(gone(&answer.verdicts[1]).is_empty() && !bench.has(&old) && !bench.has(&after) && bench.pool.len() == 2);
+    // Not with a parent in the pool.
+    assert_eq!(bench.admit(&free), "ok");
+    let next = spend(&[bench.coin(1)], &[REWARD - 2]);
+    let its_child = spend(&[out(&next, 0), out(&free, 0)], &[REWARD]);
+    let found = bench.package(&[&next, &its_child]);
+    assert_eq!(told(&found).0, "package RBF failed: new transaction cannot have mempool ancestors");
+}
+
+#[test]
+fn a_package_keeps_the_rules_of_version_three_and_of_dust() {
+    let of_three = |from: &[OutPoint], values: &[i64]| Tx { version: 3, ..spend(from, values) };
+    let mut bench = Bench::new(110);
+    let poor = of_three(&[bench.coin(1)], &[REWARD]);
+    let other = of_three(&[bench.coin(2)], &[REWARD]);
+    let before = whole(&mut bench);
+    let of_two = spend(&[out(&poor, 0)], &[REWARD - 2000]);
+    assert_eq!(told(&bench.package(&[&poor, &of_two])).0, "TRUC-violation");
+    let both = of_three(&[out(&poor, 0), out(&other, 0)], &[2 * REWARD - 5000]);
+    assert_eq!(told(&bench.package(&[&poor, &other, &both])).0, "TRUC-violation");
+    let mut large = of_three(&[out(&poor, 0)], &[REWARD - 50_000]);
+    large.outputs.push(TxOut { value: 0, script: [&[0x6a], vec![0x51; 950].as_slice()].concat() });
+    assert_eq!(told(&bench.package(&[&poor, &large])).0, "TRUC-violation");
+    // Dust without a fee needs a child that spends it.
+    let dusty = of_three(&[bench.coin(3)], &[REWARD, 0]);
+    let careless = of_three(&[out(&dusty, 0)], &[REWARD - 2000]);
+    assert_eq!(told(&bench.package(&[&dusty, &careless])), ("unspent-dust", vec!["min relay fee not met", "missing-ephemeral-spends"]));
+    assert_eq!(whole(&mut bench), before);
+    let careful = of_three(&[out(&dusty, 0), out(&dusty, 1)], &[REWARD - 2000]);
+    assert_eq!(told(&bench.package(&[&dusty, &careful])), ("ok", vec!["new"; 2]));
+    assert_eq!(told(&bench.package(&[&poor, &of_three(&[out(&poor, 0)], &[REWARD - 2000])])), ("ok", vec!["new"; 2]));
+}
+
+#[test]
+fn a_package_makes_no_third_generation_of_version_three() {
+    let of_three = |from: &[OutPoint], values: &[i64]| Tx { version: 3, ..spend(from, values) };
+    let mut bench = Bench::new(110);
+    let top = of_three(&[bench.coin(1)], &[REWARD / 2, REWARD / 2 - 1000]);
+    assert_eq!(bench.admit(&top), "ok");
+    let poor = of_three(&[out(&top, 0)], &[REWARD / 2]);
+    let child = of_three(&[out(&poor, 0)], &[REWARD / 2 - 5000]);
+    let missing = "bad-txns-inputs-missingorspent";
+    assert_eq!(told(&bench.package(&[&poor, &child])), ("TRUC-violation", vec!["min relay fee not met", missing]));
+    // Nor does one of a package drive out another child.
+    assert_eq!(bench.admit(&of_three(&[out(&top, 1)], &[REWARD / 2 - 2000])), "ok");
+    assert_eq!(told(&bench.package(&[&poor, &child])), ("transaction failed", vec!["TRUC-violation", missing]));
+    // After one that is wrong by itself, the others aren't looked at together.
+    let mut wrong = spend(&[bench.coin(2)], &[REWARD - 1000]);
+    wrong.inputs[0].witness = vec![vec![1], ANY.to_vec()];
+    let last = spend(&[out(&wrong, 0), out(&poor, 0)], &[REWARD]);
+    assert_eq!(told(&bench.package(&[&wrong, &poor, &last])).1[1..], ["min relay fee not met", missing]);
+    assert_eq!(bench.pool.len(), 2);
+}
+
+#[test]
+fn a_package_may_be_too_much_for_a_full_pool() {
+    let mut bench = Bench::new(110);
+    let good: Vec<Tx> = (3..6).map(|at| spend(&[bench.coin(at)], &[REWARD - 10_000])).collect();
+    good.iter().for_each(|tx| assert_eq!(bench.admit(tx), "ok"));
+    bench.pool.limit = bench.pool.memory();
+    let poor = spend(&[bench.coin(1)], &[REWARD]);
+    let child = spend(&[out(&poor, 0)], &[REWARD - 1000]);
+    assert_eq!(told(&bench.package(&[&poor, &child])), ("transaction failed", vec!["mempool full"; 2]));
+    assert!(bench.pool.len() == 3 && good.iter().all(|tx| bench.has(tx)));
 }

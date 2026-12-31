@@ -188,7 +188,7 @@ impl<D: Disk> Peers<D> {
                 self.relay.hints.forget(&txid);
                 self.relay.orphans.remove(&wtxid);
             }
-            (Why::Other, _) => {
+            (Why::Fee | Why::Other, _) => {
                 self.relay.refused.add(&wtxid, MAX_RECENT);
                 self.relay.orphans.remove(&wtxid);
             }

@@ -1345,7 +1345,7 @@ fn who_wants_to_hear_of_what() {
     node.received(3, "version", &Version { relay: false, ..version(5) }.encode(), now).unwrap();
     node.received(3, "verack", &[], now).unwrap();
     let (cheap, dear) = (spend(&all[0].txs[0], 96, 0), spend(&all[1].txs[0], 97, 0));
-    let size = node.pool.plan(&node.chain, &cheap, now / 1000).unwrap().entry.size();
+    let size = node.pool.plan(&node.chain, &cheap, now / 1000).unwrap().size();
     assert_eq!(size, 96);
     for least in [1001i64, -1, i64::MAX, 21_000_000 * 100_000_000 + 1] {
         node.received(1, "feefilter", &least.to_le_bytes(), now).unwrap();
