@@ -12,6 +12,7 @@ use peer::wire::{AGENT, VERSION};
 use peer::{service_names, Peers};
 use pool::policy::{fee_at, form_of};
 use pool::{Entry, Pool, Refusal, Why, LIMIT, MAX_CLUSTER, MAX_CLUSTER_WEIGHT, MIN_RATE};
+use prim::Reader;
 use script::{next_op, MAX_BLOCK_WEIGHT, MAX_MONEY, MAX_SCRIPT, OP_RETURN};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use store::disk::Disk;
@@ -334,7 +335,7 @@ pub fn call<D: Disk>(peers: &mut Peers<D>, since: i64, now: i64, method: &str, p
         "sendrawtransaction" => send(peers, &given, now)?,
         "stop" => text("raBTC stopping"),
         "submitblock" => {
-            let block = unhex(given.text(0)).and_then(|bytes| Block::decode(&bytes).ok());
+            let block = unhex(given.text(0)).and_then(|bytes| Block::read(&mut Reader::new(&bytes)).ok());
             let Some(block) = block else { return Ok(fault(UNREADABLE, "Block decode failed")?) };
             peers.submit_block(block, now)?.map_or(Json::Null, text)
         }

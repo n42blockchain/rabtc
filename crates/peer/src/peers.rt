@@ -619,8 +619,7 @@ impl<D: Disk> Peers<D> {
     }
 
     fn block(&mut self, id: u64, input: &mut Reader, now: i64) -> Result<(), Trouble> {
-        let bytes = input.take(input.remaining())?;
-        let block = Block::decode(bytes)?;
+        let block = Block::read(input)?;
         let hash = block.header.hash();
         let known = self.chain.find(&hash);
         let is_wanted = known.is_some_and(|at| self.in_flight.contains_key(&at));

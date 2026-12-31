@@ -541,6 +541,31 @@ fn a_block_has_no_more_than_it_may() {
     assert_eq!(bench.pool.len(), 4);
 }
 
+/// As `GetMinimumTime` of Core.
+#[test]
+fn earliest_times_of_a_block() {
+    let least = |bench: &Bench| {
+        let template = bench.pool.template(&bench.chain, &ANY, 0);
+        assert_eq!(template.block.header.time as i64, template.min_time);
+        template.min_time
+    };
+    let usual = |bench: &Bench| bench.chain.median_time(bench.chain.tip()) + 1;
+    let mut bench = Bench::new(142);
+    assert_eq!(least(&bench), usual(&bench));
+    // The first block of a period may be 10 minutes earlier than the one before it.
+    bench.mine();
+    assert_eq!(least(&bench), bench.now - 600);
+    // The last may not be earlier than the first, which comes from the future here.
+    bench.now += 1_000_000;
+    bench.mine();
+    let first = bench.now;
+    bench.now -= 1_000_000;
+    (145..286).for_each(|_| bench.mine());
+    assert_eq!(least(&bench), usual(&bench));
+    bench.mine();
+    assert_eq!(least(&bench), first);
+}
+
 #[test]
 fn forms_of_outputs() {
     let key = [&[2], [7; 32].as_slice()].concat();

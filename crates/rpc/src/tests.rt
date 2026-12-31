@@ -7,7 +7,7 @@ use crate::shape::{asm, difficulty, double};
 use base::block::Block;
 use base::json::{parse, Json};
 use base::tx::{Tx, TxIn, TxOut};
-use base::unhex;
+use base::{hex, unhex};
 use chain::{is_enough, Chain, Coin, MAIN, REGTEST, SIGNET};
 use peer::Peers;
 use script::OP_RETURN;
@@ -108,6 +108,9 @@ fn answers_as_core_gives_them() {
         }
     }
     assert!(count > 400);
+    // Core lets go what stands behind a block.
+    let known = [REGTEST.genesis().encode(), vec![0]].concat();
+    assert_eq!(result(&mut node, "submitblock", &format!("[\"{}\"]", hex(&known))), "\"duplicate\"");
 }
 
 /// Leaves out what depends on the program and not on the state.

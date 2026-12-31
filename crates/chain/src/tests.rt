@@ -531,13 +531,18 @@ const GOOD: &str = "Ok(true)";
 /// A chain with this many blocks, whose coinbases it gives by height.
 fn grown(network: Network, count: u32) -> (Chain<Side>, Vec<Tx>) {
     let mut chain = open(network);
-    let mut coinbases = vec![network.genesis().txs[0].clone()];
+    let coinbases = grow(&mut chain, count);
+    (chain, coinbases)
+}
+
+fn grow(chain: &mut Chain<Side>, count: u32) -> Vec<Tx> {
+    let mut coinbases = vec![chain.network().genesis().txs[0].clone()];
     for _ in 0..count {
-        let block = child(&chain, chain.tip(), &[]);
-        assert_eq!(give(&mut chain, &block), GOOD);
+        let block = child(chain, chain.tip(), &[]);
+        assert_eq!(give(chain, &block), GOOD);
         coinbases.push(block.txs[0].clone());
     }
-    (chain, coinbases)
+    coinbases
 }
 
 #[test]
@@ -966,6 +971,11 @@ fn blocks_that_nobody_asked_for() {
 #[test]
 fn a_bad_block_spoils_what_follows_it() {
     let (mut chain, _) = grown(REGTEST, 3);
+    // If only the last header fails, the one before it leads again.
+    let mut alone = child(&chain, 3, &[]);
+    alone.txs[0].outputs[0].value += 1;
+    assert_eq!(give(&mut chain, &seal(alone)), "bad-cb-amount");
+    assert_eq!(chain.leading(), [0, 1, 2, 3]);
     let mut bad = child(&chain, 1, &[]);
     bad.txs[0].outputs[0].value += 1;
     let bad = seal(bad);
@@ -986,9 +996,24 @@ fn a_bad_block_spoils_what_follows_it() {
 }
 
 #[test]
+fn a_bad_block_stays_bad_after_a_start() {
+    let disk = FaultyDisk::new(1);
+    let open_it = || Chain::open(sides(&disk), REGTEST, 1 << 30).unwrap();
+    let mut chain = open_it();
+    let mut bad = child(&chain, 0, &[]);
+    bad.txs[0].outputs[0].value += 1;
+    let bad = seal(bad);
+    assert_eq!(give(&mut chain, &bad), "bad-cb-amount");
+    drop(chain);
+    assert_eq!(give(&mut open_it(), &bad), "duplicate-invalid");
+}
+
+#[test]
 fn many_spent_coins() {
     // 500 coins of nearly 10,000 bytes each, which is more than a record holds.
-    let (mut chain, coinbases) = grown(REGTEST, 105);
+    let disk = FaultyDisk::new(1);
+    let mut chain = Chain::open(sides(&disk), REGTEST, 1 << 30).unwrap();
+    let coinbases = grow(&mut chain, 105);
     let piece = [[0x4d, 0x08, 0x02].as_slice(), &[0; 520], &[0x75]].concat();
     let script = [piece.repeat(19), vec![TRUE]].concat();
     let mut inputs = Vec::new();
@@ -1006,7 +1031,9 @@ fn many_spent_coins() {
     let block = child(&chain, chain.tip(), &[pay(inputs, 0)]);
     assert_eq!(give(&mut chain, &block), GOOD);
     assert_eq!(all_coins(&chain).len(), before - 500 + 2);
-    // A better chain on the side brings them back.
+    // A better chain on the side brings them back, also after a start.
+    drop(chain);
+    let mut chain = Chain::open(sides(&disk), REGTEST, 1 << 30).unwrap();
     let mut side = child(&chain, chain.find(&block.header.previous).unwrap(), &[]);
     side.header.time += 1;
     let side = seal(side);
@@ -1489,7 +1516,7 @@ fn a_table_forgets_what_is_gone() {
     }
     // What is left are small files, each with one entry at the most.
     let names = disk.list().unwrap();
-    assert!(names.iter().all(|name| disk.length(name).unwrap() < 200), "{names:?}");
+    assert!(!names.is_empty() && names.iter().all(|name| disk.length(name).unwrap() < 200), "{names:?}");
 }
 
 #[test]

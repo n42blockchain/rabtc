@@ -164,6 +164,7 @@ fn forms_of_transactions() {
 #[test]
 fn base58_of_core() {
     let rows = vectors("base58_encode_decode.json");
+    assert_eq!(rows.list().unwrap().len(), 21);
     for row in rows.list().unwrap() {
         let row = row.list().unwrap();
         assert_eq!(base58(&bytes(&row[0])), row[1].text().unwrap());
@@ -225,6 +226,7 @@ fn addresses_of_core() {
     }
     assert!(count > 40, "{count}");
     let wrong = vectors("key_io_invalid.json");
+    assert_eq!(wrong.list().unwrap().len(), 70);
     for row in wrong.list().unwrap() {
         let text = row.list().unwrap()[0].text().unwrap();
         for prefixes in [MAIN, TEST, REGTEST] {
@@ -300,6 +302,7 @@ fn outputs_of_bip_341() {
     let file = vectors("bip341_wallet_vectors.json");
     let rows = member(&file, &["scriptPubKey"]).list().unwrap();
     assert_eq!(rows.len(), 7);
+    let mut controls = 0;
     for row in rows {
         let inner = array(member(row, &["given", "internalPubkey"]).text().unwrap());
         let tree = member(row, &["given", "scriptTree"]);
@@ -312,8 +315,10 @@ fn outputs_of_bip_341() {
         assert_eq!(script[2..], key);
         for control in row.get("expected").unwrap().get("scriptPathControlBlocks").and_then(|list| list.list()).unwrap_or(&[]) {
             assert_eq!(bytes(control)[0] & 1 == 1, is_odd);
+            controls += 1;
         }
     }
+    assert_eq!(controls, 12);
 }
 
 #[test]

@@ -441,8 +441,11 @@ fn an_unknown_block_makes_us_ask() {
     assert_eq!(names(&played.say("inv", &other, now + 2 * MINUTE + 1)), ["getheaders"]);
     let answers = played.say("headers", &headers_of(&all[29..]), now);
     assert_eq!(items(&answers, "getdata"), [(MSG_BLOCK | WITNESS, all[29].header.hash())]);
-    played.say("block", &all[29].encode(), now);
+    // Bytes behind the block are let go, as in Core.
+    played.say("block", &[all[29].encode(), vec![1, 2, 3]].concat(), now);
     assert_eq!(height(&played.node), 30);
+    let chain = &played.node.chain;
+    assert_eq!(chain.block(chain.tip()).unwrap(), all[29]);
 }
 
 #[test]

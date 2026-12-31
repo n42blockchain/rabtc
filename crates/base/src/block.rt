@@ -54,9 +54,13 @@ pub struct Block {
 impl Block {
     pub fn decode(bytes: &[u8]) -> Result<Block, DecodeError> {
         let mut input = Reader::new(bytes);
-        let block = Block { header: Header::read(&mut input)?, txs: read_list(&mut input, Tx::read)? };
+        let block = Block::read(&mut input)?;
         input.finish()?;
         Ok(block)
+    }
+
+    pub fn read(input: &mut Reader) -> Result<Block, DecodeError> {
+        Ok(Block { header: Header::read(input)?, txs: read_list(input, Tx::read)? })
     }
 
     pub fn encode(&self) -> Vec<u8> {
