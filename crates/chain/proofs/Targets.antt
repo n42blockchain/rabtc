@@ -1,0 +1,103 @@
+mod Targets where
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.chain.specs use meant
+from native.Bits use bit_and-two-pow-sub-one
+from native.List use get_elem?, length, length-set, replicate, set
+from native.Nat use div-le_self, mul-le-mul, one-le-pow, pow-add, pow-le-pow_right
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- A byte that was 0 adds its own worth.
+pub with_byte : (bytes : List ℕ) (at byte : ℕ) → get_elem? bytes at ≡ some 0
+    → of_big_endian (set bytes at byte) ≡ of_big_endian bytes + byte * 256 ^ (length bytes - 1 - at)
+with_byte [] at byte was = grind
+with_byte (old ∷ rest) zero byte was = grind
+with_byte (old ∷ rest) (suc at) byte was = grind (length-set, with_byte rest at byte)
+
+-- The digits, moved by a size below 3 or above it.
+pub moved : (word size : ℕ)
+    → word * 256 ^ (size - 3) / 256 ^ (3 - size) ≡ word / 2 ^ (8 * (3 - size)) * 256 ^ (size - 3)
+moved word zero = omega
+moved word (suc zero) = omega
+moved word (suc (suc zero)) = omega
+moved word (suc (suc (suc more))) = grind
+
+-- One more byte of the digits.
+pub one_more : (word at first : ℕ) → at < 3
+    → word % 256 ^ (at + 1) * 256 ^ first
+      ≡ word % 256 ^ at * 256 ^ first + word / 2 ^ (8 * at) % 256 * 256 ^ (first + at)
+one_more word at first less = ap (λ digits. digits * 256 ^ first) (split at less) ∙ grind (pow-add 256 first at)
+  where
+  split : (at : ℕ) → at < 3 → word % 256 ^ (at + 1) ≡ word % 256 ^ at + word / 2 ^ (8 * at) % 256 * 256 ^ at
+  split zero _ = omega
+  split (suc zero) _ = omega
+  split (suc (suc zero)) _ = omega
+  split (suc (suc (suc _))) less = omega
+
+pub below_all : (bytes : List ℕ) → ((at byte : ℕ) → get_elem? bytes at ≡ some byte → byte < 256)
+    → of_big_endian bytes < 256 ^ length bytes
+below_all [] _ = grind
+below_all (byte ∷ rest) each =
+    let here : byte < 256 = each 0 byte refl in
+    let there = below_all rest λ at. each (suc at) in
+    let more : (byte + 1) * 256 ^ length rest ≤ 256 * 256 ^ length rest = mul-le-mul (omega only here) (omega only) in
+    grind
+
+pub all_zeros : (count : ℕ) → of_big_endian (replicate count 0) ≡ 0
+unfolding replicate
+all_zeros zero = refl
+all_zeros (suc count) = omega only (all_zeros count)
+
+pub zero_at : (count at : ℕ) → at < count → get_elem? {A = ℕ} (replicate count 0) at ≡ some 0
+unfolding replicate
+zero_at zero at less = absurd (omega only less)
+zero_at (suc count) zero _ = refl
+zero_at (suc count) (suc at) less = zero_at count at (omega only less)
+
+pub is_meant : {bits size word shift first : ℕ} → size ≡ bits / 2 ^ 24 → shift ≡ 3 - size → first ≡ size - 3
+    → word ≡ bit_and bits 8388607 / 2 ^ (8 * shift) → meant bits ≡ word * 256 ^ first
+is_meant {bits} is_size is_shift is_first is_word =
+    moved (bits % 2 ^ 23) (bits / 2 ^ 24)
+      ∙ rw (is_word, is_shift, is_first, is_size, bit_and-two-pow-sub-one 23 bits)
+
+-- Digits that begin beyond the 32 bytes.
+pub too_large : (word at first : ℕ) → at < 3 → 31 < first + at → ¬ (word / 2 ^ (8 * at) % 256 ≡ 0)
+    → 2 ^ 256 ≤ word * 256 ^ first
+too_large word at first less beyond is_digit =
+    let digits : 256 ^ at ≤ word = large at less is_digit in
+    let whole : 256 ^ at * 256 ^ first ≤ word * 256 ^ first = mul-le-mul digits (omega only) in
+    let least : 256 ^ 32 ≤ 256 ^ (at + first) =
+      pow-le-pow_right (omega only) {i = 32} {j = at + first} (omega only beyond) in
+    grind (pow-add 256 at first)
+  where
+  large : (at : ℕ) → at < 3 → ¬ (word / 2 ^ (8 * at) % 256 ≡ 0) → 256 ^ at ≤ word
+  large zero _ is_digit = omega
+  large (suc zero) _ is_digit = omega
+  large (suc (suc zero)) _ is_digit = omega
+  large (suc (suc (suc _))) less _ = omega
+
+-- After the last digit.
+pub all_digits : (word first : ℕ) → word < 2 ^ 23 → word % 256 ^ 3 * 256 ^ first ≡ word * 256 ^ first
+all_digits word first small = ap (λ digits. digits * 256 ^ first) (omega only small)
+
+pub not_zero : (word first : ℕ) → ¬ (word ≡ 0) → ¬ (word * 256 ^ first ≡ 0)
+not_zero word first some_digit is_none =
+    let least : 1 * 1 ≤ word * 256 ^ first =
+      mul-le-mul {n₁ = 1} (omega only some_digit) (one-le-pow first 256 (omega only)) in
+    omega only (least, is_none)
+
+pub is_small : {bits word shift : ℕ} → word ≡ bit_and bits 8388607 / 2 ^ (8 * shift) → word < 2 ^ 23
+is_small {bits} {shift = shift} is_word =
+    let less = div-le_self (bit_and bits 8388607) (2 ^ (8 * shift)) in
+    let masked = bit_and-two-pow-sub-one 23 bits in
+    omega only (is_word, less, masked)
+
+pub others_stay : (bytes : List ℕ) (at byte place : ℕ) → place < at
+    → get_elem? (set bytes at byte) place ≡ get_elem? bytes place
+others_stay _ zero _ _ less = absurd (omega only less)
+others_stay [] (suc _) _ _ _ = refl
+others_stay (_ ∷ _) (suc _) _ zero _ = refl
+others_stay (_ ∷ rest) (suc at) byte (suc place) less = others_stay rest at byte place (omega only less)

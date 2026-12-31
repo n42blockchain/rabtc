@@ -1,7 +1,8 @@
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌%◌, ◌-◌, ◌≤◌
 from Rattle.base.types use tx-TxOut
 from Rattle.chain.types use coins-Coin
-from RattleGenerated.Prelude use List, [], cond, ltb, pos, ℤ, ⊤, ◌*◌, ◌+ℤ◌, ◌/◌, ◌^◌, ◌∷◌, ◌≤ℤ◌
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from RattleGenerated.Prelude use List, [], cond, ltb, pos, ℤ, ⊤, ◌*◌, ◌+ℤ◌, ◌/◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤ℤ◌, ◌⊎◌
 
 -- `GetBlockSubsidy` of Core: 50 coins, halved after each interval, and nothing from the 64th halving on.
 abbrev pub subsidy : ℕ → ℕ → ℤ
@@ -22,3 +23,15 @@ coins_fit _ [] = ⊤
 coins_fit before (coin ∷ rest) =
   (pos 0 ≤ℤ coin.output.value) × (coin.output.value ≤ℤ pos (21000000 * 100000000)) ×
   (before +ℤ coin.output.value ≤ℤ pos (21000000 * 100000000)) × coins_fit (before +ℤ coin.output.value) rest
+
+-- `SetCompact` of Core. The first byte is a size in bytes, and the last 23 bits are the
+-- first digits of a number of that size.
+abbrev pub meant : ℕ → ℕ
+meant compact = compact % 2 ^ 23 * 256 ^ (compact / 2 ^ 24 - 3) / 256 ^ (3 - compact / 2 ^ 24)
+
+-- What `CheckProofOfWork` refuses before it looks at the limit: the bit of the sign, zero, and more than 256 bits.
+abbrev pub is_no_target : ℕ → Type 0
+is_no_target compact = (compact / 2 ^ 23 % 2 ≡ 1) ⊎ (meant compact ≡ 0) ⊎ (2 ^ 256 ≤ meant compact)
+
+abbrev pub stands_for : ℕ → List ℕ → Type 0
+stands_for compact target = of_big_endian target ≡ meant compact

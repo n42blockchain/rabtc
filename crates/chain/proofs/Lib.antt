@@ -1,0 +1,78 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+pub mod Targets
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.chain.crate.needs use
+    work-target_of-loop-at-init-goal, work-target_of-loop-at-preserved-goal, work-target_of-returns-clause-none-goal,
+    work-target_of-returns-clause-some-goal, work-target_of-returns-then-add-gt31-clause-none-goal,
+    work-target_of-returns-then-shr-eq1-clause-none-goal
+from Rattle.chain.crate.proofs.Targets use
+    all_digits, all_zeros, below_all, is_meant, is_small, not_zero, one_more, others_stay, too_large, with_byte, zero_at
+from Rattle.chain.specs use stands_for
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from RattleLanguage.Target use address_space
+from RattleStatements.ThisTarget use usize_bits_cases
+from native.Bits use bit_and-two-pow-sub-one
+from native.Nat use mod-eq_of_lt
+from std.Logic use inl, inr
+from std.Option use none-ne-some, some-injective
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub work-target_of-returns-then-shr-eq1-clause-none {𝓁} : work-target_of-returns-then-shr-eq1-clause-none-goal {𝓁}
+work-target_of-returns-then-shr-eq1-clause-none known =
+    (λ _. elim known.after-if-word-eq0-2.branch [
+      | inl way ↦ inr (inl (is_meant known.size.is known.saturating_sub.ensures.value refl known.word.is
+          ∙ grind (way.if-word-eq0.is)))
+      | inr way ↦ inl (sym (bit_and-two-pow-sub-one 1 (known.args.bits / 2 ^ 23)) ∙ way.if-shr-eq1.is)
+    ], λ _. refl)
+
+pub work-target_of-loop-at-init {𝓁} : work-target_of-loop-at-init-goal {𝓁}
+work-target_of-loop-at-init known =
+    (all_zeros 32 ∙ grind, λ place before. zero_at 32 place (omega only before))
+
+pub work-target_of-returns-then-add-gt31-clause-none {𝓁} : work-target_of-returns-then-add-gt31-clause-none-goal {𝓁}
+work-target_of-returns-then-add-gt31-clause-none known =
+    let whole = is_meant known.size.is known.saturating_sub.ensures.value known.saturating_sub-2.ensures.value
+      known.word.is in
+    (λ _. inr (inr (rw whole (too_large _ _ _ known.loop-at-test.is known.if-add-gt31.is
+      λ none. known.if-byte-ne0.is (known.byte.is ∙ none)))), λ _. refl)
+
+pub work-target_of-loop-at-preserved {𝓁} : work-target_of-loop-at-preserved-goal {𝓁}
+work-target_of-loop-at-preserved known =
+    let at = known.loop-at.at in
+    let next : (at + 1) % address_space known.target ≡ at + 1 =
+      mod-eq_of_lt (grind (known.target-width, usize_bits_cases)) in
+    let more = one_more known.word.result at known.saturating_sub-2.result known.loop-at-test.is in
+    rw next (elim known.if-byte-ne0.branch [
+      | inl way ↦
+        let here = known.loop-at.invariant.1 (31 - (known.saturating_sub-2.result + at))
+          (omega only way.if-add-gt31.is) in
+        (rw way.target-is (with_byte known.loop-at.target _ known.byte.result here
+          ∙ grind (known.loop-at.invariant.0, more, known.byte.is, known.ranges-loop-at.target-length,
+            way.if-add-gt31.is)),
+        λ place before. rw way.target-is (others_stay _ _ _ place (omega only (before, way.if-add-gt31.is))
+          ∙ known.loop-at.invariant.1 place (omega only before)))
+      | inr way ↦ (rw way.target-is (known.loop-at.invariant.0 ∙ grind (more, known.byte.is, way.if-byte-ne0.is)),
+        λ place before. rw way.target-is (known.loop-at.invariant.1 place (omega only before)))
+    ])
+
+pub work-target_of-returns-clause-some {𝓁} : work-target_of-returns-clause-some-goal {𝓁}
+work-target_of-returns-clause-some known target is =
+    let last : known.loop-at.at ≡ 3 = omega only (known.loop-at.is-between, known.loop-at-test.is) in
+    subst (stands_for known.args.bits) (some-injective _ _ is)
+      (rw last at (known.loop-at.invariant.0) ∙ all_digits _ _ (is_small known.word.is)
+        ∙ sym (is_meant known.size.is known.saturating_sub.ensures.value known.saturating_sub-2.ensures.value
+          known.word.is))
+
+pub work-target_of-returns-clause-none {𝓁} : work-target_of-returns-clause-none-goal {𝓁}
+work-target_of-returns-clause-none known =
+    let whole = is_meant known.size.is known.saturating_sub.ensures.value known.saturating_sub-2.ensures.value
+      known.word.is in
+    let worth = work-target_of-returns-clause-some known known.loop-at.target refl in
+    let below = below_all known.loop-at.target known.ranges-loop-at.target-items in
+    (λ is. absurd (none-ne-some _ (sym is)), λ claim. absurd (elim claim [
+      | inl sign ↦ known.if-shr-eq1.is (bit_and-two-pow-sub-one 1 (known.args.bits / 2 ^ 23) ∙ sign)
+      | inr (inl zero) ↦ not_zero _ _ known.if-word-eq0.is (sym whole ∙ zero)
+      | inr (inr large) ↦ grind only (large, worth, below, known.ranges-loop-at.target-length)
+    ]))

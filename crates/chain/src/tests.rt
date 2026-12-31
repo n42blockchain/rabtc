@@ -161,10 +161,6 @@ fn compact_targets() {
         assert_eq!(hex(&target), format!("{end:0>64}"));
         assert_eq!(bits_of(&target), again);
     }
-    // The largest ones that fit, where the digits stand in the last places.
-    assert_eq!(target_of(0x2100_ffff).map(|target| target[..3].to_vec()), Some(vec![0xff, 0xff, 0]));
-    assert_eq!(target_of(0x2200_00ff).map(|target| target[..2].to_vec()), Some(vec![0xff, 0]));
-    assert_eq!(target_of(0x2101_0000), None);
 }
 
 #[test]

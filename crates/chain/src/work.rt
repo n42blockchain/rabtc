@@ -6,16 +6,24 @@ use base::Hash;
 pub type Work = [u8; 32];
 
 /// The target that a header's bits stand for. `None` if it is negative, zero or too large.
-pub fn target_of(bits: u32) -> Option<[u8; 32]> {
-    let size = (bits >> 24) as usize;
-    let word = if size < 3 { (bits & 0x7f_ffff) >> (8 * (3 - size)) } else { bits & 0x7f_ffff };
-    if word == 0 || bits & 0x80_0000 != 0 {
+#[total]
+pub fn target_of(bits: u32) -> Option<[u8; 32]>
+    ensures some { (target : List ℕ) → result ≡ Some target → specs.stands_for bits target }
+    ensures none { result ≡ None ↔ specs.is_no_target bits }
+{
+    let size = bits >> 24;
+    let word = (bits & 0x7f_ffff) >> (8 * 3u32.saturating_sub(size));
+    if word == 0 || bits >> 23 & 1 == 1 {
         return None;
     }
-    let mut target = [0u8; 32];
-    for (at, byte) in word.to_le_bytes().into_iter().enumerate() {
+    let (mut target, first) = ([0u8; 32], size.saturating_sub(3) as usize);
+    for at in 0..3usize {
+        let byte = (word >> (8 * at)) as u8;
         if byte != 0 {
-            *target.get_mut(31usize.checked_sub(size.max(3) - 3 + at)?)? = byte;
+            if first + at > 31 {
+                return None;
+            }
+            target[31 - (first + at)] = byte;
         }
     }
     Some(target)
