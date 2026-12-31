@@ -116,6 +116,8 @@ struct Mode {
     is_back: bool,
     /// Their scripts are good.
     is_verified: bool,
+    /// Several are only asked about: each has to pay for itself, and none replaces another.
+    is_test: bool,
     /// None may pay more than this.
     most: Option<Rate>,
 }
@@ -151,6 +153,7 @@ impl Stop {
 }
 
 const FAILED: &str = "transaction failed";
+const BAD_SCRIPT: &str = "mempool-script-verify-flag-failed";
 
 /// What became of one transaction of a package.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -174,7 +177,7 @@ fn needs(tx: &Tx, txid: &Hash) -> bool {
     tx.inputs.iter().any(|input| input.from.txid == *txid)
 }
 
-/// What is wrong with the form of a package: it has to be a child, at the end, with some of its parents.
+/// What is wrong with transactions that come together, whatever they are to each other.
 fn wrong_form(txs: &[Tx]) -> Option<&'static str> {
     if txs.len() > MAX_PACKAGE {
         return Some("package-too-many-transactions");
@@ -198,8 +201,12 @@ fn wrong_form(txs: &[Tx]) -> Option<&'static str> {
         }
         spent.extend(own);
     }
-    let is_family = txs.split_last().is_some_and(|(child, _)| ids[..ids.len() - 1].iter().all(|id| needs(child, id)));
-    (!is_family).then_some("package-not-child-with-parents")
+    None
+}
+
+/// Whether it is a child, at the end, with some of its parents.
+fn is_family(txs: &[Tx]) -> bool {
+    txs.split_last().is_some_and(|(child, parents)| parents.iter().all(|tx| needs(child, &tx.txid())))
 }
 
 pub struct Pool {
@@ -364,8 +371,31 @@ impl Pool {
         Ok(plan.entries.remove(0).1)
     }
 
+    /// Whether these could come in, each paying for itself. Gives what is wrong with them as a whole, and what is known of
+    /// each: those after one that fails, and mostly those before it, aren't looked at to the end.
+    pub fn test<D: Disk>(&mut self, chain: &Chain<D>, txs: &[Tx], now: i64) -> Result<(Option<String>, Vec<Option<Result<Entry, Refusal>>>), LogError> {
+        let mut found: Vec<Option<Result<Entry, Refusal>>> = txs.iter().map(|_| None).collect();
+        let is_test = txs.len() > 1;
+        if let Some(reason) = wrong_form(txs).filter(|_| is_test) {
+            return Ok((Some(reason.to_string()), found));
+        }
+        match self.check(chain, txs, now, Mode { is_test, ..Mode::default() }) {
+            Ok(plan) => found = plan.entries.into_iter().map(|(_, entry)| Some(Ok(entry))).collect(),
+            Err(Stop { tx: Some((_, Refusal { why: Why::Disk(error), .. })), .. }) => return Err(error),
+            Err(Stop { tx: Some((at, refusal)), .. }) => {
+                // Scripts come last, so the ones before it are good.
+                if at > 0 && refusal.reason.starts_with(BAD_SCRIPT) {
+                    found.splice(..at, self.test(chain, &txs[..at], now)?.1);
+                }
+                found[at] = Some(Err(refusal));
+            }
+            Err(stop) => return Ok((Some(stop.reason), found)),
+        }
+        Ok((None, found))
+    }
+
     /// What can be said of a transaction without its fee and its scripts. Those before it in a package are the news.
-    fn check_one<D: Disk>(&self, chain: &Chain<D>, tx: &Tx, now: i64, news: &[New]) -> Result<New, Refusal> {
+    fn check_one<D: Disk>(&self, chain: &Chain<D>, tx: &Tx, now: i64, news: &[New], is_test: bool) -> Result<New, Refusal> {
         check_transaction(tx).map_err(refused)?;
         // One outside of a block could make money from nothing.
         if tx.is_coinbase() {
@@ -382,6 +412,9 @@ impl Pool {
         }
         if self.entries.contains_key(&txid) {
             return Err(refused("txn-same-nonwitness-data-in-mempool"));
+        }
+        if is_test && tx.inputs.iter().any(|input| self.is_spent(&input.from)) {
+            return Err(refused("bip125-replacement-disallowed"));
         }
         let Some(coins) = self.coins(chain, tx, news)? else {
             return Err(if chain.coins().has_any(txid, tx.outputs.len())? {
@@ -435,9 +468,9 @@ impl Pool {
         let is_too_much = |entry: &Entry| mode.most.is_some_and(|most| Rate { fee: entry.fee, size: entry.size() as i64 } > most);
         let (mut news, mut conflicts, mut note): (Vec<New>, BTreeSet<Hash>, &str) = (Vec::new(), BTreeSet::new(), "");
         for (at, tx) in txs.iter().enumerate() {
-            let new = self.check_one(chain, tx, now, &news).map_err(|refusal| Stop::of(at, refusal))?;
+            let new = self.check_one(chain, tx, now, &news, mode.is_test).map_err(|refusal| Stop::of(at, refusal))?;
             let size = new.entry.size();
-            if is_single && !mode.is_back {
+            if (is_single || mode.is_test) && !mode.is_back {
                 self.check_fee(new.entry.fee, size, now).map_err(|refusal| Stop::of(at, refusal))?;
             }
             let mut own: BTreeSet<Hash> = tx.inputs.iter().filter_map(|input| self.spenders.get(&input.from).copied()).collect();
@@ -530,7 +563,7 @@ impl Pool {
             if let Some(error) = (0..spent.len()).find_map(check) {
                 let is_stripped = !tx.has_witness() && needs_witness(tx, spent);
                 let why = if is_stripped { Why::Stripped } else { Why::Other };
-                return Err(Stop::of(at, Refusal { reason: format!("mempool-script-verify-flag-failed ({})", error.text()), why }));
+                return Err(Stop::of(at, Refusal { reason: format!("{BAD_SCRIPT} ({})", error.text()), why }));
             }
         }
         Ok(Plan { entries: news.into_iter().map(|new| (new.txid, new.entry)).collect(), replaced, clusters })
@@ -560,8 +593,8 @@ impl Pool {
         }
     }
 
-    /// Whether several transactions break the rules for version 3 by what they are to each other. The last one is the
-    /// child of all others, and each has passed `check_truc`.
+    /// Whether several transactions break the rules for version 3 by what they are to each other. Each has passed
+    /// `check_truc`.
     fn breaks_truc(&self, news: &[New]) -> bool {
         let of_news = |id: &Hash| news.iter().find(|new| new.txid == *id).map(|new| &new.entry);
         let is_truc = |id: &Hash| self.entries.get(id).or_else(|| of_news(id)).is_some_and(|entry| entry.tx.version == 3);
@@ -570,11 +603,9 @@ impl Pool {
             if parents.iter().any(|id| is_truc(id) != is_truc(&new.txid)) {
                 return true;
             }
-            if parents.is_empty() || !is_truc(&new.txid) {
-                return false;
-            }
-            let has_child = news.iter().any(|other| needs(&other.entry.tx, &new.txid));
-            parents.len() > 1 || new.entry.size() > MAX_TRUC_CHILD_SIZE || has_child
+            let Some(parent) = parents.first().filter(|_| is_truc(&new.txid)) else { return false };
+            let is_near = |other: &New| other.txid != new.txid && needs(&other.entry.tx, parent) || needs(&other.entry.tx, &new.txid);
+            parents.len() > 1 || new.entry.size() > MAX_TRUC_CHILD_SIZE || news.iter().any(is_near)
         })
     }
 
@@ -623,7 +654,7 @@ impl Pool {
     /// Takes a child with some of its parents, where the child may pay for them. Each comes in alone if it can, and the
     /// others together or not at all. The estimates of fees don't learn from them.
     pub fn admit_package<D: Disk>(&mut self, chain: &Chain<D>, txs: &[Tx], now: i64, most: Option<Rate>) -> Result<Answer, LogError> {
-        if let Some(reason) = wrong_form(txs) {
+        if let Some(reason) = wrong_form(txs).or_else(|| (!is_family(txs)).then_some("package-not-child-with-parents")) {
             return Ok(Answer { reason: Some(reason.to_string()), verdicts: Vec::new() });
         }
         let mode = Mode { most, ..Mode::default() };
@@ -806,7 +837,7 @@ impl Pool {
         }
         for id in ids {
             let Some(entry) = old.remove(&id) else { continue };
-            let mode = Mode { is_back: true, is_verified: true, most: None };
+            let mode = Mode { is_back: true, is_verified: true, ..Mode::default() };
             match self.check(chain, std::slice::from_ref(&entry.tx), now, mode).map_err(Stop::refusal) {
                 Ok(mut plan) => {
                     let new = &mut plan.entries[0].1;
