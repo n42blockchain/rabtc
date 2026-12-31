@@ -370,6 +370,13 @@ fn edges_of_forms() {
             assert_eq!(spend(Vec::new(), output, Vec::new(), 0), Ok(()));
         }
     }
+    // Of single bytes, those that an operation for a small number pushes are bad, and no others. Core's vectors have
+    // the bad ones, 0 and 0x80.
+    for byte in 0..=255u8 {
+        let expected = if matches!(byte, 1..=16 | 0x81) { Err(Error::MinimalData) } else { Ok(()) };
+        let output = TxOut { value: 0, script: [&[1, byte], script("DROP 1").as_slice()].concat() };
+        assert_eq!(spend(Vec::new(), output, Vec::new(), flags::MINIMALDATA), expected, "{byte}");
+    }
     // Before Taproot, anybody could spend its outputs.
     let output = TxOut { value: 0, script: [&[0x51, 32], [1u8; 32].as_slice()].concat() };
     for witness in [Vec::new(), vec![vec![1]]] {
