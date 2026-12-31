@@ -124,6 +124,10 @@ impl<D: Disk> Coins<D> {
         self.0.changes()
     }
 
+    pub(crate) fn work(&mut self) -> Result<(), LogError> {
+        self.0.work()
+    }
+
     /// Writes the changes to the disk. They count from the snapshot on that has what `write_state` gives then.
     pub(crate) fn save(&mut self) -> Result<(), LogError> {
         self.0.save()

@@ -7,6 +7,7 @@ use base::codec::{read_size, write_size};
 use crypto::sha256;
 use prim::{DecodeError, Reader, Writer};
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use store::disk::Disk;
 use store::log::LogError;
 
@@ -14,12 +15,19 @@ use store::log::LogError;
 const PAGE: usize = 4096;
 /// So much is written at a time.
 const PIECE: usize = 1 << 20;
+/// So much waits for the disk at the most, so that it doesn't take long to make a whole file durable.
+const UNSYNCED: u64 = 64 << 20;
+/// For each change, at least so many entries of older files are joined.
+const LEAST_PACE: u64 = 8;
+/// With so many files, all else waits for them to be joined. The pace is such that it doesn't come to that, unless the
+/// table is opened anew so often that no join gets to its end.
+pub(crate) const MOST_FILES: usize = 24;
 const CHECKSUM: usize = 4;
 /// For each entry in a file, so many bits of its filter, of which each entry sets some.
 const BITS: u64 = 10;
 const PROBES: u64 = 6;
 
-struct File<const K: usize> {
+pub(crate) struct File<const K: usize> {
     number: u64,
     /// The first key of each page and where it starts.
     pages: Vec<([u8; K], u64)>,
@@ -41,10 +49,31 @@ pub struct Table<D, const K: usize> {
     disk: D,
     changes: HashMap<[u8; K], Change>,
     /// The oldest first. An entry in a later one replaces those before.
-    files: Vec<File<K>>,
+    pub(crate) files: Vec<File<K>>,
     /// The files of the owner's last snapshot, which may have to do without the next one.
     before: Vec<u64>,
     next: u64,
+    /// No snapshot names its file before it is whole.
+    pub(crate) join: Option<Join<K>>,
+    /// The changes since the join last went on.
+    news: u64,
+}
+
+/// A file that grows from sorted changes, or from older files that lie side by side and never change.
+pub(crate) struct Join<const K: usize> {
+    file: File<K>,
+    /// Of the files that it will replace.
+    pub(crate) places: Range<usize>,
+    walks: Vec<Walk<K>>,
+    /// How many entries there are still to read, at the most.
+    left: u64,
+    /// How many of them for each change.
+    pace: u64,
+    page: Writer,
+    size: usize,
+    ready: Vec<u8>,
+    written: u64,
+    synced: u64,
 }
 
 type Found<const K: usize> = ([u8; K], Option<Vec<u8>>);
@@ -135,19 +164,19 @@ impl<const K: usize> File<K> {
     }
 }
 
-/// Goes through the entries of a file, or through changes that are sorted already.
-struct Walk<'a, const K: usize> {
-    file: Option<&'a File<K>>,
+/// Goes through the entries of the file at this place, or through changes that are sorted already.
+struct Walk<const K: usize> {
+    file: Option<usize>,
     page: usize,
     found: VecDeque<Found<K>>,
 }
 
-impl<const K: usize> Walk<'_, K> {
+impl<const K: usize> Walk<K> {
     /// Reads on, so that the next entry is there if there is one.
-    fn fill<D: Disk>(&mut self, disk: &D) -> Result<(), LogError> {
+    fn fill<D: Disk>(&mut self, disk: &D, files: &[File<K>]) -> Result<(), LogError> {
         if let (true, Some(file)) = (self.found.is_empty(), self.file) {
-            if self.page < file.pages.len() {
-                self.found = file.read_page(disk, self.page)?.into();
+            if self.page < files[file].pages.len() {
+                self.found = files[file].read_page(disk, self.page)?.into();
                 self.page += 1;
             }
         }
@@ -156,9 +185,9 @@ impl<const K: usize> Walk<'_, K> {
 }
 
 /// The next key of all in their order, with what the first of these says of it.
-fn next_of<D: Disk, const K: usize>(disk: &D, walks: &mut [Walk<K>]) -> Result<Option<Found<K>>, LogError> {
+fn next_of<D: Disk, const K: usize>(disk: &D, files: &[File<K>], walks: &mut [Walk<K>]) -> Result<Option<Found<K>>, LogError> {
     for walk in walks.iter_mut() {
-        walk.fill(disk)?;
+        walk.fill(disk, files)?;
     }
     let least = walks.iter().filter_map(|walk| walk.found.front()).map(|found| found.0).min();
     let mut first = None;
@@ -171,9 +200,9 @@ fn next_of<D: Disk, const K: usize>(disk: &D, walks: &mut [Walk<K>]) -> Result<O
     Ok(first)
 }
 
-/// The changes and then the files, the latest first.
-fn walks<const K: usize>(changes: VecDeque<Found<K>>, files: &[File<K>]) -> Vec<Walk<K>> {
-    let files = files.iter().rev().map(|file| Walk { file: Some(file), page: 0, found: VecDeque::new() });
+/// The changes and then the files at these places, the latest first.
+fn walks<const K: usize>(changes: VecDeque<Found<K>>, places: Range<usize>) -> Vec<Walk<K>> {
+    let files = places.rev().map(|file| Walk { file: Some(file), page: 0, found: VecDeque::new() });
     [Walk { file: None, page: 0, found: changes }].into_iter().chain(files).collect()
 }
 
@@ -186,7 +215,7 @@ impl<D: Disk, const K: usize> Table<D, K> {
             let unreadable = |_| LogError::Corrupt("the files of a table can't be read".to_string());
             (numbers, before) = (read().map_err(unreadable)?, read().map_err(unreadable)?);
         }
-        let mut table = Table { disk, changes: HashMap::new(), files: Vec::new(), before, next: 1 };
+        let mut table = Table { disk, changes: HashMap::new(), files: Vec::new(), before, next: 1, join: None, news: 0 };
         for name in table.disk.list().map_err(LogError::Disk)? {
             let number = name.strip_prefix("table-").and_then(|digits| u64::from_str_radix(digits, 16).ok());
             let Some(number) = number.filter(|number| name_of(*number) == name) else {
@@ -206,9 +235,9 @@ impl<D: Disk, const K: usize> Table<D, K> {
         self.files.iter().map(|file| file.number).collect()
     }
 
-    /// Removes the files that neither the last snapshot nor the one before needs.
+    /// Removes the files that neither the last snapshot nor the one before needs, nor the join.
     fn remove_others(&mut self) -> Result<(), LogError> {
-        let needed: Vec<String> = self.numbers().iter().chain(&self.before).map(|number| name_of(*number)).collect();
+        let needed: Vec<String> = self.numbers().iter().chain(&self.before).chain(self.join.iter().map(|join| &join.file.number)).map(|number| name_of(*number)).collect();
         for name in self.disk.list().map_err(LogError::Disk)? {
             if !needed.contains(&name) {
                 self.disk.remove(&name).map_err(LogError::Disk)?;
@@ -236,11 +265,13 @@ impl<D: Disk, const K: usize> Table<D, K> {
 
     /// `is_new` says that the table surely doesn't have the key.
     pub fn insert(&mut self, key: [u8; K], value: Vec<u8>, is_new: bool) {
+        self.news += 1;
         let is_fresh = self.changes.get(&key).map_or(is_new, |change| change.is_fresh);
         self.changes.insert(key, Change { value: Some(value), is_fresh });
     }
 
     pub fn remove(&mut self, key: [u8; K]) {
+        self.news += 1;
         if self.changes.get(&key).is_some_and(|change| change.is_fresh) {
             self.changes.remove(&key);
         } else {
@@ -256,8 +287,8 @@ impl<D: Disk, const K: usize> Table<D, K> {
 
     /// Gives all entries in the order of their keys.
     pub fn for_each(&self, mut give: impl FnMut([u8; K], Vec<u8>)) -> Result<(), LogError> {
-        let mut walks = walks(self.sorted_changes(), &self.files);
-        while let Some((key, value)) = next_of(&self.disk, &mut walks)? {
+        let mut walks = walks(self.sorted_changes(), 0..self.files.len());
+        while let Some((key, value)) = next_of(&self.disk, &self.files, &mut walks)? {
             if let Some(value) = value {
                 give(key, value);
             }
@@ -265,71 +296,125 @@ impl<D: Disk, const K: usize> Table<D, K> {
         Ok(())
     }
 
-    /// Writes the changes to a new file, together with the latest files unless they are much larger. So there are few
-    /// files, and an entry is written again only a few times. The owner then makes a snapshot with `write_state`.
+    /// Writes the changes to a new file. The owner then makes a snapshot with `write_state`.
     pub fn save(&mut self) -> Result<(), LogError> {
         if self.changes.is_empty() {
             return Ok(());
         }
-        let (mut from, mut count) = (self.files.len(), self.changes.len() as u64);
-        while from > 0 && self.files[from - 1].count < 2 * count {
+        while self.files.len() >= MOST_FILES {
+            self.join_if_due()?;
+            if self.join.is_none() {
+                break;
+            }
+            eprintln!("waiting for {} files to be joined", self.files.len());
+            self.join_on(u64::MAX)?;
+        }
+        let (end, count) = (self.files.len(), self.changes.len() as u64);
+        let mut all = self.begin(self.sorted_changes(), end..end, count)?;
+        self.go_on(&mut all, u64::MAX)?;
+        self.files.push(all.file);
+        self.changes.clear();
+        self.join_if_due()?;
+        if let Some(join) = &mut self.join {
+            // If the next saves are like this one, it is done when half of the places that are left are taken.
+            let places = MOST_FILES.saturating_sub(self.files.len()).max(1) as u64;
+            join.pace = LEAST_PACE.max((2 * join.left).div_ceil(count * places));
+        }
+        Ok(())
+    }
+
+    /// Joins some more of the files, as many entries as fit to the changes since the last time.
+    pub fn work(&mut self) -> Result<(), LogError> {
+        let news = std::mem::take(&mut self.news);
+        self.join_on(self.join.as_ref().map_or(0, |join| news.saturating_mul(join.pace)))
+    }
+
+    fn join_on(&mut self, entries: u64) -> Result<(), LogError> {
+        let Some(mut join) = self.join.take() else { return Ok(()) };
+        if !self.go_on(&mut join, entries)? {
+            self.join = Some(join);
+            return Ok(());
+        }
+        self.files.splice(join.places, [join.file]);
+        self.join_if_due()
+    }
+
+    /// Begins to join the latest files, but for those that are much larger than all after them. So there are few files,
+    /// and an entry is written again only a few times.
+    fn join_if_due(&mut self) -> Result<(), LogError> {
+        let (mut from, mut count) = (self.files.len(), 0);
+        while from > 0 && (count == 0 || self.files[from - 1].count < 2 * count) {
             from -= 1;
             count += self.files[from].count;
         }
-        let bits = (count * BITS).next_multiple_of(8);
-        let mut file = File { number: self.next, pages: Vec::new(), end: 0, count: 0, filter: vec![0; (bits / 8) as usize] };
-        let name = name_of(file.number);
-        self.disk.create(&name).map_err(LogError::Disk)?;
-        let mut walks = walks(self.sorted_changes(), &self.files[from..]);
-        let (mut page, mut size, mut ready, mut written) = (Writer::new(), 0, Vec::new(), 0u64);
-        loop {
-            let found = next_of(&self.disk, &mut walks)?;
+        if self.join.is_none() && from + 1 < self.files.len() {
+            self.join = Some(self.begin(VecDeque::new(), from..self.files.len(), count)?);
+        }
+        Ok(())
+    }
+
+    /// Begins a file of so many entries at the most.
+    fn begin(&mut self, changes: VecDeque<Found<K>>, places: Range<usize>, count: u64) -> Result<Join<K>, LogError> {
+        let filter = vec![0; (count * BITS).div_ceil(8) as usize];
+        let file = File { number: self.next, pages: Vec::new(), end: 0, count: 0, filter };
+        self.next += 1;
+        self.disk.create(&name_of(file.number)).map_err(LogError::Disk)?;
+        let walks = walks(changes, places.clone());
+        Ok(Join { file, places, walks, left: count, pace: LEAST_PACE, page: Writer::new(), size: 0, ready: Vec::new(), written: 0, synced: 0 })
+    }
+
+    /// Writes so many entries more, and says whether the file is whole and durable.
+    fn go_on(&mut self, join: &mut Join<K>, entries: u64) -> Result<bool, LogError> {
+        let name = name_of(join.file.number);
+        let file = &mut join.file;
+        let bits = file.filter.len() as u64 * 8;
+        for _ in 0..entries {
+            let found = next_of(&self.disk, &self.files, &mut join.walks)?;
             let is_last = found.is_none();
+            join.left = join.left.saturating_sub(1);
             if let Some((key, value)) = found {
                 // What is gone needs a trace only as long as an older file may have it.
-                if value.is_none() && from == 0 {
+                if value.is_none() && join.places.start == 0 {
                     continue;
                 }
-                if size == 0 {
+                if join.size == 0 {
                     file.pages.push((key, file.end));
                 }
-                page.fixed(&key);
-                write_size(&mut page, value.as_ref().map_or(0, |value| value.len() + 1));
-                page.fixed(value.as_deref().unwrap_or_default());
-                size += K + value.map_or(0, |value| value.len()) + 1;
+                join.page.fixed(&key);
+                write_size(&mut join.page, value.as_ref().map_or(0, |value| value.len() + 1));
+                join.page.fixed(value.as_deref().unwrap_or_default());
+                join.size += K + value.map_or(0, |value| value.len()) + 1;
                 file.count += 1;
                 places(&key, bits).for_each(|at| file.filter[(at / 8) as usize] |= 1 << (at % 8));
             }
-            if size >= PAGE || (is_last && size > 0) {
-                let body = std::mem::replace(&mut page, Writer::new()).finish();
-                ready.extend_from_slice(&body);
-                ready.extend_from_slice(&sha256(&body)[..CHECKSUM]);
-                file.end = written + ready.len() as u64;
-                size = 0;
+            if join.size >= PAGE || (is_last && join.size > 0) {
+                let body = std::mem::replace(&mut join.page, Writer::new()).finish();
+                join.ready.extend_from_slice(&body);
+                join.ready.extend_from_slice(&sha256(&body)[..CHECKSUM]);
+                file.end = join.written + join.ready.len() as u64;
+                join.size = 0;
             }
             if is_last {
                 let tail = file.write_tail();
-                ready.extend_from_slice(&tail);
-                ready.extend_from_slice(&file.end.to_le_bytes());
-                ready.extend_from_slice(&sha256(&tail));
+                join.ready.extend_from_slice(&tail);
+                join.ready.extend_from_slice(&file.end.to_le_bytes());
+                join.ready.extend_from_slice(&sha256(&tail));
             }
-            if ready.len() >= PIECE || is_last {
-                self.disk.write_at(&name, written, &ready).map_err(LogError::Disk)?;
-                written += ready.len() as u64;
-                ready.clear();
+            if join.ready.len() >= PIECE || is_last {
+                self.disk.write_at(&name, join.written, &join.ready).map_err(LogError::Disk)?;
+                join.written += join.ready.len() as u64;
+                join.ready.clear();
+            }
+            if is_last || join.written - join.synced >= UNSYNCED {
+                self.disk.sync(&name).map_err(LogError::Disk)?;
+                join.synced = join.written;
             }
             if is_last {
-                break;
+                self.disk.sync_names().map_err(LogError::Disk)?;
+                return Ok(true);
             }
         }
-        drop(walks);
-        self.disk.sync(&name).map_err(LogError::Disk)?;
-        self.disk.sync_names().map_err(LogError::Disk)?;
-        self.next += 1;
-        self.files.truncate(from);
-        self.files.push(file);
-        self.changes.clear();
-        Ok(())
+        Ok(false)
     }
 
     /// The files for the owner's snapshot, and those of the last one, which stay until the next.

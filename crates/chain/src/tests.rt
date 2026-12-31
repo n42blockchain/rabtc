@@ -2,7 +2,7 @@
 
 use crate::check::{check_witnesses, commitment};
 use crate::signet::is_solved;
-use crate::table::Table;
+use crate::table::{Table, MOST_FILES};
 use crate::work::{is_enough, work_of};
 use crate::*;
 use base::block::{Block, Header};
@@ -1086,16 +1086,21 @@ type Small = Table<FaultyDisk, 8>;
 /// Saves the table, and gives what an owner would keep in its snapshot.
 fn save(table: &mut Small) -> Vec<u8> {
     let mut out = Writer::new();
+    table.work().unwrap();
     table.save().unwrap();
     table.write_state(&mut out);
     table.saved().unwrap();
     out.finish()
 }
 
-fn all_of(table: &Small) -> Vec<([u8; 8], Vec<u8>)> {
+fn all_or(table: &Small) -> Result<Vec<([u8; 8], Vec<u8>)>, LogError> {
     let mut all = Vec::new();
-    table.for_each(|key, value| all.push((key, value))).unwrap();
-    all
+    table.for_each(|key, value| all.push((key, value)))?;
+    Ok(all)
+}
+
+fn all_of(table: &Small) -> Vec<([u8; 8], Vec<u8>)> {
+    all_or(table).unwrap()
 }
 
 #[test]
@@ -1138,9 +1143,175 @@ fn a_table_is_like_a_map() {
             kept = vec![(state, map.clone())];
         }
     }
-    assert!((4..20).contains(&most_files), "{most_files}");
+    assert!((4..30).contains(&most_files), "{most_files}");
     table = Table::open(disk.clone(), None).unwrap();
     assert!(all_of(&table).is_empty() && disk.list().unwrap().is_empty());
+}
+
+/// However large the table is beside what is saved at once, and be that the same each time or not, joining the files
+/// keeps up. The files that wait for it are few.
+fn files_stay_few(sizes: &[u64]) {
+    for size in sizes {
+        for kind in 0..6 {
+            let mut random = Random::new(*size + kind);
+            let mut table: Small = Table::open(FaultyDisk::new(1), None).unwrap();
+            let mut next = 0u64;
+            let mut add = |table: &mut Small, count: u64| {
+                for _ in 0..count {
+                    // Half of the changes are of old entries, as in blocks.
+                    let is_new = next < *size || next % 2 == 0;
+                    let key = if is_new { next } else { next.wrapping_mul(0x9e37_79b9) % size };
+                    table.insert(key.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_be_bytes(), vec![1; 9], is_new);
+                    next += 1;
+                }
+            };
+            add(&mut table, *size);
+            save(&mut table);
+            let (mut most, mut joins) = (0, 0);
+            for round in 0..150u64 {
+                let changes = match kind {
+                    0 => 1,
+                    1 => 7,
+                    2 => 100,
+                    3 => 1 + random.below(200),
+                    4 => 300 / (round % 30 + 1),
+                    _ => if round % 40 < 20 { 200 } else { 2 },
+                };
+                // Some blocks come between two saves.
+                for part in 0..4 {
+                    add(&mut table, (changes + part) / 4);
+                    let was = table.join.is_some();
+                    table.work().unwrap();
+                    joins += (was && table.join.is_none()) as u32;
+                }
+                save(&mut table);
+                most = most.max(table.files.len());
+            }
+            assert!(most < MOST_FILES && joins > 1, "{size} {kind}: {most} {joins}");
+        }
+    }
+}
+
+#[test]
+fn files_stay_few_in_a_small_table() {
+    files_stay_few(&[1, 50, 1000, 3000]);
+}
+
+#[test]
+fn files_stay_few_in_a_large_table() {
+    files_stay_few(&[30_000]);
+}
+
+#[test]
+fn files_wait_for_the_join_if_it_never_ends() {
+    let disk = FaultyDisk::new(1);
+    let mut state = Vec::new();
+    for number in 0..100u64 {
+        // A table that is opened anew begins each join from the start.
+        let mut table = Small::open(disk.clone(), Some(&mut Reader::new(&state)).filter(|_| number > 0)).unwrap();
+        assert!(table.files.len() <= MOST_FILES && all_of(&table).len() as u64 == number);
+        table.insert(number.to_be_bytes(), vec![1], true);
+        state = save(&mut table);
+    }
+}
+
+/// Files are joined, some of them not down to the oldest, while others come and name the same entries, or say that they
+/// are gone. Each operation on the disk is the last before a crash.
+fn crashes_while_joining(part: u64, restart: fn(&FaultyDisk)) {
+    type Map = BTreeMap<[u8; 8], Vec<u8>>;
+    // It gives all operations, or the last snapshot before the crash, and counts the joins that didn't reach the oldest.
+    let run = |disk: &FaultyDisk, above: &mut u32| -> Result<(), (Vec<u8>, Map)> {
+        let mut last = (Vec::new(), Map::new());
+        let mut random = Random::new(5);
+        let mut table = Small::open(disk.clone(), None).map_err(|_| last.clone())?;
+        let mut map = Map::new();
+        for round in 0..28u64 {
+            for block in 0..3 {
+                for _ in 0..if round == 0 { 150 } else { 4 } {
+                    let key = random.below(200).to_be_bytes();
+                    if round > 0 && random.below(2) == 0 {
+                        table.remove(key);
+                        map.remove(&key);
+                    } else {
+                        let value = vec![round as u8 + block; 15_000 + random.below(300) as usize];
+                        table.insert(key, value.clone(), !map.contains_key(&key));
+                        map.insert(key, value);
+                    }
+                }
+                table.work().map_err(|_| last.clone())?;
+                *above += table.join.as_ref().is_some_and(|join| join.places.start > 0) as u32;
+            }
+            let mut out = Writer::new();
+            table.save().map_err(|_| last.clone())?;
+            table.write_state(&mut out);
+            // Here the owner makes its snapshot durable.
+            last = (out.finish(), map.clone());
+            table.saved().map_err(|_| last.clone())?;
+            if round % 9 == 0 {
+                assert!(all_or(&table).map_err(|_| last.clone())?.into_iter().eq(map.clone()));
+            }
+        }
+        Ok(())
+    };
+    let (disk, mut above) = (FaultyDisk::new(1), 0);
+    // So large that a join is written in several pieces.
+    assert!(run(&disk, &mut above).is_ok() && above > 3, "{above}");
+    for crash in (part..disk.operations()).step_by(4) {
+        let disk = FaultyDisk::new(crash);
+        disk.crash_after(crash);
+        let (state, map) = run(&disk, &mut 0).unwrap_err();
+        restart(&disk);
+        let mut input = Reader::new(&state);
+        let table = Small::open(disk.clone(), Some(&mut input).filter(|input| input.remaining() > 0)).unwrap();
+        assert!(all_of(&table).into_iter().eq(map), "crash {crash}");
+        // No file is left that the snapshot doesn't name.
+        let mut input = Reader::new(&state);
+        let mut named = Vec::new();
+        while input.remaining() > 0 {
+            (0..input.u64().unwrap()).for_each(|_| named.push(format!("table-{:016x}", input.u64().unwrap())));
+        }
+        assert!(disk.list().unwrap().iter().all(|name| named.contains(name)), "crash {crash}: {named:?}");
+    }
+}
+
+#[test]
+fn killed_while_joining_0() {
+    crashes_while_joining(0, FaultyDisk::restart_after_kill);
+}
+
+#[test]
+fn killed_while_joining_1() {
+    crashes_while_joining(1, FaultyDisk::restart_after_kill);
+}
+
+#[test]
+fn killed_while_joining_2() {
+    crashes_while_joining(2, FaultyDisk::restart_after_kill);
+}
+
+#[test]
+fn killed_while_joining_3() {
+    crashes_while_joining(3, FaultyDisk::restart_after_kill);
+}
+
+#[test]
+fn power_lost_while_joining_0() {
+    crashes_while_joining(0, FaultyDisk::restart_after_power_loss);
+}
+
+#[test]
+fn power_lost_while_joining_1() {
+    crashes_while_joining(1, FaultyDisk::restart_after_power_loss);
+}
+
+#[test]
+fn power_lost_while_joining_2() {
+    crashes_while_joining(2, FaultyDisk::restart_after_power_loss);
+}
+
+#[test]
+fn power_lost_while_joining_3() {
+    crashes_while_joining(3, FaultyDisk::restart_after_power_loss);
 }
 
 #[test]
@@ -1168,13 +1339,13 @@ fn a_table_forgets_what_is_gone() {
     (0..count).for_each(|number| table.insert(number.to_be_bytes(), vec![1], true));
     save(&mut table);
     (0..count).for_each(|number| table.remove(number.to_be_bytes()));
-    for _ in 0..3 {
+    for _ in 0..30 {
         save(&mut table);
         table.insert([1; 8], vec![1], false);
     }
-    // What is left are the files of the last two snapshots, each with one entry at the most.
+    // What is left are small files, each with one entry at the most.
     let names = disk.list().unwrap();
-    assert!(names.len() == 2 && names.iter().all(|name| disk.length(name).unwrap() < 200), "{names:?}");
+    assert!(names.iter().all(|name| disk.length(name).unwrap() < 200), "{names:?}");
 }
 
 #[test]

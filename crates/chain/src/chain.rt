@@ -255,6 +255,10 @@ impl<D: Disk> Chain<D> {
 
     /// This also comes while many blocks join or leave, so that the memory holds the changes of a few at a time.
     fn save_if_due(&mut self) -> Result<(), LogError> {
+        self.coins.work()?;
+        if let Some(index) = &mut self.index {
+            index.work()?;
+        }
         let changes = self.coins.changes().max(self.index.as_ref().map_or(0, |index| index.changes()));
         if self.written >= self.every || changes as u64 > self.every / BYTES_FOR_CHANGE { self.snapshot() } else { Ok(()) }
     }
