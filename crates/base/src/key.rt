@@ -4,52 +4,18 @@
 //! For public values only: the time that this takes depends on them. No secret key or nonce may come here.
 
 use crate::{tagged, Hash};
-use secp::curve::{digits, Curve, Point, Term, DIGITS, WINDOW};
-use secp::number::{words_of, Number, Prime, Words};
-use secp::PublicKey;
+use secp::curve::{Point, WINDOW};
+use secp::number::{words_of, Number};
+use secp::split::{sum_of_multiples, Multiples};
+use secp::{Koblitz, KoblitzBase as Base, KoblitzOrder as Order, PublicKey};
 use std::sync::OnceLock;
-
-/// secp256k1 once more, as `secp` keeps its own to itself.
-#[derive(Clone, Copy)]
-struct Koblitz;
-#[derive(Clone, Copy)]
-struct Base;
-#[derive(Clone, Copy)]
-struct Order;
-
-impl Prime for Base {
-    const PRIME: Words = [0xffff_fffe_ffff_fc2f, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff];
-    const NEGATED_INVERSE: u64 = 0xd838_091d_d225_3531;
-    const SQUARE: Words = [0xac91_b0be_0a72_44f9, 0xb642_1533_2a7f_3bb9, 0x9606_e13d_0c05_28c7, 0x35c2_3d44_9f71_4620];
-}
-
-impl Prime for Order {
-    const PRIME: Words = [0xbfd2_5e8c_d036_4141, 0xbaae_dce6_af48_a03b, 0xffff_ffff_ffff_fffe, 0xffff_ffff_ffff_ffff];
-    const NEGATED_INVERSE: u64 = 0x4b0d_ff66_5588_b13f;
-    const SQUARE: Words = [0x896c_f214_67d7_d140, 0x7414_96c2_0e7c_f878, 0xe697_f5e4_5bcd_07c6, 0x9d67_1cd5_81c6_9bc5];
-}
-
-impl Curve for Koblitz {
-    type Base = Base;
-    type Order = Order;
-    const HAS_MINUS_THREE: bool = false;
-    const B: Words = [7, 0, 0, 0];
-    const GENERATOR: [Words; 2] = [
-        [0x59f2_815b_16f8_1798, 0x029b_fcdb_2dce_28d9, 0x55a0_6295_ce87_0b07, 0x79be_667e_f9dc_bbac],
-        [0x9c47_d08f_fb10_d4b8, 0xfd17_b448_a685_5419, 0x5da4_fbfc_0e11_08a8, 0x483a_da77_26a3_c465],
-    ];
-}
 
 /// a G + b P.
 fn sum(a: Number<Order>, b: Number<Order>, point: &Point<Koblitz>) -> Point<Koblitz> {
-    static GENERATOR: OnceLock<Vec<Point<Koblitz>>> = OnceLock::new();
+    static GENERATOR: OnceLock<Multiples> = OnceLock::new();
     const GENERATOR_WINDOW: u32 = 12;
-    let of_generator = GENERATOR.get_or_init(|| Point::generator().multiples(GENERATOR_WINDOW));
-    let terms = [
-        Term { digits: digits(&a.to_words(), GENERATOR_WINDOW), multiples: of_generator },
-        Term { digits: digits(&b.to_words(), WINDOW), multiples: &point.multiples(WINDOW) },
-    ];
-    Point::sum(&terms, DIGITS)
+    let of_generator = GENERATOR.get_or_init(|| Multiples::new(&Point::generator(), GENERATOR_WINDOW));
+    sum_of_multiples(a, of_generator, b, &Multiples::new(point, WINDOW))
 }
 
 /// The point that a key of 32 bytes stands for, whose y is even.
