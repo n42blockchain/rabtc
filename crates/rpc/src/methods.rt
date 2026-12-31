@@ -8,11 +8,12 @@ use base::json::{parse, Json};
 use base::tx::{OutPoint, Tx};
 use base::{hex, shown, unhex, Hash};
 use chain::{Chain, Coin, MAIN, MAX_SIGOPS_COST, SIGNET};
+use crypto::{sha256, Sha256};
 use peer::wire::{AGENT, VERSION};
 use peer::{service_names, Peers};
 use pool::policy::{fee_at, form_of};
 use pool::{Entry, Pool, Rate, Refusal, Verdict, Why, LIMIT, MAX_CLUSTER, MAX_CLUSTER_WEIGHT, MAX_PACKAGE, MIN_RATE};
-use prim::Reader;
+use prim::{Reader, Writer};
 use script::{next_op, MAX_BLOCK_WEIGHT, MAX_MONEY, MAX_SCRIPT, OP_RETURN};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use store::disk::Disk;
@@ -31,6 +32,8 @@ const TX_REFUSED: i32 = -26;
 const TX_KNOWN: i32 = -27;
 
 const COIN: i64 = 100_000_000;
+/// The name of Core's hash of all coins.
+const COINS_HASH: &str = "hash_serialized_3";
 /// More for 1,000 bytes than this is taken for a mistake, unless the question says otherwise.
 const MAX_RATE: i64 = COIN / 10;
 /// The farthest block that a fee can be guessed for.
@@ -80,6 +83,7 @@ const METHODS: &[Method] = &[
     ("getrawmempool", 0, &[("verbose", Bool)]),
     ("getrawtransaction", 1, &[("txid", Text), ("verbosity|verbose", Any), ("blockhash", Text)]),
     ("gettxout", 2, &[("txid", Text), ("n", Number), ("include_mempool", Bool)]),
+    ("gettxoutsetinfo", 0, &[("hash_type", Text)]),
     ("sendrawtransaction", 1, &[("hexstring", Text), ("maxfeerate", Any), ("maxburnamount", Any)]),
     // The caller of `call` has to do it once the answer has left.
     ("stop", 0, &[]),
@@ -332,6 +336,7 @@ pub fn call<D: Disk>(peers: &mut Peers<D>, since: i64, now: i64, method: &str, p
         "getpeerinfo" => peers.info(),
         "getrawmempool" => entries_json(&peers.pool, peers.pool.ids().copied().collect(), given.bool(0, false)),
         "getrawtransaction" => transaction(chain, &peers.pool, &given)?,
+        "gettxoutsetinfo" => coins_info(chain, &given)?,
         "gettxout" => output(chain, &peers.pool, &given)?,
         "sendrawtransaction" => send(peers, &given, now)?,
         "stop" => text("raBTC stopping"),
@@ -496,6 +501,39 @@ fn tips<D: Disk>(chain: &Chain<D>) -> Json {
         ])
     };
     Json::List(tips.into_iter().map(shape).collect())
+}
+
+/// Goes through all coins, while everything else waits.
+fn coins_info<D: Disk>(chain: &Chain<D>, given: &Arguments) -> Result<Json, Trouble> {
+    let kind = given.0[0].text().unwrap_or(COINS_HASH);
+    if kind != COINS_HASH {
+        return Ok(fault(WRONG_VALUE, format!("'{kind}' is not a valid hash_type"))?);
+    }
+    let (mut hash, mut last) = (Sha256::new(), None);
+    let (mut txs, mut count, mut size, mut sum) = (0u64, 0u64, 0u64, 0i64);
+    chain.coins().for_each(|from, coin| {
+        let mut out = Writer::new();
+        from.write(&mut out);
+        out.u32(coin.height << 1 | coin.is_coinbase as u32);
+        coin.output.write(&mut out);
+        hash.update(&out.finish());
+        txs += (last != Some(from.txid)) as u64;
+        last = Some(from.txid);
+        count += 1;
+        // Core's measure, which means nothing: 50 bytes and the script.
+        size += 50 + coin.output.script.len() as u64;
+        sum += coin.output.value;
+    })?;
+    let tip = chain.entry(chain.tip());
+    Ok(Json::object(vec![
+        ("height", Json::number(tip.height)),
+        ("bestblock", text(shown(&tip.hash))),
+        ("txouts", Json::number(count)),
+        ("bogosize", Json::number(size)),
+        (COINS_HASH, text(shown(&sha256(&hash.finish())))),
+        ("total_amount", Json::amount(sum)),
+        ("transactions", Json::number(txs)),
+    ]))
 }
 
 fn output<D: Disk>(chain: &Chain<D>, pool: &Pool, given: &Arguments) -> Result<Json, Trouble> {
