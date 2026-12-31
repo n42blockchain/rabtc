@@ -5,6 +5,7 @@ use prim::{DecodeError, Reader, Writer};
 /// The most that Core lets any size say, in `serialize.h`.
 pub const MAX_SIZE: u64 = 0x0200_0000;
 
+#[total]
 pub fn read_size(input: &mut Reader) -> Result<usize, DecodeError> {
     let (size, least) = match input.u8()? {
         253 => (input.u16()? as u64, 253),
@@ -33,6 +34,7 @@ pub fn write_size(out: &mut Writer, size: usize) {
     }
 }
 
+#[total]
 pub fn read_bytes(input: &mut Reader) -> Result<Vec<u8>, DecodeError> {
     let size = read_size(input)?;
     Ok(input.take(size)?.to_vec())
@@ -44,6 +46,7 @@ pub fn write_bytes(out: &mut Writer, bytes: &[u8]) {
 }
 
 /// `read` has to take at least one byte, so that a short input can't make a long list.
+#[total]
 pub fn read_list<T>(
     input: &mut Reader,
     read: impl Fn(&mut Reader) -> Result<T, DecodeError>,

@@ -18,6 +18,7 @@ pub struct Header {
 }
 
 impl Header {
+    #[total]
     pub fn read(input: &mut Reader) -> Result<Header, DecodeError> {
         Ok(Header {
             version: input.u32()? as i32,
@@ -52,6 +53,7 @@ pub struct Block {
 }
 
 impl Block {
+    #[total]
     pub fn decode(bytes: &[u8]) -> Result<Block, DecodeError> {
         let mut input = Reader::new(bytes);
         let block = Block::read(&mut input)?;
@@ -59,6 +61,7 @@ impl Block {
         Ok(block)
     }
 
+    #[total]
     pub fn read(input: &mut Reader) -> Result<Block, DecodeError> {
         Ok(Block { header: Header::read(input)?, txs: read_list(input, Tx::read)? })
     }

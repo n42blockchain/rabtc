@@ -36,6 +36,7 @@ pub struct TxOut {
 }
 
 impl TxOut {
+    #[total]
     pub fn read(input: &mut Reader) -> Result<TxOut, DecodeError> {
         Ok(TxOut { value: input.u64()? as i64, script: read_bytes(input)? })
     }
@@ -61,12 +62,14 @@ pub fn write_witness(out: &mut Writer, witness: &[Vec<u8>]) {
     }
 }
 
+#[total]
 fn read_input(input: &mut Reader) -> Result<TxIn, DecodeError> {
     let from = OutPoint { txid: input.array()?, index: input.u32()? };
     Ok(TxIn { from, script: read_bytes(input)?, sequence: input.u32()?, witness: Vec::new() })
 }
 
 impl Tx {
+    #[total]
     pub fn read(input: &mut Reader) -> Result<Tx, DecodeError> {
         let version = input.u32()?;
         let mut inputs = read_list(input, read_input)?;
@@ -94,6 +97,7 @@ impl Tx {
     }
 
     /// Reads the shorter form only, in which a transaction may have no inputs yet.
+    #[total]
     pub fn decode_without_witness(bytes: &[u8]) -> Result<Tx, DecodeError> {
         let mut input = Reader::new(bytes);
         let (version, inputs) = (input.u32()?, read_list(&mut input, read_input)?);
@@ -102,6 +106,7 @@ impl Tx {
         Ok(tx)
     }
 
+    #[total]
     pub fn decode(bytes: &[u8]) -> Result<Tx, DecodeError> {
         let mut input = Reader::new(bytes);
         let tx = Tx::read(&mut input)?;

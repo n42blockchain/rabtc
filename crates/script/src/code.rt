@@ -40,6 +40,7 @@ pub const MAX_SCRIPT: usize = 10_000;
 
 /// Takes the next operation from the front, with the bytes that it pushes. `None` if the script ends in the middle of
 /// it, or before it.
+#[total]
 pub fn next_op<'a>(rest: &mut &'a [u8]) -> Option<(u8, &'a [u8])> {
     let (op, after) = rest.split_first()?;
     let of_size = match *op {
@@ -100,6 +101,7 @@ pub fn push_number(script: &mut Vec<u8>, number: i64) {
 
 /// The bytes that the last operation pushes, if all operations push something. An operation for a small number counts
 /// as one, but its bytes as none. This is what BIP 16 takes for a script before running anything.
+#[never_panics]
 pub fn last_push(script: &[u8]) -> Option<&[u8]> {
     let (mut rest, mut last) = (script, &[][..]);
     while !rest.is_empty() {
@@ -112,6 +114,7 @@ pub fn last_push(script: &[u8]) -> Option<&[u8]> {
     Some(last)
 }
 
+#[total]
 pub fn is_p2sh(script: &[u8]) -> bool {
     script.len() == 23 && script[..2] == [OP_HASH160, 20] && script[22] == OP_EQUAL
 }

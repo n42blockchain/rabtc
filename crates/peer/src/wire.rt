@@ -82,6 +82,7 @@ impl Version {
     }
 
     /// Old nodes leave out the end, from one of several places on.
+    #[total]
     pub fn read(input: &mut Reader) -> Result<Version, DecodeError> {
         let (version, services, time) = (input.u32()?, input.u64()?, input.u64()? as i64);
         input.take(26)?;
@@ -120,6 +121,7 @@ pub fn write_items(items: &[Item]) -> Vec<u8> {
     out.finish()
 }
 
+#[total]
 pub fn read_item(input: &mut Reader) -> Result<Item, DecodeError> {
     Ok((input.u32()?, input.array()?))
 }
@@ -136,6 +138,7 @@ pub fn write_locator(locator: &[Hash]) -> Vec<u8> {
 }
 
 /// The locator and the hash to stop at. The list is `None` if it is too long.
+#[total]
 pub fn read_locator(input: &mut Reader) -> Result<(Option<Vec<Hash>>, Hash), DecodeError> {
     input.u32()?;
     let count = read_size(input)?;

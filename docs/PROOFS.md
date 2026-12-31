@@ -18,7 +18,12 @@ no use after free and no data race. That is what Rattle's Rust dialect proves wi
   bit of the sign, for 0 and for more than 256 bits. It never panics, and it ends.
 - `bits_of`: it gives what Core's `GetCompact` makes of the number. It never panics, and it ends.
 
-**Not proved**: that anything is correct, but for the contracts above, and that the code doesn't panic, end or run for ever. The
-tests and the runs beside Core speak for that.
+**Proved** for whatever bytes come in: these never panic and always end. In `base` the readers of sizes, lists, transactions,
+headers and blocks, in `peer` those of the version message, of items and of locators, and in `script` those of one operation
+(`next_op`) and of the strict form of a signature. `last_push` never panics.
+
+**Not proved**: that anything is correct, but for the contracts above, and that the rest of the code doesn't panic and ends. The
+tests and the runs beside Core speak for that. Of what reads a peer's bytes this goes for `read_head`, `count_sigops`, `without`,
+`without_separators`, `to_number`, `open_leaf`, `read_loose_der` and the machine for scripts, of which none is proved so far.
 
 **Trusted**: what [Rattle's threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) lists.
