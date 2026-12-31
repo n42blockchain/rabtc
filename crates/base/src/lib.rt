@@ -1,0 +1,54 @@
+#![dialect(Rust)]
+
+//! Transactions, blocks, keys and addresses. Everything here takes untrusted input, and returns instead of panicking.
+
+pub mod codec;
+pub mod json;
+
+use crypto::{ripemd160, sha256, Sha256};
+
+/// In the order of its bytes. People see a hash of Bitcoin's reversed, as `shown` gives it.
+pub type Hash = [u8; 32];
+
+pub fn sha256d(bytes: &[u8]) -> Hash {
+    sha256(&sha256(bytes))
+}
+
+pub fn hash160(bytes: &[u8]) -> [u8; 20] {
+    ripemd160(&sha256(bytes))
+}
+
+/// The tagged hash of BIP 340.
+pub fn tagged(tag: &str, parts: &[&[u8]]) -> Hash {
+    let tag = sha256(tag.as_bytes());
+    let mut hash = Sha256::new();
+    hash.update(&tag);
+    hash.update(&tag);
+    for part in parts {
+        hash.update(part);
+    }
+    hash.finish()
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    let digit = |value: u8| char::from(b"0123456789abcdef"[value as usize]);
+    bytes.iter().flat_map(|byte| [digit(byte >> 4), digit(byte & 15)]).collect()
+}
+
+/// `None` for anything but pairs of digits, of either case.
+pub fn unhex(text: &str) -> Option<Vec<u8>> {
+    let digit = |byte: u8| char::from(byte).to_digit(16).map(|value| value as u8);
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    text.as_bytes().chunks(2).map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?)).collect()
+}
+
+pub fn shown(hash: &Hash) -> String {
+    let mut reversed = *hash;
+    reversed.reverse();
+    hex(&reversed)
+}
+
+#[cfg(test)]
+mod tests;

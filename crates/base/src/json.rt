@@ -1,0 +1,182 @@
+//! JSON, for the questions to the node and for Core's vectors. Numbers stay as they were written, since amounts have
+//! eight exact decimals.
+
+const DEEPEST: usize = 64;
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Json {
+    Null,
+    Bool(bool),
+    Number(String),
+    Text(String),
+    List(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+impl Json {
+    /// A member of an object.
+    pub fn get(&self, name: &str) -> Option<&Json> {
+        let Json::Object(members) = self else { return None };
+        members.iter().find(|(key, _)| key == name).map(|(_, value)| value)
+    }
+
+    pub fn text(&self) -> Option<&str> {
+        if let Json::Text(text) = self { Some(text) } else { None }
+    }
+
+    pub fn list(&self) -> Option<&[Json]> {
+        if let Json::List(list) = self { Some(list) } else { None }
+    }
+
+    /// Only if it was written as a whole number.
+    pub fn integer(&self) -> Option<i64> {
+        if let Json::Number(number) = self { number.parse().ok() } else { None }
+    }
+}
+
+/// `None` if the text isn't one value of JSON.
+pub fn parse(text: &str) -> Option<Json> {
+    let mut rest = text;
+    let value = value(&mut rest, 0)?;
+    if after_spaces(rest).is_empty() { Some(value) } else { None }
+}
+
+fn after_spaces(text: &str) -> &str {
+    text.trim_start_matches(|letter: char| matches!(letter, ' ' | '\n' | '\r' | '\t'))
+}
+
+/// Takes this text from the front, after any spaces, if it stands there.
+fn takes(rest: &mut &str, what: &str) -> bool {
+    match after_spaces(rest).strip_prefix(what) {
+        Some(after) => {
+            *rest = after;
+            true
+        }
+        None => false,
+    }
+}
+
+fn value(rest: &mut &str, depth: usize) -> Option<Json> {
+    if depth > DEEPEST {
+        return None;
+    }
+    for (word, value) in [("null", Json::Null), ("true", Json::Bool(true)), ("false", Json::Bool(false))] {
+        if takes(rest, word) {
+            return Some(value);
+        }
+    }
+    if takes(rest, "\"") {
+        return Some(Json::Text(string(rest)?));
+    }
+    if takes(rest, "[") {
+        let mut list = Vec::new();
+        if takes(rest, "]") {
+            return Some(Json::List(list));
+        }
+        loop {
+            list.push(value(rest, depth + 1)?);
+            if takes(rest, "]") {
+                return Some(Json::List(list));
+            }
+            if !takes(rest, ",") {
+                return None;
+            }
+        }
+    }
+    if takes(rest, "{") {
+        let mut members = Vec::new();
+        if takes(rest, "}") {
+            return Some(Json::Object(members));
+        }
+        loop {
+            if !takes(rest, "\"") {
+                return None;
+            }
+            let key = string(rest)?;
+            if !takes(rest, ":") {
+                return None;
+            }
+            members.push((key, value(rest, depth + 1)?));
+            if takes(rest, "}") {
+                return Some(Json::Object(members));
+            }
+            if !takes(rest, ",") {
+                return None;
+            }
+        }
+    }
+    number(rest)
+}
+
+fn number(rest: &mut &str) -> Option<Json> {
+    let text = after_spaces(rest);
+    let digits = |text: &str| text.bytes().take_while(|byte| byte.is_ascii_digit()).count();
+    let mut length = text.starts_with('-') as usize;
+    let whole = digits(&text[length..]);
+    if whole == 0 || (whole > 1 && text[length..].starts_with('0')) {
+        return None;
+    }
+    length += whole;
+    if text[length..].starts_with('.') {
+        let count = digits(&text[length + 1..]);
+        if count == 0 {
+            return None;
+        }
+        length += 1 + count;
+    }
+    if text[length..].starts_with(|letter: char| letter == 'e' || letter == 'E') {
+        length += 1;
+        length += text[length..].starts_with(|letter: char| letter == '+' || letter == '-') as usize;
+        let count = digits(&text[length..]);
+        if count == 0 {
+            return None;
+        }
+        length += count;
+    }
+    *rest = &text[length..];
+    Some(Json::Number(text[..length].to_string()))
+}
+
+/// The rest of a string whose first quote was read.
+fn string(rest: &mut &str) -> Option<String> {
+    let mut out = String::new();
+    let mut letters = rest.chars();
+    loop {
+        let letter = match letters.next()? {
+            '"' => break,
+            '\\' => match letters.next()? {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                'b' => '\x08',
+                'f' => '\x0c',
+                'u' => {
+                    let first = unit(&mut letters)?;
+                    let is_pair = (0xd800..0xdc00).contains(&first);
+                    if is_pair && !(letters.next()? == '\\' && letters.next()? == 'u') {
+                        return None;
+                    }
+                    let units = if is_pair { vec![first, unit(&mut letters)?] } else { vec![first] };
+                    out.push_str(&String::from_utf16(&units).ok()?);
+                    continue;
+                }
+                same @ ('"' | '\\' | '/') => same,
+                _ => return None,
+            },
+            '\0'..='\x1f' => return None,
+            other => other,
+        };
+        out.push(letter);
+    }
+    *rest = letters.as_str();
+    Some(out)
+}
+
+/// The four digits of an escape.
+fn unit(letters: &mut std::str::Chars) -> Option<u16> {
+    let mut unit = 0;
+    for _ in 0..4 {
+        unit = unit << 4 | letters.next()?.to_digit(16)? as u16;
+    }
+    Some(unit)
+}

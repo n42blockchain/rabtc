@@ -1,0 +1,56 @@
+//! What Bitcoin's encoding has beyond little-endian integers: sizes of 1 to 9 bytes, each in its shortest form.
+
+use prim::{DecodeError, Reader, Writer};
+
+/// The most that Core lets any size say, in `serialize.h`.
+pub const MAX_SIZE: u64 = 0x0200_0000;
+
+pub fn read_size(input: &mut Reader) -> Result<usize, DecodeError> {
+    let (size, least) = match input.u8()? {
+        253 => (input.u16()? as u64, 253),
+        254 => (input.u32()? as u64, 1 << 16),
+        255 => (input.u64()?, 1 << 32),
+        small => (small as u64, 0),
+    };
+    if size < least {
+        return Err(DecodeError::Invalid);
+    }
+    if size > MAX_SIZE { Err(DecodeError::TooLong) } else { Ok(size as usize) }
+}
+
+pub fn write_size(out: &mut Writer, size: usize) {
+    if size < 253 {
+        out.u8(size as u8);
+    } else if size <= 0xffff {
+        out.u8(253);
+        out.u16(size as u16);
+    } else if size <= 0xffff_ffff {
+        out.u8(254);
+        out.u32(size as u32);
+    } else {
+        out.u8(255);
+        out.u64(size as u64);
+    }
+}
+
+pub fn read_bytes(input: &mut Reader) -> Result<Vec<u8>, DecodeError> {
+    let size = read_size(input)?;
+    Ok(input.take(size)?.to_vec())
+}
+
+pub fn write_bytes(out: &mut Writer, bytes: &[u8]) {
+    write_size(out, bytes.len());
+    out.fixed(bytes);
+}
+
+/// `read` has to take at least one byte, so that a short input can't make a long list.
+pub fn read_list<T>(
+    input: &mut Reader,
+    read: impl Fn(&mut Reader) -> Result<T, DecodeError>,
+) -> Result<Vec<T>, DecodeError> {
+    let mut list = Vec::new();
+    for _ in 0..read_size(input)? {
+        list.push(read(input)?);
+    }
+    Ok(list)
+}

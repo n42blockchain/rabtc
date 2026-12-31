@@ -1,0 +1,77 @@
+//! The vectors are in testdata/, whose README says where each file is from. Tests run in the folder above it.
+
+use crate::codec::{read_size, write_size, MAX_SIZE};
+use crate::json::{parse, Json};
+use crate::{hash160, hex, sha256d, shown, tagged, unhex, Hash};
+use prim::{DecodeError, Reader, Writer};
+use std::fs::read_to_string;
+
+fn file(name: &str) -> String {
+    read_to_string(format!("testdata/{name}")).unwrap()
+}
+
+fn vectors(name: &str) -> Json {
+    parse(&file(name)).unwrap()
+}
+
+fn bytes(value: &Json) -> Vec<u8> {
+    unhex(value.text().unwrap()).unwrap()
+}
+
+fn array<const N: usize>(text: &str) -> [u8; N] {
+    unhex(text).unwrap().try_into().unwrap()
+}
+
+fn member<'a>(value: &'a Json, path: &[&str]) -> &'a Json {
+    path.iter().fold(value, |value, name| value.get(name).unwrap())
+}
+
+#[test]
+fn hashes() {
+    assert_eq!(hex(&hash160(b"")), "b472a266d0bd89c13706a4132ccfb16f7c3b9fcb");
+    assert_eq!(hex(&sha256d(b"")), "5df6e0e2761359d30a8275058e299fcc0381534545f55cf43e41983f5d4c9456");
+    assert_eq!(unhex("0"), None);
+    assert_eq!(unhex("0g"), None);
+    assert_eq!(unhex("é"), None);
+    assert_eq!(unhex("aF"), Some(vec![0xaf]));
+}
+
+#[test]
+fn sizes_have_one_form() {
+    for size in [0usize, 1, 252, 253, 0xffff, 0x10000, MAX_SIZE as usize] {
+        let mut out = Writer::new();
+        write_size(&mut out, size);
+        let bytes = out.finish();
+        assert_eq!(read_size(&mut Reader::new(&bytes)), Ok(size));
+        for length in 0..bytes.len() {
+            assert_eq!(read_size(&mut Reader::new(&bytes[..length])), Err(DecodeError::Truncated));
+        }
+    }
+    let read = |text: &str| read_size(&mut Reader::new(&unhex(text).unwrap()));
+    for longer in ["fdfc00", "feffff0000", "ffffffffff00000000"] {
+        assert_eq!(read(longer), Err(DecodeError::Invalid));
+    }
+    assert_eq!(read("fe01000002"), Err(DecodeError::TooLong));
+    assert_eq!(read("ffffffffffffffffff"), Err(DecodeError::TooLong));
+}
+
+#[test]
+fn json() {
+    let text = r#" {"a" : [1, -2.50, 1e8, true, null, {}, []], "b":"\u00e9\ud83d\ude00\n\"\\\/é"} "#;
+    let value = parse(text).unwrap();
+    let list = value.get("a").unwrap().list().unwrap();
+    assert_eq!(list[0].integer(), Some(1));
+    assert_eq!(list[1], Json::Number("-2.50".to_string()));
+    assert_eq!(list[2], Json::Number("1e8".to_string()));
+    assert_eq!(list[3..], [Json::Bool(true), Json::Null, Json::Object(Vec::new()), Json::List(Vec::new())]);
+    assert_eq!(value.get("b").unwrap().text(), Some("é😀\n\"\\/é"));
+    for wrong in [
+        "", " ", "[1,]", "[1", "{\"a\"}", "{\"a\":1,}", "{a:1}", "01", "1.", "-", "1e", "+1", "\"\n\"", "\"\\x\"", "\"\\ud83d\"",
+        "\"\\ude00\"", "\"\\u12\"", "\"", "1 2", "nul", "truefalse", "'a'",
+    ] {
+        assert_eq!(parse(wrong), None, "{wrong}");
+    }
+    let deep = |depth: usize| parse(&("[".repeat(depth) + &"]".repeat(depth)));
+    assert!(deep(60).is_some());
+    assert!(deep(100_000).is_none());
+}

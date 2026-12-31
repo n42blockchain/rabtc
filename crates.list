@@ -1,0 +1,5 @@
+# NAME KIND [DEPENDENCY...], as in n42-ra, whose crates come first.
+prim lib
+crypto lib
+secp lib crypto
+base lib prim crypto secp
