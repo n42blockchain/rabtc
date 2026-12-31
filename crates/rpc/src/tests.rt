@@ -1,0 +1,347 @@
+//! The record of what a node of Core was asked and said is in testdata/, whose README says how it was made.
+
+use crate::answer::{answer, fault, Reply};
+use crate::http::{authorization, listen_for};
+use crate::methods::{call, satoshis, Trouble};
+use crate::shape::{asm, difficulty, double};
+use base::block::Block;
+use base::json::{parse, Json};
+use base::unhex;
+use chain::{Chain, MAIN, REGTEST, SIGNET};
+use peer::Peers;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::mpsc::{channel, Receiver};
+use std::time::{Duration, Instant};
+use store::faulty::FaultyDisk;
+
+type Node = Peers<FaultyDisk>;
+
+/// The clock of the node that was recorded, in milliseconds.
+const NOW: i64 = 1_800_000_000_000;
+
+fn node(network: chain::Network) -> Node {
+    Peers::new(Chain::open(FaultyDisk::new(1), network, 1 << 30).unwrap(), [1; 32])
+}
+
+fn ask(node: &mut Node, text: &str) -> Reply {
+    answer(Some(text), &mut |method, params| match call(node, NOW - 5_999, NOW, &method, params) {
+        Ok(result) => Ok(result),
+        Err(Trouble::Fault(fault)) => Err(fault),
+        Err(Trouble::Disk(error)) => panic!("{error:?}"),
+    })
+}
+
+fn written(json: &Json) -> String {
+    let mut text = String::new();
+    json.write(&mut text);
+    text
+}
+
+/// The result, or the error's number and text.
+fn result(node: &mut Node, method: &str, params: &str) -> String {
+    let body = ask(node, &format!("{{\"method\":\"{method}\",\"params\":{params}}}")).body.unwrap();
+    match body.get("error") {
+        Some(Json::Null) | None => written(body.get("result").unwrap()),
+        Some(error) => format!("{} {}", error.get("code").unwrap().integer().unwrap(), error.get("message").unwrap().text().unwrap()),
+    }
+}
+
+/// Core's texts go on with numbers after a comma, and some speak of what we don't have.
+fn is_alike(ours: &Json, theirs: &Json) -> bool {
+    let (Some(our_error), Some(error)) = (ours.get("error"), theirs.get("error")) else { return ours == theirs };
+    if *error == Json::Null || our_error.get("code") != error.get("code") {
+        return ours == theirs;
+    }
+    let (Some(our_text), Some(text)) = (our_error.get("message").and_then(Json::text), error.get("message").and_then(Json::text)) else {
+        // Core says how to use the method at length, and only the number was recorded.
+        return error.get("message").is_none();
+    };
+    let is_other = ["No such mempool transaction.", "Array must contain"].iter().any(|start| text.starts_with(start) && our_text.starts_with(start));
+    is_other || text == our_text || ours.get("id") == theirs.get("id") && (text.starts_with(&format!("{our_text}, ")) || text.starts_with(&format!("{our_text}. ")))
+}
+
+/// Core gives relatives in no order.
+fn sorted(json: Json, method: &str) -> Json {
+    let Json::Object(mut members) = json else { return json };
+    if ["getmempoolancestors", "getmempooldescendants", "getchaintips"].contains(&method) {
+        match &mut members[0].1 {
+            Json::List(list) => list.sort_by_key(written),
+            Json::Object(entries) => entries.sort_by_key(|(name, _)| name.clone()),
+            _ => {}
+        }
+    }
+    Json::Object(members)
+}
+
+#[test]
+fn answers_as_core_gives_them() {
+    let record = std::fs::read_to_string("testdata/rpc.txt").unwrap();
+    let mut node = node(REGTEST);
+    let (mut question, mut count) = ("", 0);
+    for line in record.lines() {
+        let (kind, rest) = line.split_at(2);
+        match kind {
+            "B " => drop(node.submit_block(Block::decode(&unhex(rest).unwrap()).unwrap(), NOW).unwrap()),
+            "Q " => question = rest,
+            _ => {
+                let (status, body) = rest.split_once(' ').unwrap();
+                let ours = ask(&mut node, question);
+                assert_eq!(ours.status.to_string(), status, "{question}");
+                let method = parse(question).and_then(|json| Some(json.get("method")?.text()?.to_string())).unwrap_or_default();
+                match (ours.body, parse(body)) {
+                    (None, None) => {}
+                    (Some(ours), Some(theirs)) => {
+                        // Core has these and we don't, so they were taken out of its answers.
+                        let ours = without(ours, method == "getblocktemplate");
+                        let (ours, theirs) = (sorted(ours, &method), sorted(theirs, &method));
+                        // Core also says what is wrong with an address, and where.
+                        let is_wrong = |json: &Json| json.get("result").and_then(|result| result.get("isvalid")) == Some(&Json::Bool(false));
+                        assert!(is_alike(&ours, &theirs) || is_wrong(&ours) && is_wrong(&theirs), "{question}\n ours {}\n core {}", written(&ours), written(&theirs));
+                    }
+                    _ => panic!("{question}"),
+                }
+                count += 1;
+            }
+        }
+    }
+    assert!(count > 400);
+}
+
+/// Leaves out what depends on the program and not on the state.
+fn without(json: Json, is_template: bool) -> Json {
+    const GONE: [&str; 6] = ["unbroadcast", "unbroadcastcount", "usage", "verificationprogress", "capabilities", "vbavailable"];
+    match json {
+        Json::Object(members) => {
+            let stays = |name: &str| !GONE.contains(&name) && !(is_template && name == "version");
+            Json::Object(members.into_iter().filter(|(name, _)| stays(name)).map(|(name, value)| (name, without(value, is_template))).collect())
+        }
+        Json::List(list) => Json::List(list.into_iter().map(|value| without(value, is_template)).collect()),
+        other => other,
+    }
+}
+
+#[test]
+fn amounts() {
+    for (written, amount) in [
+        ("0", Some(0)), ("-0", Some(0)), ("0.00000001", Some(1)), ("0.000000010", Some(1)), ("0.000000001", None), ("1e-8", Some(1)),
+        ("1E-9", None), ("10e-9", Some(1)), ("1e+2", Some(10_000_000_000)), ("21000000", Some(2_100_000_000_000_000)), ("-1.5", Some(-150_000_000)),
+        ("92233720368.54775807", Some(i64::MAX)), ("92233720368.54775808", None), ("1e9", Some(100_000_000_000_000_000)), ("1e10", None),
+        ("1e99999999999", None), ("0e99999999999", Some(0)), ("1e2147483647", None), ("1e-2147483648", None), ("", None), (" 1", None), ("1 ", None), ("+1", None), (".5", None),
+        ("01", None), ("1.", None), ("0x1", None), ("true", None),
+    ] {
+        assert_eq!(satoshis(written), amount, "{written}");
+    }
+}
+
+#[test]
+fn numbers_with_a_point() {
+    // As `%.16g` of C writes them.
+    for (value, text) in [
+        (0.0, "0"), (1.0, "1"), (100.0, "100"), (0.1, "0.1"), (1.0 / 3.0, "0.3333333333333333"), (4.656542373906925e-10, "4.656542373906925e-10"),
+        (0.0001, "0.0001"), (0.00001234, "1.234e-05"), (123456789012345680.0, "1.234567890123457e+17"), (1e15, "1000000000000000"), (1e16, "1e+16"),
+        (9999999999999998.0, "9999999999999998"), (1234.5, "1234.5"), (-2.5, "-2.5"), (1e100, "1e+100"),
+    ] {
+        assert_eq!(double(value), Json::Number(text.to_string()));
+    }
+    assert_eq!(difficulty(0x1d00_ffff), 1.0);
+    assert_eq!(written(&double(difficulty(0x207f_ffff))), "4.656542373906925e-10");
+    assert_eq!(difficulty(0x1b04_04cb), 16307.420938523983);
+}
+
+#[test]
+fn numbers_in_scripts() {
+    for (script, text) in [("04ffffffff", "-2147483647"), ("04ffffff7f", "2147483647"), ("0180", "0"), ("020080", "0"), ("020081", "-256"), ("0102", "2"), ("00", "0"), ("050000000001", "0000000001")] {
+        assert_eq!(asm(&unhex(script).unwrap(), false), text);
+    }
+}
+
+#[test]
+fn other_networks() {
+    let request = |rules: &str| format!("[{{\"rules\":[{rules}]}}]");
+    let mut main = node(MAIN);
+    assert_eq!(result(&mut main, "getblocktemplate", &request("\"segwit\"")), "-9 raBTC is not connected!");
+    main.connected(1, true, NOW);
+    assert_eq!(result(&mut main, "getblocktemplate", &request("\"segwit\"")), "-10 raBTC is in initial sync and waiting for blocks...");
+    let peers = result(&mut main, "getpeerinfo", "[]");
+    assert!(peers.contains("\"version\":0,\"subver\":\"\",\"inbound\":true,\"synced_headers\":-1,"), "{peers}");
+    let info = result(&mut main, "getblockchaininfo", "[]");
+    assert!(info.contains("\"chain\":\"main\"") && info.contains("\"difficulty\":1,") && !info.contains("signet"), "{info}");
+
+    let mut signet = node(SIGNET);
+    assert!(result(&mut signet, "getblocktemplate", &request("\"segwit\"")).starts_with("-8 getblocktemplate must be called with the signet rule set"));
+    let template = result(&mut signet, "getblocktemplate", &request("\"segwit\",\"signet\""));
+    assert!(template.contains("\"!signet\"") && template.contains("\"signet_challenge\":\"5121"), "{template}");
+    assert!(result(&mut signet, "getmininginfo", "[]").contains("\"signet_challenge\":\"5121"));
+}
+
+#[test]
+fn time_and_the_end() {
+    let mut node = node(REGTEST);
+    assert_eq!(result(&mut node, "uptime", "[]"), "5");
+    assert_eq!(result(&mut node, "stop", "[]"), "\"raBTC stopping\"");
+    assert_eq!(result(&mut node, "getconnectioncount", "[]"), "0");
+    assert!(result(&mut node, "getnetworkinfo", "[]").contains("\"localservicesnames\":[\"NETWORK\",\"WITNESS\"]"));
+}
+
+#[test]
+fn what_peers_say_of_themselves_does_no_harm() {
+    let mut node = node(REGTEST);
+    node.connected(7, true, NOW);
+    node.set_address(7, "127.0.0.1:5".to_string());
+    let version = peer::wire::Version { version: 70016, services: 1 << 63 | 9, time: 0, nonce: 5, agent: "/a<b>\"\u{1b}[31m\u{e9}:1/".to_string(), height: 0, relay: true };
+    node.received(7, "version", &version.encode(), NOW).unwrap();
+    let peers = result(&mut node, "getpeerinfo", "[]");
+    assert!(peers.contains("\"addr\":\"127.0.0.1:5\",\"services\":\"8000000000000009\",\"servicesnames\":[\"NETWORK\",\"WITNESS\",\"UNKNOWN[2^63]\"]"), "{peers}");
+    assert!(peers.contains("\"subver\":\"/ab31m:1/\""), "{peers}");
+}
+
+const SECRET: &str = "__cookie__:abc";
+const PATIENCE: Duration = Duration::from_millis(700);
+
+/// A server that says how long each question was, and tells once what follows the last answer was done.
+fn server() -> (SocketAddr, Receiver<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (done, dones) = channel();
+    std::thread::spawn(move || {
+        listen_for(listener, authorization(SECRET), PATIENCE, move |text| {
+            let after = done.clone();
+            let after: Box<dyn FnOnce()> = Box::new(move || after.send(()).unwrap());
+            let body = (text != Some("silent")).then(|| text.map_or(Json::Null, |text| Json::number(text.len())));
+            (Reply { status: if body.is_some() { 200 } else { 204 }, body }, (text == Some("last")).then_some(after))
+        })
+    });
+    (address, dones)
+}
+
+/// All that comes back until the server closes.
+fn exchange(address: SocketAddr, sent: &[u8]) -> String {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream.write_all(sent).unwrap();
+    let mut all = Vec::new();
+    // Whatever wasn't read makes the end of the connection a hard one.
+    let _ = stream.read_to_end(&mut all);
+    String::from_utf8(all).unwrap()
+}
+
+fn post(fields: &str, body: &str) -> String {
+    format!("POST / HTTP/1.1\r\nAuthorization: {}\r\n{fields}\r\n{body}", authorization(SECRET))
+}
+
+#[test]
+fn http_as_core_speaks_it() {
+    assert_eq!(authorization("a:"), "Basic YTo=");
+    assert_eq!(authorization("ab:c"), "Basic YWI6Yw==");
+    assert_eq!(authorization("a:b"), "Basic YTpi");
+    let (address, dones) = server();
+    let ask = |sent: &str| exchange(address, sent.as_bytes());
+    let ok = |body: &str, how: &str| format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {how}\r\n\r\n{body}", body.len());
+    // Two questions at once, and the second is the last.
+    let two = post("content-LENGTH:3\r\n", "abc") + &post("Content-Length: 5\r\nConnection: Close\r\n", "abcde");
+    assert_eq!(ask(&two), ok("3\n", "keep-alive") + &ok("5\n", "close"));
+    let silent = "HTTP/1.1 204 No Content\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
+    assert_eq!(ask(&post("Content-Length: 6\r\nConnection: close\r\n", "silent")), silent);
+    assert_eq!(ask(&post("Content-Length: 1\r\n", "a").replace("HTTP/1.1", "HTTP/1.0")), ok("1\n", "close"));
+    let asked = post("Expect: 100-continue\r\nContent-Length: 0\r\nConnection: close\r\n", "");
+    assert_eq!(ask(&asked), "HTTP/1.1 100 Continue\r\n\r\n".to_string() + &ok("0\n", "close"));
+    let bytes = [post("Content-Length: 1\r\nConnection: close\r\n", "").as_bytes(), &[0xff]].concat();
+    assert_eq!(exchange(address, &bytes), ok("null\n", "close"));
+    // What follows the answer is done after it has left, and nothing more is read.
+    assert!(dones.try_recv().is_err());
+    assert_eq!(ask(&(post("Content-Length: 4\r\n", "last") + &post("Content-Length: 1\r\n", "a"))), ok("5\n", "close").replace("5\n", "4\n"));
+    assert!(dones.recv_timeout(Duration::from_secs(5)).is_ok());
+
+    for (sent, status) in [
+        (post("Content-Length: 1\r\n", "a").replace("POST", "GET"), "405"),
+        (post("Content-Length: 1\r\n", "a").replace("POST / ", "POST /x "), "404"),
+        ("\r\n\r\n".to_string(), "404"),
+        ("POST / HTTP/1.1\r\n\r\n".to_string(), "401"),
+        (post("", ""), "400"),
+        (post("Content-Length: +1\r\n", "a"), "400"),
+        (post("Content-Length: \r\n", "a"), "400"),
+        (post("Content-Length: 99999999999999999999999\r\n", "a"), "400"),
+        (post("Content-Length: 1\r\nContent-Length: 1\r\n", "a"), "400"),
+        (post("Content-Length: 1\r\nTransfer-Encoding: chunked\r\n", "a"), "400"),
+        (post(&format!("Content-Length: {}\r\n", (32 << 20) + 1), ""), "413"),
+    ] {
+        assert!(ask(&sent).starts_with(&format!("HTTP/1.1 {status} ")), "{sent}");
+    }
+    // As long as it may be: it waits for the rest.
+    assert_eq!(ask(&post(&format!("Content-Length: {}\r\n", 32 << 20), "")), "");
+}
+
+#[test]
+fn only_who_knows_the_password() {
+    let (address, _dones) = server();
+    let right = post("Content-Length: 1\r\nConnection: close\r\n", "a");
+    assert!(exchange(address, right.as_bytes()).starts_with("HTTP/1.1 200 "));
+    for wrong in ["Basic ", "Basic X", "basic X19jb29raWVfXzphYmM=", &authorization("__cookie__:abd"), &authorization("__cookie__:ab"), &authorization("__cookie__:abcd"), SECRET] {
+        let start = Instant::now();
+        let given = exchange(address, right.replace(&authorization(SECRET), wrong).as_bytes());
+        assert!(given.starts_with("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"jsonrpc\"\r\n"), "{wrong}: {given}");
+        assert!(start.elapsed() >= Duration::from_millis(250));
+    }
+}
+
+#[test]
+fn callers_have_limits() {
+    let (address, _dones) = server();
+    // The head may be so long and no longer.
+    let head = |length: usize| {
+        let start = "POST / HTTP/1.1\r\nX: ".to_string();
+        let filler = "x".repeat(length - start.len());
+        start + &filler
+    };
+    assert!(exchange(address, head(8193).as_bytes()).starts_with("HTTP/1.1 400 "));
+    assert_eq!(exchange(address, head(8192).as_bytes()), "");
+    // Whoever sends a byte now and then doesn't stay for ever.
+    let mut slow = TcpStream::connect(address).unwrap();
+    let start = Instant::now();
+    while slow.write_all(b"x").is_ok() {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(start.elapsed() >= PATIENCE);
+    // So many at once, and a place is free again once one leaves.
+    let right = post("Content-Length: 1\r\n", "a");
+    let (other, _others) = server();
+    let greet = || {
+        let mut stream = TcpStream::connect(other).unwrap();
+        let _ = stream.write_all(right.as_bytes());
+        let mut first = [0; 12];
+        stream.read_exact(&mut first).ok().map(|_| stream)
+    };
+    let mut callers: Vec<TcpStream> = (0..32).map(|_| greet().unwrap()).collect();
+    assert!(greet().is_none());
+    callers.pop();
+    let start = Instant::now();
+    while greet().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn what_stands_around_a_question() {
+    let mut calls = 0;
+    let mut say = |text: Option<&str>| {
+        let reply = answer(text, &mut |method, params| {
+            calls += 1;
+            if method == "bad" { fault(-5, "no") } else { Ok(params) }
+        });
+        (reply.status, reply.body.map_or(String::new(), |body| written(&body)))
+    };
+    let unreadable = (500, "{\"result\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"},\"id\":null}".to_string());
+    assert_eq!(say(None), unreadable);
+    let nested = |depth: usize| format!("{{\"method\":\"a\",\"params\":{}{}}}", "[".repeat(depth), "]".repeat(depth));
+    assert_eq!(say(Some(&nested(65))), unreadable);
+    assert_eq!(say(Some(&nested(64))).0, 200);
+    // A notification is done, and nobody hears of it, even if it fails.
+    assert_eq!(say(Some("{\"jsonrpc\":\"2.0\",\"method\":\"bad\"}")), (204, String::new()));
+    assert_eq!(say(Some("[{\"jsonrpc\":\"2.0\",\"method\":\"a\"},{\"jsonrpc\":\"2.0\",\"method\":\"bad\"}]")), (204, String::new()));
+    // Something that is no question doesn't get the id of the one before.
+    let mixed = "[{\"method\":\"a\",\"params\":[1],\"id\":7},7]";
+    assert_eq!(say(Some(mixed)), (200, "[{\"result\":[1],\"error\":null,\"id\":7},{\"result\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid Request object\"},\"id\":null}]".to_string()));
+    assert_eq!(calls, 5);
+}

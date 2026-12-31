@@ -1,0 +1,870 @@
+//! The questions that have an answer.
+
+use crate::answer::{fault, Fault, NO_METHOD};
+use crate::shape::{confirmations, difficulty, double, header_hex, header_json, script_json, target, text, tx_json};
+use base::address::{address_of, script_of, witness_program};
+use base::block::Block;
+use base::json::{parse, Json};
+use base::tx::{OutPoint, Tx};
+use base::{hex, shown, unhex, Hash};
+use chain::{Chain, Coin, MAIN, MAX_SIGOPS_COST, SIGNET};
+use peer::wire::{AGENT, NODE_NETWORK, NODE_WITNESS, VERSION};
+use peer::{service_names, Peers};
+use pool::policy::{fee_at, form_of};
+use pool::{Entry, Pool, Refusal, Why, LIMIT, MAX_CLUSTER, MAX_CLUSTER_WEIGHT, MIN_RATE};
+use script::{next_op, MAX_BLOCK_WEIGHT, MAX_MONEY, MAX_SCRIPT, OP_RETURN};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use store::disk::Disk;
+use store::log::LogError;
+
+// Core's numbers for what went wrong.
+const MISC: i32 = -1;
+const WRONG_TYPE: i32 = -3;
+const NOT_FOUND: i32 = -5;
+const WRONG_VALUE: i32 = -8;
+const NOT_CONNECTED: i32 = -9;
+const STILL_SYNCING: i32 = -10;
+const UNREADABLE: i32 = -22;
+const TX_FAILED: i32 = -25;
+const TX_REFUSED: i32 = -26;
+const TX_KNOWN: i32 = -27;
+
+const COIN: i64 = 100_000_000;
+/// More for 1,000 bytes than this is taken for a mistake, unless the question says otherwise.
+const MAX_RATE: i64 = COIN / 10;
+/// The farthest block that a fee can be guessed for.
+const MAX_TARGET: i32 = 1008;
+const MAX_ELEMENT: usize = 520;
+const MAX_OPCODE: u8 = 0xb9;
+/// The speed of the miners is taken from so many blocks.
+const SPEED_BLOCKS: usize = 120;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Text,
+    Number,
+    Bool,
+    List,
+    Object,
+    /// The method looks at it itself.
+    Any,
+}
+
+use Kind::{Any, Bool, List, Number, Object, Text};
+
+/// A method: its name, how many of its arguments it needs, and all of them. One may have two names.
+type Method = (&'static str, usize, &'static [(&'static str, Kind)]);
+
+const METHODS: &[Method] = &[
+    ("decoderawtransaction", 1, &[("hexstring", Text), ("iswitness", Bool)]),
+    ("estimatesmartfee", 1, &[("conf_target", Number), ("estimate_mode", Text)]),
+    ("getbestblockhash", 0, &[]),
+    ("getblock", 1, &[("blockhash", Text), ("verbosity|verbose", Any)]),
+    ("getblockchaininfo", 0, &[]),
+    ("getblockcount", 0, &[]),
+    ("getblockhash", 1, &[("height", Number)]),
+    ("getblockheader", 1, &[("blockhash", Text), ("verbose", Bool)]),
+    ("getblocktemplate", 1, &[("template_request", Object)]),
+    ("getchaintips", 0, &[]),
+    ("getconnectioncount", 0, &[]),
+    ("getdifficulty", 0, &[]),
+    ("getmempoolancestors", 1, &[("txid", Text), ("verbose", Bool)]),
+    ("getmempooldescendants", 1, &[("txid", Text), ("verbose", Bool)]),
+    ("getmempoolentry", 1, &[("txid", Text)]),
+    ("getmempoolinfo", 0, &[]),
+    ("getmininginfo", 0, &[]),
+    ("getnetworkinfo", 0, &[]),
+    ("getpeerinfo", 0, &[]),
+    ("getrawmempool", 0, &[("verbose", Bool)]),
+    ("getrawtransaction", 1, &[("txid", Text), ("verbosity|verbose", Any), ("blockhash", Text)]),
+    ("gettxout", 2, &[("txid", Text), ("n", Number), ("include_mempool", Bool)]),
+    ("sendrawtransaction", 1, &[("hexstring", Text), ("maxfeerate", Any), ("maxburnamount", Any)]),
+    // The caller of `call` has to do it once the answer has left.
+    ("stop", 0, &[]),
+    ("submitblock", 1, &[("hexdata", Text), ("dummy", Text)]),
+    ("testmempoolaccept", 1, &[("rawtxs", List), ("maxfeerate", Any)]),
+    ("uptime", 0, &[]),
+    ("validateaddress", 1, &[("address", Text)]),
+];
+
+/// Why a question has no result.
+#[derive(Debug)]
+pub enum Trouble {
+    Fault(Fault),
+    /// The process has to end.
+    Disk(LogError),
+}
+
+impl From<Fault> for Trouble {
+    fn from(fault: Fault) -> Trouble {
+        Trouble::Fault(fault)
+    }
+}
+
+impl From<LogError> for Trouble {
+    fn from(error: LogError) -> Trouble {
+        Trouble::Disk(error)
+    }
+}
+
+fn type_name(value: &Json) -> &'static str {
+    match value {
+        Json::Null => "null",
+        Json::Bool(_) => "bool",
+        Json::Number(_) => "number",
+        Json::Text(_) => "string",
+        Json::List(_) => "array",
+        Json::Object(_) => "object",
+    }
+}
+
+fn wrong_type<T>(value: &Json, wanted: &str) -> Result<T, Fault> {
+    fault(WRONG_TYPE, format!("JSON value of type {} is not of expected type {wanted}", type_name(value)))
+}
+
+/// The arguments by their places, with null for each that is missing.
+struct Arguments(Vec<Json>);
+
+impl Arguments {
+    fn new(&(name, needed, wanted): &Method, given: Json) -> Result<Arguments, Fault> {
+        let mut values = match given {
+            Json::List(values) => values,
+            Json::Object(members) => by_place(wanted, members)?,
+            _ => Vec::new(),
+        };
+        if values.len() < needed || values.len() > wanted.len() {
+            let shown = |(at, (name, kind)): (usize, &(&str, Kind))| {
+                let name = name.split('|').next().unwrap_or(name);
+                let name = if *kind == Text { format!("\"{name}\"") } else { name.to_string() };
+                if at < needed { format!(" {name}") } else { format!(" ( {name} )") }
+            };
+            return fault(MISC, format!("{name}{}", wanted.iter().enumerate().map(shown).collect::<String>()));
+        }
+        values.resize(wanted.len(), Json::Null);
+        let mut wrong = Vec::new();
+        for (at, ((name, kind), value)) in wanted.iter().zip(&values).enumerate() {
+            let kind = match kind {
+                Any => continue,
+                Text => "string",
+                Number => "number",
+                Bool => "bool",
+                List => "array",
+                Object => "object",
+            };
+            if type_name(value) != kind && (at < needed || *value != Json::Null) {
+                let text = format!("JSON value of type {} is not of expected type {kind}", type_name(value));
+                wrong.push(format!("    \"Position {} ({name})\": \"{text}\"", at + 1));
+            }
+        }
+        if !wrong.is_empty() {
+            return fault(WRONG_TYPE, format!("Wrong type passed:\n{{\n{}\n}}", wrong.join(",\n")));
+        }
+        Ok(Arguments(values))
+    }
+
+    fn is_missing(&self, at: usize) -> bool {
+        self.0[at] == Json::Null
+    }
+
+    fn text(&self, at: usize) -> &str {
+        self.0[at].text().unwrap_or("")
+    }
+
+    fn bool(&self, at: usize, otherwise: bool) -> bool {
+        if let Json::Bool(is_true) = self.0[at] { is_true } else { otherwise }
+    }
+
+    fn verbosity(&self, at: usize, otherwise: i64) -> Result<i64, Fault> {
+        match &self.0[at] {
+            Json::Null => Ok(otherwise),
+            Json::Bool(is_true) => Ok(*is_true as i64),
+            _ => self.integer(at, i32::MIN as i64, i32::MAX as i64),
+        }
+    }
+
+    fn integer(&self, at: usize, least: i64, most: i64) -> Result<i64, Fault> {
+        if !matches!(self.0[at], Json::Number(_)) {
+            return wrong_type(&self.0[at], "number");
+        }
+        match self.0[at].integer().filter(|number| (least..=most).contains(number)) {
+            Some(number) => Ok(number),
+            None => fault(MISC, "JSON integer out of range"),
+        }
+    }
+
+    fn hash(&self, at: usize, name: &str) -> Result<Hash, Fault> {
+        let given = self.text(at);
+        match unhex(given).and_then(|bytes| Hash::try_from(bytes).ok()) {
+            Some(mut hash) => {
+                hash.reverse();
+                Ok(hash)
+            }
+            None if given.len() != 64 => {
+                fault(WRONG_VALUE, format!("{name} must be of length 64 (not {}, for '{given}')", given.len()))
+            }
+            None => fault(WRONG_VALUE, format!("{name} must be hexadecimal string (not '{given}')")),
+        }
+    }
+
+    fn amount(&self, at: usize, otherwise: i64) -> Result<i64, Fault> {
+        let written = match &self.0[at] {
+            Json::Null => return Ok(otherwise),
+            Json::Number(written) | Json::Text(written) => written,
+            _ => return fault(WRONG_TYPE, "Amount is not a number or string"),
+        };
+        match satoshis(written) {
+            Some(amount) if (0..=MAX_MONEY).contains(&amount) => Ok(amount),
+            Some(_) => fault(WRONG_TYPE, "Amount out of range"),
+            None => fault(WRONG_TYPE, "Invalid amount"),
+        }
+    }
+
+    fn max_rate(&self, at: usize) -> Result<i64, Fault> {
+        match self.amount(at, MAX_RATE)? {
+            rate if rate >= COIN => fault(WRONG_VALUE, "Fee rates larger than or equal to 1BTC/kvB are not accepted"),
+            rate => Ok(rate),
+        }
+    }
+}
+
+/// Puts named arguments in their places. Those in `args` come first, without names.
+fn by_place(wanted: &[(&str, Kind)], members: Vec<(String, Json)>) -> Result<Vec<Json>, Fault> {
+    let mut named: BTreeMap<String, Json> = BTreeMap::new();
+    for (name, value) in members {
+        if named.contains_key(&name) {
+            return fault(WRONG_VALUE, format!("Parameter {name} specified multiple times"));
+        }
+        named.insert(name, value);
+    }
+    let mut values = match named.remove("args") {
+        Some(Json::List(first)) => first,
+        _ => Vec::new(),
+    };
+    let first = values.len();
+    for (at, (names, _)) in wanted.iter().enumerate() {
+        let Some(value) = names.split('|').find_map(|name| named.remove(name)) else { continue };
+        if at < first {
+            return fault(WRONG_VALUE, format!("Parameter {names} specified twice both as positional and named argument"));
+        }
+        values.resize(at, Json::Null);
+        values.push(value);
+    }
+    match named.keys().next() {
+        Some(name) => fault(WRONG_VALUE, format!("Unknown named parameter {name}")),
+        None => Ok(values),
+    }
+}
+
+/// An amount of bitcoins as it was written, if it is a whole number of satoshis.
+pub(crate) fn satoshis(written: &str) -> Option<i64> {
+    if !matches!(parse(written), Some(Json::Number(same)) if same == written) {
+        return None;
+    }
+    let lower = written.to_ascii_lowercase();
+    let (number, exponent) = lower.split_once('e').unwrap_or((&lower, "0"));
+    let (whole, part) = number.split_once('.').unwrap_or((number, ""));
+    let digits = format!("{whole}{part}");
+    let short = digits.trim_end_matches('0');
+    if short.is_empty() || short == "-" {
+        return Some(0);
+    }
+    let zeros = exponent.parse::<i32>().ok()? as i64 + 8 - part.len() as i64 + (digits.len() - short.len()) as i64;
+    if !(0..18).contains(&zeros) {
+        return None;
+    }
+    short.parse::<i64>().ok()?.checked_mul(10i64.pow(zeros as u32))
+}
+
+/// Answers a question. `since` is when the node started, and `now` what the clock says, both in milliseconds.
+pub fn call<D: Disk>(peers: &mut Peers<D>, since: i64, now: i64, method: &str, params: Json) -> Result<Json, Trouble> {
+    let Some(known) = METHODS.iter().find(|(name, _, _)| *name == method) else {
+        return Ok(fault(NO_METHOD, "Method not found")?);
+    };
+    let given = Arguments::new(known, params)?;
+    let (chain, seconds) = (&peers.chain, now / 1000);
+    let prefixes = chain.network().prefixes;
+    Ok(match method {
+        "decoderawtransaction" => {
+            let which = if given.is_missing(1) { None } else { Some(given.bool(1, true)) };
+            let Some(tx) = read_tx(given.text(0), which) else { return Ok(fault(UNREADABLE, "TX decode failed")?) };
+            Json::object(tx_json(&tx, &prefixes, None, false))
+        }
+        "estimatesmartfee" => estimate(peers, &given, seconds)?,
+        "getbestblockhash" => text(shown(&chain.entry(chain.tip()).hash)),
+        "getblock" => block(chain, &given)?,
+        "getblockchaininfo" => chain_info(peers, now),
+        "getblockcount" => Json::number(chain.best().len() - 1),
+        "getblockhash" => {
+            let height = given.integer(0, i32::MIN as i64, i32::MAX as i64)?;
+            match usize::try_from(height).ok().and_then(|height| chain.best().get(height)) {
+                Some(at) => text(shown(&chain.entry(*at).hash)),
+                None => fault(WRONG_VALUE, "Block height out of range")?,
+            }
+        }
+        "getblockheader" => {
+            let at = find(chain, &given.hash(0, "hash")?, "Block not found")?;
+            if given.bool(1, true) {
+                let count = if chain.entry(at).has_block() { chain.block(at)?.txs.len() } else { 0 };
+                Json::object(header_json(chain, at, count))
+            } else {
+                header_hex(chain, at)
+            }
+        }
+        "getblocktemplate" => template(peers, &given.0[0], now)?,
+        "getchaintips" => tips(chain),
+        "getconnectioncount" => Json::number(peers.count(true) + peers.count(false)),
+        "getdifficulty" => double(difficulty(chain.entry(chain.tip()).header.bits)),
+        "getmempoolancestors" => relatives(&peers.pool, &given, Pool::with_ancestors)?,
+        "getmempooldescendants" => relatives(&peers.pool, &given, Pool::with_descendants)?,
+        "getmempoolentry" => entry_json(&peers.pool, &in_pool(&peers.pool, &given)?.0),
+        "getmempoolinfo" => pool_info(&mut peers.pool, seconds),
+        "getmininginfo" => mining_info(chain, &peers.pool, seconds),
+        "getnetworkinfo" => network_info(peers),
+        "getpeerinfo" => peers.info(),
+        "getrawmempool" => entries_json(&peers.pool, peers.pool.ids().copied().collect(), given.bool(0, false)),
+        "getrawtransaction" => transaction(chain, &peers.pool, &given)?,
+        "gettxout" => output(chain, &peers.pool, &given)?,
+        "sendrawtransaction" => send(peers, &given, now)?,
+        "stop" => text("raBTC stopping"),
+        "submitblock" => {
+            let block = unhex(given.text(0)).and_then(|bytes| Block::decode(&bytes).ok());
+            let Some(block) = block else { return Ok(fault(UNREADABLE, "Block decode failed")?) };
+            peers.submit_block(block, now)?.map_or(Json::Null, text)
+        }
+        "testmempoolaccept" => test(peers, &given, seconds)?,
+        "uptime" => Json::number((now - since).max(0) / 1000),
+        _ => address(given.text(0), &prefixes),
+    })
+}
+
+fn find<D: Disk>(chain: &Chain<D>, hash: &Hash, otherwise: &str) -> Result<usize, Fault> {
+    chain.find(hash).map_or_else(|| fault(NOT_FOUND, otherwise), Ok)
+}
+
+/// Reads a transaction in the form with witnesses (`Some(true)`), in that without, or in the one that makes more sense.
+fn read_tx(text: &str, which: Option<bool>) -> Option<Tx> {
+    let bytes = unhex(text)?;
+    let is_sane = |script: &Vec<u8>| script.len() <= MAX_SCRIPT && has_valid_ops(script);
+    let is_right = |tx: &Tx| {
+        (tx.is_coinbase() || tx.inputs.iter().all(|input| is_sane(&input.script))) && tx.outputs.iter().all(|output| is_sane(&output.script))
+    };
+    let full = Some(&bytes).filter(|_| which != Some(false)).and_then(|bytes| Tx::decode(bytes).ok());
+    if full.as_ref().is_some_and(is_right) {
+        return full;
+    }
+    let short = Some(&bytes).filter(|_| which != Some(true)).and_then(|bytes| Tx::decode_without_witness(bytes).ok());
+    if short.as_ref().is_some_and(is_right) { short } else { full.or(short) }
+}
+
+fn has_valid_ops(script: &[u8]) -> bool {
+    let mut rest = script;
+    while !rest.is_empty() {
+        if !next_op(&mut rest).is_some_and(|(op, data)| op <= MAX_OPCODE && data.len() <= MAX_ELEMENT) {
+            return false;
+        }
+    }
+    true
+}
+
+fn block<D: Disk>(chain: &Chain<D>, given: &Arguments) -> Result<Json, Trouble> {
+    let (hash, verbosity) = (given.hash(0, "blockhash")?, given.verbosity(1, 1)?);
+    let at = find(chain, &hash, "Block not found")?;
+    let block = read_block(chain, at, "Block not available (not fully downloaded)")?;
+    let bytes = block.encode();
+    if verbosity <= 0 {
+        return Ok(text(hex(&bytes)));
+    }
+    let mut members = header_json(chain, at, block.txs.len());
+    let stripped = block.stripped_size();
+    let mut coinbase = Vec::new();
+    if let Some((tx, input)) = block.txs.first().and_then(|tx| Some((tx, tx.inputs.first()?))) {
+        coinbase = vec![
+            ("version", Json::number(tx.version)),
+            ("locktime", Json::number(tx.lock_time)),
+            ("sequence", Json::number(input.sequence)),
+            ("coinbase", text(hex(&input.script))),
+        ];
+        coinbase.extend(input.witness.first().map(|witness| ("witness", text(hex(witness)))));
+    }
+    let txs = if verbosity == 1 {
+        block.txs.iter().map(|tx| text(shown(&tx.txid()))).collect()
+    } else {
+        let spent = spent(chain, at, &block)?;
+        let prefixes = chain.network().prefixes;
+        let shape = |(at, tx): (usize, &Tx)| {
+            let coins = spent.get(at).filter(|_| at > 0).map(|coins| coins.as_slice());
+            let mut members = tx_json(tx, &prefixes, coins, verbosity > 2);
+            members.push(("hex", text(hex(&tx.encode()))));
+            Json::object(members)
+        };
+        block.txs.iter().enumerate().map(shape).collect()
+    };
+    members.extend([
+        ("strippedsize", Json::number(stripped)),
+        ("size", Json::number(bytes.len())),
+        ("weight", Json::number(stripped * 3 + bytes.len())),
+        ("coinbase_tx", Json::object(coinbase)),
+        ("tx", Json::List(txs)),
+    ]);
+    Ok(Json::object(members))
+}
+
+fn read_block<D: Disk>(chain: &Chain<D>, at: usize, otherwise: &str) -> Result<Block, Trouble> {
+    if !chain.entry(at).has_block() {
+        return Ok(fault(MISC, otherwise)?);
+    }
+    Ok(chain.block(at)?)
+}
+
+/// What each transaction of the block spent, or nothing if that was never known.
+fn spent<D: Disk>(chain: &Chain<D>, at: usize, block: &Block) -> Result<Vec<Vec<Coin>>, LogError> {
+    if at > 0 && chain.entry(at).was_in_best() { chain.spent(at, block) } else { Ok(Vec::new()) }
+}
+
+fn chain_info<D: Disk>(peers: &mut Peers<D>, now: i64) -> Json {
+    let is_syncing = peers.is_syncing(now);
+    let chain = &peers.chain;
+    let tip = chain.entry(chain.tip());
+    let (blocks, headers) = (chain.best().len() - 1, chain.leading().len() - 1);
+    let mut members = vec![
+        ("chain", text(chain.network().name)),
+        ("blocks", Json::number(blocks)),
+        ("headers", Json::number(headers)),
+        ("bestblockhash", text(shown(&tip.hash))),
+        ("bits", text(format!("{:08x}", tip.header.bits))),
+        ("target", target(tip.header.bits)),
+        ("difficulty", double(difficulty(tip.header.bits))),
+        ("time", Json::number(tip.header.time)),
+        ("mediantime", Json::number(chain.median_time(chain.tip()))),
+        // A guess, as in Core, but from the blocks and not from their transactions.
+        ("verificationprogress", double(blocks.min(headers).max(1) as f64 / headers.max(1) as f64)),
+        ("initialblockdownload", Json::Bool(is_syncing)),
+        ("chainwork", text(hex(&tip.work))),
+        ("pruned", Json::Bool(false)),
+    ];
+    members.extend(chain.network().challenge.map(|challenge| ("signet_challenge", text(challenge))));
+    members.push(("warnings", Json::List(Vec::new())));
+    Json::object(members)
+}
+
+/// The ends of all branches, the highest first.
+fn tips<D: Disk>(chain: &Chain<D>) -> Json {
+    let others = || (0..chain.count()).filter(|at| !chain.is_in_best(*at));
+    let parents: HashSet<usize> = others().map(|at| chain.entry(at).parent).collect();
+    let mut tips: Vec<usize> = others().filter(|at| !parents.contains(at)).chain([chain.tip()]).collect();
+    tips.sort_by_key(|at| std::cmp::Reverse((chain.entry(*at).height, *at)));
+    let shape = |at: usize| {
+        let (entry, mut fork) = (chain.entry(at), at);
+        while !chain.is_in_best(fork) {
+            fork = chain.entry(fork).parent;
+        }
+        let status = if fork == at {
+            "active"
+        } else if entry.is_failed {
+            "invalid"
+        } else if !entry.is_ready() {
+            "headers-only"
+        } else if entry.was_in_best() {
+            "valid-fork"
+        } else {
+            "valid-headers"
+        };
+        Json::object(vec![
+            ("height", Json::number(entry.height)),
+            ("hash", text(shown(&entry.hash))),
+            ("branchlen", Json::number(entry.height - chain.entry(fork).height)),
+            ("status", text(status)),
+        ])
+    };
+    Json::List(tips.into_iter().map(shape).collect())
+}
+
+fn output<D: Disk>(chain: &Chain<D>, pool: &Pool, given: &Arguments) -> Result<Json, Fault> {
+    let from = OutPoint { txid: given.hash(0, "txid")?, index: given.integer(1, 0, u32::MAX as i64)? as u32 };
+    let with_pool = given.bool(2, true);
+    let waiting = pool.get(&from.txid).filter(|_| with_pool).and_then(|entry| entry.tx.outputs.get(from.index as usize));
+    let coin = chain.coins().get(&from);
+    let (output, depth, is_coinbase) = match (waiting, coin) {
+        _ if with_pool && pool.is_spent(&from) => return Ok(Json::Null),
+        (Some(output), _) => (output, 0, false),
+        (None, Some(coin)) => (&coin.output, chain.best().len() - coin.height as usize, coin.is_coinbase),
+        (None, None) => return Ok(Json::Null),
+    };
+    Ok(Json::object(vec![
+        ("bestblock", text(shown(&chain.entry(chain.tip()).hash))),
+        ("confirmations", Json::number(depth)),
+        ("value", Json::amount(output.value)),
+        ("scriptPubKey", script_json(&output.script, &chain.network().prefixes)),
+        ("coinbase", Json::Bool(is_coinbase)),
+    ]))
+}
+
+fn transaction<D: Disk>(chain: &Chain<D>, pool: &Pool, given: &Arguments) -> Result<Json, Trouble> {
+    let txid = given.hash(0, "parameter 1")?;
+    if txid == chain.entry(0).header.merkle_root {
+        let why = "The genesis block coinbase is not considered an ordinary transaction and cannot be retrieved";
+        return Ok(fault(NOT_FOUND, why)?);
+    }
+    let verbosity = given.verbosity(1, 0)?;
+    let prefixes = &chain.network().prefixes;
+    if given.is_missing(2) {
+        let Some(entry) = pool.get(&txid) else {
+            return Ok(fault(NOT_FOUND, "No such mempool transaction. Provide a block hash to look in that block")?);
+        };
+        let hex = text(hex(&entry.tx.encode()));
+        if verbosity <= 0 {
+            return Ok(hex);
+        }
+        let mut members = vec![("vsize_adjusted", Json::number(entry.size()))];
+        members.extend(tx_json(&entry.tx, prefixes, None, false));
+        members.push(("hex", hex));
+        return Ok(Json::object(members));
+    }
+    let at = find(chain, &given.hash(2, "parameter 3")?, "Block hash not found")?;
+    let block = read_block(chain, at, "Block not available")?;
+    let Some(place) = block.txs.iter().position(|tx| tx.txid() == txid) else {
+        return Ok(fault(NOT_FOUND, "No such transaction found in the provided block")?);
+    };
+    let tx = &block.txs[place];
+    let hex = text(hex(&tx.encode()));
+    if verbosity <= 0 {
+        return Ok(hex);
+    }
+    let coins = if verbosity > 1 && place > 0 { spent(chain, at, &block)? } else { Vec::new() };
+    let is_in_best = chain.is_in_best(at);
+    let mut members = vec![("in_active_chain", Json::Bool(is_in_best))];
+    members.extend(tx_json(tx, prefixes, coins.get(place).map(|coins| coins.as_slice()), true));
+    members.extend([
+        ("hex", hex),
+        ("blockhash", text(shown(&chain.entry(at).hash))),
+        ("confirmations", Json::number(confirmations(chain, at).max(0))),
+    ]);
+    if is_in_best {
+        let time = Json::number(chain.entry(at).header.time);
+        members.extend([("time", time.clone()), ("blocktime", time)]);
+    }
+    Ok(Json::object(members))
+}
+
+fn in_pool<'a>(pool: &'a Pool, given: &Arguments) -> Result<(Hash, &'a Entry), Fault> {
+    let txid = given.hash(0, "txid")?;
+    pool.get(&txid).map_or_else(|| fault(NOT_FOUND, "Transaction not in mempool"), |entry| Ok((txid, entry)))
+}
+
+/// All that it needs, or all that need it, without itself.
+fn relatives(pool: &Pool, given: &Arguments, reach: fn(&Pool, &[Hash]) -> Vec<Hash>) -> Result<Json, Fault> {
+    let (txid, _) = in_pool(pool, given)?;
+    let ids = reach(pool, &[txid]).into_iter().filter(|id| *id != txid).collect();
+    Ok(entries_json(pool, ids, given.bool(1, false)))
+}
+
+fn entries_json(pool: &Pool, ids: Vec<Hash>, is_verbose: bool) -> Json {
+    if is_verbose {
+        Json::Object(ids.iter().map(|id| (shown(id), entry_json(pool, id))).collect())
+    } else {
+        ids_json(ids)
+    }
+}
+
+fn ids_json(ids: Vec<Hash>) -> Json {
+    Json::List(ids.iter().map(|id| text(shown(id))).collect())
+}
+
+fn entry_json(pool: &Pool, id: &Hash) -> Json {
+    let Some(entry) = pool.get(id) else { return Json::Null };
+    let sums = |ids: Vec<Hash>| {
+        let entries = ids.iter().filter_map(|id| pool.get(id));
+        entries.fold((0, 0, 0), |(count, size, fees), entry| (count + 1, size + entry.size(), fees + entry.fee))
+    };
+    let (before, after) = (sums(pool.with_ancestors(&[*id])), sums(pool.with_descendants(&[*id])));
+    let chunk = entry.chunk();
+    Json::object(vec![
+        ("vsize_adjusted", Json::number(entry.size())),
+        ("vsize", Json::number(entry.size())),
+        ("vsize_bip141", Json::number(entry.weight.div_ceil(4))),
+        ("weight", Json::number(entry.weight)),
+        ("time", Json::number(entry.time)),
+        ("height", Json::number(entry.height)),
+        ("descendantcount", Json::number(after.0)),
+        ("descendantsize", Json::number(after.1)),
+        ("ancestorcount", Json::number(before.0)),
+        ("ancestorsize", Json::number(before.1)),
+        ("wtxid", text(shown(&entry.wtxid))),
+        ("chunkweight", Json::number(chunk.size)),
+        ("fees", Json::object(vec![
+            ("base", Json::amount(entry.fee)),
+            ("modified", Json::amount(entry.fee)),
+            ("ancestor", Json::amount(before.2)),
+            ("descendant", Json::amount(after.2)),
+            ("chunk", Json::amount(chunk.fee)),
+        ])),
+        ("depends", ids_json(pool.parents(&entry.tx))),
+        ("spentby", ids_json(pool.children(id))),
+        ("unbroadcast", Json::Bool(false)),
+    ])
+}
+
+fn pool_info(pool: &mut Pool, now: i64) -> Json {
+    let least = pool.min_rate(now);
+    let entries = pool.ids().filter_map(|id| pool.get(id));
+    let (size, fees) = entries.fold((0, 0), |(size, fees), entry| (size + entry.size(), fees + entry.fee));
+    Json::object(vec![
+        ("loaded", Json::Bool(true)),
+        ("size", Json::number(pool.len())),
+        ("bytes", Json::number(size)),
+        ("usage", Json::number(pool.memory())),
+        ("total_fee", Json::amount(fees)),
+        ("maxmempool", Json::number(LIMIT)),
+        ("mempoolminfee", Json::amount(least)),
+        ("minrelaytxfee", Json::amount(MIN_RATE)),
+        ("incrementalrelayfee", Json::amount(MIN_RATE)),
+        ("unbroadcastcount", Json::number(0)),
+        ("permitbaremultisig", Json::Bool(true)),
+        ("maxdatacarriersize", Json::number(100_000)),
+        ("limitclustercount", Json::number(MAX_CLUSTER)),
+        ("limitclustersize", Json::number(MAX_CLUSTER_WEIGHT / 4)),
+    ])
+}
+
+fn mining_info<D: Disk>(chain: &Chain<D>, pool: &Pool, now: i64) -> Json {
+    let bits = chain.entry(chain.tip()).header.bits;
+    let time = now.max(chain.median_time(chain.tip()) + 1).min(u32::MAX as i64) as u32;
+    let next = chain.next_bits(chain.tip(), time);
+    let mut members = vec![
+        ("blocks", Json::number(chain.best().len() - 1)),
+        ("bits", text(format!("{bits:08x}"))),
+        ("difficulty", double(difficulty(bits))),
+        ("target", target(bits)),
+        ("networkhashps", double(speed(chain))),
+        ("pooledtx", Json::number(pool.len())),
+        // One satoshi for 1,000 bytes.
+        ("blockmintxfee", Json::amount(1)),
+        ("chain", text(chain.network().name)),
+        ("next", Json::object(vec![
+            ("height", Json::number(chain.best().len())),
+            ("bits", text(format!("{next:08x}"))),
+            ("difficulty", double(difficulty(next))),
+            ("target", target(next)),
+        ])),
+    ];
+    members.extend(chain.network().challenge.map(|challenge| ("signet_challenge", text(challenge))));
+    members.push(("warnings", Json::List(Vec::new())));
+    Json::object(members)
+}
+
+/// How many hashes all miners make in a second, from the work of the last blocks and the time that they took.
+fn speed<D: Disk>(chain: &Chain<D>) -> f64 {
+    let best = chain.best();
+    let last = &best[best.len().saturating_sub(SPEED_BLOCKS + 1)..];
+    let times = || last.iter().map(|at| chain.entry(*at).header.time as i64);
+    let work = |at: usize| chain.entry(at).work.iter().fold(0.0, |sum, byte| sum * 256.0 + *byte as f64);
+    match times().max().unwrap_or(0) - times().min().unwrap_or(0) {
+        0 => 0.0,
+        time => (work(last[last.len() - 1]) - work(last[0])) / time as f64,
+    }
+}
+
+fn network_info<D: Disk>(peers: &Peers<D>) -> Json {
+    let (services, inbound, outbound) = (NODE_NETWORK | NODE_WITNESS, peers.count(true), peers.count(false));
+    Json::object(vec![
+        // 0.1.0, written as Core writes its own.
+        ("version", Json::number(100)),
+        ("subversion", text(AGENT)),
+        ("protocolversion", Json::number(VERSION)),
+        ("localservices", text(format!("{services:016x}"))),
+        ("localservicesnames", service_names(services)),
+        ("localrelay", Json::Bool(true)),
+        ("timeoffset", Json::number(0)),
+        ("networkactive", Json::Bool(true)),
+        ("connections", Json::number(inbound + outbound)),
+        ("connections_in", Json::number(inbound)),
+        ("connections_out", Json::number(outbound)),
+        ("relayfee", Json::amount(MIN_RATE)),
+        ("incrementalfee", Json::amount(MIN_RATE)),
+        ("localaddresses", Json::List(Vec::new())),
+        ("warnings", Json::List(Vec::new())),
+    ])
+}
+
+fn estimate<D: Disk>(peers: &mut Peers<D>, given: &Arguments, now: i64) -> Result<Json, Fault> {
+    let target = given.integer(0, i32::MIN as i64, i32::MAX as i64)?;
+    if !(1..=MAX_TARGET as i64).contains(&target) {
+        return fault(WRONG_VALUE, format!("Invalid conf_target, must be between 1 and {MAX_TARGET}"));
+    }
+    let is_careful = match given.text(1).to_ascii_lowercase().as_str() {
+        "conservative" => true,
+        "unset" | "economical" => false,
+        "" if given.is_missing(1) => false,
+        _ => return fault(WRONG_VALUE, "Invalid estimate_mode parameter, must be one of: \"unset\", \"economical\", \"conservative\""),
+    };
+    let past = peers.pool.estimate_from_past(target as usize, is_careful);
+    Ok(match peers.pool.estimate(&peers.chain, target as usize, is_careful, now) {
+        Some((rate, blocks)) => Json::object(vec![
+            ("feerate", Json::amount(rate.max(peers.pool.min_rate(now)))),
+            // The guess from the pool is only taken if it is lower.
+            ("estimator", text(if rate < past.0 { "mempool_policy" } else { "block_policy" })),
+            ("blocks", Json::number(blocks)),
+        ]),
+        None => Json::object(vec![
+            ("errors", Json::List(vec![text("Insufficient data or no feerate found")])),
+            ("blocks", Json::number(past.1)),
+        ]),
+    })
+}
+
+fn send<D: Disk>(peers: &mut Peers<D>, given: &Arguments, now: i64) -> Result<Json, Fault> {
+    let max_burnt = given.amount(2, 0)?;
+    let Some(tx) = read_tx(given.text(0), None) else {
+        return fault(UNREADABLE, "TX decode failed. Make sure the tx has at least one input.");
+    };
+    let is_burnt = |script: &Vec<u8>| script.first() == Some(&OP_RETURN) || script.len() > MAX_SCRIPT || !has_valid_ops(script);
+    if tx.outputs.iter().any(|output| output.value > max_burnt && is_burnt(&output.script)) {
+        return fault(TX_FAILED, "Unspendable output exceeds maximum configured by user (maxburnamount)");
+    }
+    let max_fee = fee_at(given.max_rate(1)?, tx.weight().div_ceil(4));
+    let txid = tx.txid();
+    if (0..tx.outputs.len()).any(|at| peers.chain.coins().get(&OutPoint { txid, index: at as u32 }).is_some()) {
+        return fault(TX_KNOWN, "Transaction outputs already in utxo set");
+    }
+    let refused = |refusal: Refusal| Fault { code: if refusal.why == Why::Missing { TX_FAILED } else { TX_REFUSED }, text: refusal.reason };
+    if max_fee > 0 && peers.pool.get(&txid).is_none() {
+        let plan = peers.pool.plan(&peers.chain, &tx, now / 1000).map_err(refused)?;
+        if plan.entry.fee > max_fee {
+            return fault(TX_FAILED, "Fee exceeds maximum configured by user (e.g. -maxtxfee, maxfeerate)");
+        }
+    }
+    peers.submit_tx(&tx, now).map_err(refused)?;
+    Ok(text(shown(&txid)))
+}
+
+/// Only for one transaction, since the pool doesn't take several at once.
+fn test<D: Disk>(peers: &mut Peers<D>, given: &Arguments, now: i64) -> Result<Json, Fault> {
+    let max_rate = given.max_rate(1)?;
+    let Some([written]) = given.0[0].list() else {
+        return fault(WRONG_VALUE, "Array must contain 1 transaction.");
+    };
+    let Some(written) = written.text() else { return wrong_type(written, "string") };
+    let Some(tx) = read_tx(written, None) else {
+        return fault(UNREADABLE, format!("TX decode failed: {written} Make sure the tx has at least one input."));
+    };
+    let wtxid = text(shown(&tx.wtxid()));
+    let mut members = vec![("txid", text(shown(&tx.txid()))), ("wtxid", wtxid.clone())];
+    match peers.pool.plan(&peers.chain, &tx, now) {
+        Ok(plan) => {
+            let (fee, size) = (plan.entry.fee, plan.entry.size());
+            let max_fee = fee_at(max_rate, size);
+            if max_fee > 0 && fee > max_fee {
+                members.extend([("allowed", Json::Bool(false)), ("reject-reason", text("max-fee-exceeded"))]);
+            } else {
+                members.extend([
+                    ("allowed", Json::Bool(true)),
+                    ("vsize_adjusted", Json::number(size)),
+                    ("vsize", Json::number(size)),
+                    ("vsize_bip141", Json::number(plan.entry.weight.div_ceil(4))),
+                    ("fees", Json::object(vec![
+                        ("base", Json::amount(fee)),
+                        ("effective-feerate", Json::amount((fee as i128 * 1000 / size as i128) as i64)),
+                        ("effective-includes", Json::List(vec![wtxid])),
+                    ])),
+                ]);
+            }
+        }
+        Err(refusal) => {
+            let reason = if refusal.why == Why::Missing { "missing-inputs".to_string() } else { refusal.reason };
+            members.extend([("allowed", Json::Bool(false)), ("reject-reason", text(reason))]);
+        }
+    }
+    Ok(Json::List(vec![Json::object(members)]))
+}
+
+fn template<D: Disk>(peers: &mut Peers<D>, request: &Json, now: i64) -> Result<Json, Fault> {
+    match request.get("mode") {
+        None | Some(Json::Null) => {}
+        Some(Json::Text(mode)) if mode == "template" => {}
+        Some(_) => return fault(WRONG_VALUE, "Invalid mode"),
+    }
+    let mut rules = Vec::new();
+    for rule in request.get("rules").and_then(Json::list).unwrap_or(&[]) {
+        match rule.text() {
+            Some(rule) => rules.push(rule),
+            None => return wrong_type(rule, "string"),
+        }
+    }
+    if peers.chain.network().name == MAIN.name {
+        if peers.count(true) + peers.count(false) == 0 {
+            return fault(NOT_CONNECTED, "raBTC is not connected!");
+        }
+        if peers.is_syncing(now) {
+            return fault(STILL_SYNCING, "raBTC is in initial sync and waiting for blocks...");
+        }
+    }
+    let chain = &peers.chain;
+    let is_signet = chain.network().name == SIGNET.name;
+    if is_signet && !rules.contains(&"signet") {
+        return fault(WRONG_VALUE, "getblocktemplate must be called with the signet rule set (call with {\"rules\": [\"segwit\", \"signet\"]})");
+    }
+    if !rules.contains(&"segwit") {
+        return fault(WRONG_VALUE, "getblocktemplate must be called with the segwit rule set (call with {\"rules\": [\"segwit\"]})");
+    }
+    let template = peers.pool.template(chain, &[], now / 1000);
+    let (header, txs) = (&template.block.header, &template.block.txs);
+    let places: HashMap<Hash, usize> = txs.iter().enumerate().map(|(at, tx)| (tx.txid(), at)).collect();
+    let shape = |(tx, (fee, sigops)): (&Tx, &(i64, usize))| {
+        let depends = tx.inputs.iter().filter_map(|input| places.get(&input.from.txid)).map(Json::number).collect();
+        Json::object(vec![
+            ("data", text(hex(&tx.encode()))),
+            ("txid", text(shown(&tx.txid()))),
+            ("hash", text(shown(&tx.wtxid()))),
+            ("depends", Json::List(depends)),
+            ("fee", Json::number(fee)),
+            ("sigops", Json::number(sigops)),
+            ("weight", Json::number(tx.weight())),
+        ])
+    };
+    let texts = |texts: &[&str]| Json::List(texts.iter().map(text).collect());
+    let mut members = vec![
+        ("capabilities", texts(&[])),
+        ("version", Json::number(header.version)),
+        ("rules", texts(if is_signet { &["csv", "!segwit", "taproot", "!signet"] } else { &["csv", "!segwit", "taproot"] })),
+        ("vbavailable", Json::Object(Vec::new())),
+        ("vbrequired", Json::number(0)),
+        ("previousblockhash", text(shown(&header.previous))),
+        ("transactions", Json::List(txs[1..].iter().zip(&template.costs).map(shape).collect())),
+        ("coinbaseaux", Json::Object(Vec::new())),
+        ("coinbasevalue", Json::number(txs[0].outputs[0].value)),
+        ("target", target(header.bits)),
+        ("mintime", Json::number(template.min_time)),
+        ("mutable", texts(&["time", "transactions", "prevblock"])),
+        ("noncerange", text("00000000ffffffff")),
+        ("sigoplimit", Json::number(MAX_SIGOPS_COST)),
+        ("sizelimit", Json::number(MAX_BLOCK_WEIGHT)),
+        ("weightlimit", Json::number(MAX_BLOCK_WEIGHT)),
+        ("curtime", Json::number(header.time)),
+        ("bits", text(format!("{:08x}", header.bits))),
+        ("height", Json::number(chain.best().len())),
+    ];
+    members.extend(chain.network().challenge.map(|challenge| ("signet_challenge", text(challenge))));
+    members.push(("default_witness_commitment", text(hex(&txs[0].outputs[1].script))));
+    Ok(Json::object(members))
+}
+
+fn address(given: &str, prefixes: &base::address::Prefixes) -> Json {
+    let Some(script) = script_of(given, prefixes) else {
+        return Json::object(vec![
+            ("isvalid", Json::Bool(false)),
+            ("error_locations", Json::List(Vec::new())),
+            ("error", text("Invalid or unsupported Segwit (Bech32) or Base58 encoding.")),
+        ]);
+    };
+    let form = form_of(&script);
+    let mut members = vec![("isvalid", Json::Bool(true)), ("address", text(address_of(&script, prefixes).unwrap_or_default())), ("scriptPubKey", text(hex(&script)))];
+    if form != "witness_unknown" {
+        members.push(("isscript", Json::Bool(!matches!(form, "pubkeyhash" | "witness_v0_keyhash"))));
+    }
+    let witness = witness_program(&script);
+    members.push(("iswitness", Json::Bool(witness.is_some())));
+    if let Some((version, program)) = witness.filter(|_| form != "anchor") {
+        members.extend([("witness_version", Json::number(version)), ("witness_program", text(hex(program)))]);
+    }
+    Json::object(members)
+}

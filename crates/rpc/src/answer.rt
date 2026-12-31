@@ -1,0 +1,131 @@
+//! What stands around a question and its answer (JSON-RPC 1.0 and 2.0).
+
+use base::json::{parse, Json};
+
+/// Why there is no result: Core's number, and a text for people.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Fault {
+    pub code: i32,
+    pub text: String,
+}
+
+pub fn fault<T>(code: i32, text: impl std::fmt::Display) -> Result<T, Fault> {
+    Err(Fault { code, text: text.to_string() })
+}
+
+pub const WRONG_REQUEST: i32 = -32600;
+pub const NO_METHOD: i32 = -32601;
+const UNREADABLE: i32 = -32700;
+
+/// The status of HTTP, and a body unless there is nothing to say.
+pub struct Reply {
+    pub status: u16,
+    pub body: Option<Json>,
+}
+
+/// What came before the question itself was read.
+struct Frame {
+    id: Option<Json>,
+    is_new: bool,
+}
+
+impl Frame {
+    /// Before anything is known, the id is null.
+    fn unknown() -> Frame {
+        Frame { id: Some(Json::Null), is_new: false }
+    }
+
+    fn read(&mut self, request: &Json) -> Result<(String, Json), Fault> {
+        *self = Frame::unknown();
+        if !matches!(request, Json::Object(_)) {
+            return fault(WRONG_REQUEST, "Invalid Request object");
+        }
+        self.id = request.get("id").cloned();
+        match request.get("jsonrpc") {
+            None | Some(Json::Null) => {}
+            Some(Json::Text(version)) if version == "1.0" => {}
+            Some(Json::Text(version)) if version == "2.0" => self.is_new = true,
+            Some(Json::Text(_)) => return fault(WRONG_REQUEST, "JSON-RPC version not supported"),
+            Some(_) => return fault(WRONG_REQUEST, "jsonrpc field must be a string"),
+        }
+        let method = match request.get("method") {
+            None | Some(Json::Null) => return fault(WRONG_REQUEST, "Missing method"),
+            Some(Json::Text(method)) => method.clone(),
+            Some(_) => return fault(WRONG_REQUEST, "Method must be a string"),
+        };
+        match request.get("params") {
+            None | Some(Json::Null) => Ok((method, Json::List(Vec::new()))),
+            Some(params @ (Json::List(_) | Json::Object(_))) => Ok((method, params.clone())),
+            Some(_) => fault(WRONG_REQUEST, "Params must be an array or object"),
+        }
+    }
+
+    /// Whoever sends no id in the new form wants no answer.
+    fn is_silent(&self) -> bool {
+        self.is_new && self.id.is_none()
+    }
+
+    fn wrap(&self, result: Result<Json, Fault>) -> Json {
+        let mut members = Vec::new();
+        if self.is_new {
+            members.push(("jsonrpc", Json::Text("2.0".to_string())));
+        }
+        let (result, error) = match result {
+            Ok(result) => (Some(result), None),
+            Err(Fault { code, text }) => (None, Some(Json::object(vec![("code", Json::number(code)), ("message", Json::Text(text))]))),
+        };
+        for (name, value) in [("result", result), ("error", error)] {
+            if value.is_some() || !self.is_new {
+                members.push((name, value.unwrap_or(Json::Null)));
+            }
+        }
+        if let Some(id) = &self.id {
+            members.push(("id", id.clone()));
+        }
+        Json::object(members)
+    }
+}
+
+/// Answers the text of a request, which may hold many questions. `call` answers one, by its method and arguments.
+pub fn answer(text: Option<&str>, call: &mut dyn FnMut(String, Json) -> Result<Json, Fault>) -> Reply {
+    let mut frame = Frame::unknown();
+    let result = match text.and_then(parse) {
+        None => fault(UNREADABLE, "Parse error"),
+        Some(Json::List(requests)) => {
+            let mut replies = Vec::new();
+            for request in &requests {
+                let result = frame.read(request).and_then(|(method, params)| call(method, params));
+                if !frame.is_silent() {
+                    replies.push(frame.wrap(result));
+                }
+            }
+            let is_silent = replies.is_empty() && !requests.is_empty();
+            return Reply { status: if is_silent { 204 } else { 200 }, body: (!is_silent).then_some(Json::List(replies)) };
+        }
+        Some(request @ Json::Object(_)) => match frame.read(&request) {
+            Ok((method, params)) => call(method, params),
+            // Core only looks at the version if the question can be read.
+            Err(fault) => {
+                let status = status_of(&fault);
+                return Reply { status, body: Some(frame.wrap(Err(fault))) };
+            }
+        },
+        Some(_) => fault(UNREADABLE, "Top-level object parse error"),
+    };
+    if frame.is_silent() {
+        return Reply { status: 204, body: None };
+    }
+    let status = match &result {
+        Err(fault) if !frame.is_new => status_of(fault),
+        _ => 200,
+    };
+    Reply { status, body: Some(frame.wrap(result)) }
+}
+
+fn status_of(fault: &Fault) -> u16 {
+    match fault.code {
+        WRONG_REQUEST => 400,
+        NO_METHOD => 404,
+        _ => 500,
+    }
+}

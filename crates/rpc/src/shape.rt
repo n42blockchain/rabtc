@@ -1,0 +1,245 @@
+//! How transactions, scripts and headers look in answers, field by field as in Core.
+
+use base::address::{address_of, witness_program, Prefixes};
+use base::json::Json;
+use base::key::is_x_only_key;
+use base::tx::Tx;
+use base::{hex, shown};
+use chain::{target_of, Chain, Coin};
+use pool::policy::{form_of, multisig};
+use prim::Writer;
+use script::{is_strict_der, next_op, opcode_name, MAX_SCRIPT, OP_RETURN};
+use store::disk::Disk;
+
+pub fn text(text: impl std::fmt::Display) -> Json {
+    Json::Text(text.to_string())
+}
+
+/// With at most 16 digits, as `%.16g` of C has it.
+pub fn double(value: f64) -> Json {
+    if value == 0.0 {
+        return Json::number(0);
+    }
+    let plain = format!("{value:.15e}");
+    let (digits, exponent) = plain.split_once('e').unwrap_or((&plain, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let short = |text: &str| text.trim_end_matches('0').trim_end_matches('.').to_string();
+    Json::Number(if (-4..16).contains(&exponent) {
+        let fixed = format!("{value:.*}", (15 - exponent) as usize);
+        if fixed.contains('.') { short(&fixed) } else { fixed }
+    } else {
+        format!("{}e{}{:02}", short(digits), if exponent < 0 { '-' } else { '+' }, exponent.unsigned_abs())
+    })
+}
+
+/// How many times harder than the easiest of all.
+pub fn difficulty(bits: u32) -> f64 {
+    let mut difficulty = 0xffff as f64 / (bits & 0xff_ffff) as f64;
+    let mut shift = bits >> 24;
+    while shift < 29 {
+        (difficulty, shift) = (difficulty * 256.0, shift + 1);
+    }
+    while shift > 29 {
+        (difficulty, shift) = (difficulty / 256.0, shift - 1);
+    }
+    difficulty
+}
+
+pub fn target(bits: u32) -> Json {
+    text(hex(&target_of(bits).unwrap_or([0; 32])))
+}
+
+fn sighash_name(kind: u8) -> Option<&'static str> {
+    Some(match kind {
+        1 => "ALL",
+        2 => "NONE",
+        3 => "SINGLE",
+        0x81 => "ALL|ANYONECANPAY",
+        0x82 => "NONE|ANYONECANPAY",
+        0x83 => "SINGLE|ANYONECANPAY",
+        _ => return None,
+    })
+}
+
+/// The script in words. In one that spends, a signature shows what it signs.
+pub fn asm(script: &[u8], spends: bool) -> String {
+    let names_sighash = spends && script.first() != Some(&OP_RETURN) && script.len() <= MAX_SCRIPT;
+    let (mut words, mut rest) = (Vec::new(), script);
+    while !rest.is_empty() {
+        let Some((op, data)) = next_op(&mut rest) else {
+            words.push("[error]".to_string());
+            break;
+        };
+        words.push(match op {
+            0..=0x4e if data.len() <= 4 => number(data).to_string(),
+            0..=0x4e => match data.split_last().and_then(|(kind, signature)| Some((sighash_name(*kind)?, signature))) {
+                Some((name, signature)) if names_sighash && is_strict_der(data) => format!("{}[{name}]", hex(signature)),
+                _ => hex(data),
+            },
+            0x4f => "-1".to_string(),
+            0x51..=0x60 => (op - 0x50).to_string(),
+            0xff => "OP_INVALIDOPCODE".to_string(),
+            _ => opcode_name(op).unwrap_or("OP_UNKNOWN").to_string(),
+        });
+    }
+    words.join(" ")
+}
+
+/// A number of a script with at most 4 bytes.
+fn number(data: &[u8]) -> i64 {
+    let Some(last) = data.last() else { return 0 };
+    let all = data.iter().rev().fold(0i64, |sum, byte| sum << 8 | *byte as i64);
+    if last & 0x80 == 0 { all } else { -(all ^ 0x80 << (8 * (data.len() - 1))) }
+}
+
+/// The checksum of a descriptor (BIP 380).
+fn checksum(descriptor: &str) -> String {
+    const INPUT: &str = "0123456789()[],'/*abcdefgh@:$%{}IJKLMNOPQRSTUVWXYZ&+-.;<=>?!^_|~ijklmnopqrstuvwxyzABCDEFGH`#\"\\ ";
+    const OUTPUT: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    const GENERATOR: [u64; 5] = [0xf5_dee5_1989, 0xa9_fdca_3312, 0x1b_ab10_e32d, 0x37_06b1_677a, 0x64_4d62_6ffd];
+    let add = |sum: u64, value: u64| {
+        let mut next = (sum & 0x7_ffff_ffff) << 5 ^ value;
+        for at in 0..5usize {
+            if sum >> (35 + at) & 1 == 1 {
+                next ^= GENERATOR[at];
+            }
+        }
+        next
+    };
+    let places: Vec<u64> = descriptor.chars().filter_map(|letter| INPUT.find(letter)).map(|at| at as u64).collect();
+    let mut sum = 1;
+    for group in places.chunks(3) {
+        sum = group.iter().fold(sum, |sum, place| add(sum, place & 31));
+        sum = add(sum, group.iter().fold(0, |all, place| all * 3 + (place >> 5)));
+    }
+    sum = (0..8).fold(sum, |sum, _| add(sum, 0)) ^ 1;
+    (0..8).map(|at| char::from(OUTPUT[(sum >> (5 * (7 - at)) & 31) as usize])).collect()
+}
+
+/// What can be said of who may spend it, without knowing more than the script.
+fn descriptor(script: &[u8], prefixes: &Prefixes) -> String {
+    let is_known = |key: &[u8]| matches!(key.first(), Some(2..=4));
+    let plain = match (form_of(script), multisig(script)) {
+        ("pubkey", _) if is_known(&script[1..]) => format!("pk({})", hex(&script[1..script.len() - 1])),
+        (_, Some((least, _))) => {
+            let (mut keys, mut rest) = (Vec::new(), script);
+            while let Some((_, data)) = next_op(&mut rest) {
+                if data.len() >= 33 {
+                    keys.push(data);
+                }
+            }
+            if keys.iter().all(|key| is_known(key)) {
+                let keys: Vec<String> = keys.into_iter().map(hex).collect();
+                format!("multi({least},{})", keys.join(","))
+            } else {
+                format!("raw({})", hex(script))
+            }
+        }
+        _ => {
+            let taproot = witness_program(script).filter(|(version, _)| *version == 1);
+            match (taproot.and_then(|(_, key)| <[u8; 32]>::try_from(key).ok()), address_of(script, prefixes)) {
+                (Some(key), _) if is_x_only_key(&key) => format!("rawtr({})", hex(&key)),
+                (_, Some(address)) => format!("addr({address})"),
+                _ => format!("raw({})", hex(script)),
+            }
+        }
+    };
+    format!("{plain}#{}", checksum(&plain))
+}
+
+pub fn script_json(script: &[u8], prefixes: &Prefixes) -> Json {
+    let mut members = vec![("asm", text(asm(script, false))), ("desc", text(descriptor(script, prefixes))), ("hex", text(hex(script)))];
+    if let Some(address) = address_of(script, prefixes) {
+        members.push(("address", text(address)));
+    }
+    members.push(("type", text(form_of(script))));
+    Json::object(members)
+}
+
+/// `spent` are the coins that it spent, if they are known, and `shows` whether each input has its own.
+pub fn tx_json(tx: &Tx, prefixes: &Prefixes, spent: Option<&[Coin]>, shows: bool) -> Vec<(&'static str, Json)> {
+    let input = |(at, input): (usize, &base::tx::TxIn)| {
+        let mut members = Vec::new();
+        if tx.is_coinbase() {
+            members.push(("coinbase", text(hex(&input.script))));
+        } else {
+            let script = Json::object(vec![("asm", text(asm(&input.script, true))), ("hex", text(hex(&input.script)))]);
+            members.extend([("txid", text(shown(&input.from.txid))), ("vout", Json::number(input.from.index)), ("scriptSig", script)]);
+        }
+        if !input.witness.is_empty() {
+            members.push(("txinwitness", Json::List(input.witness.iter().map(|item| text(hex(item))).collect())));
+        }
+        if let Some(coin) = spent.and_then(|spent| spent.get(at)).filter(|_| shows) {
+            members.push(("prevout", Json::object(vec![
+                ("generated", Json::Bool(coin.is_coinbase)),
+                ("height", Json::number(coin.height)),
+                ("value", Json::amount(coin.output.value)),
+                ("scriptPubKey", script_json(&coin.output.script, prefixes)),
+            ])));
+        }
+        members.push(("sequence", Json::number(input.sequence)));
+        Json::object(members)
+    };
+    let output = |(at, output): (usize, &base::tx::TxOut)| {
+        let script = script_json(&output.script, prefixes);
+        Json::object(vec![("value", Json::amount(output.value)), ("n", Json::number(at)), ("scriptPubKey", script)])
+    };
+    let weight = tx.weight();
+    let mut members = vec![
+        ("txid", text(shown(&tx.txid()))),
+        ("hash", text(shown(&tx.wtxid()))),
+        ("version", Json::number(tx.version)),
+        ("size", Json::number(tx.encode().len())),
+        ("vsize", Json::number(weight.div_ceil(4))),
+        ("weight", Json::number(weight)),
+        ("locktime", Json::number(tx.lock_time)),
+        ("vin", Json::List(tx.inputs.iter().enumerate().map(input).collect())),
+        ("vout", Json::List(tx.outputs.iter().enumerate().map(output).collect())),
+    ];
+    if let Some(spent) = spent {
+        // They were checked when the block came.
+        let into: i64 = spent.iter().map(|coin| coin.output.value).sum();
+        members.push(("fee", Json::amount(into - tx.outputs.iter().map(|output| output.value).sum::<i64>())));
+    }
+    members
+}
+
+/// How many blocks there are from this one to the last, or -1 if it isn't in the best chain.
+pub fn confirmations<D: Disk>(chain: &Chain<D>, at: usize) -> i64 {
+    if chain.is_in_best(at) { chain.best().len() as i64 - chain.entry(at).height as i64 } else { -1 }
+}
+
+pub fn header_hex<D: Disk>(chain: &Chain<D>, at: usize) -> Json {
+    let mut out = Writer::new();
+    chain.entry(at).header.write(&mut out);
+    text(hex(&out.finish()))
+}
+
+/// `count` is that of its transactions.
+pub fn header_json<D: Disk>(chain: &Chain<D>, at: usize, count: usize) -> Vec<(&'static str, Json)> {
+    let entry = chain.entry(at);
+    let header = &entry.header;
+    let mut members = vec![
+        ("hash", text(shown(&entry.hash))),
+        ("confirmations", Json::number(confirmations(chain, at))),
+        ("height", Json::number(entry.height)),
+        ("version", Json::number(header.version)),
+        ("versionHex", text(format!("{:08x}", header.version as u32))),
+        ("merkleroot", text(shown(&header.merkle_root))),
+        ("time", Json::number(header.time)),
+        ("mediantime", Json::number(chain.median_time(at))),
+        ("nonce", Json::number(header.nonce)),
+        ("bits", text(format!("{:08x}", header.bits))),
+        ("target", target(header.bits)),
+        ("difficulty", double(difficulty(header.bits))),
+        ("chainwork", text(hex(&entry.work))),
+        ("nTx", Json::number(count)),
+    ];
+    if entry.height > 0 {
+        members.push(("previousblockhash", text(shown(&header.previous))));
+    }
+    if let Some(next) = chain.best().get(entry.height as usize + 1).filter(|_| chain.is_in_best(at)) {
+        members.push(("nextblockhash", text(shown(&chain.entry(*next).hash))));
+    }
+    members
+}

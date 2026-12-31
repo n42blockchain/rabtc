@@ -1,0 +1,15 @@
+#![dialect(Rust)]
+
+//! The questions of the owner, as JSON-RPC over HTTP, with the names, fields and errors of Core. Only who knows the
+//! password gets answers.
+
+mod answer;
+pub mod http;
+mod methods;
+mod shape;
+
+pub use answer::{answer, Fault, Reply};
+pub use methods::{call, Trouble};
+
+#[cfg(test)]
+mod tests;
