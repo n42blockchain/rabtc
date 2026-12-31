@@ -6,8 +6,9 @@
 //! It only calls the addresses that it is told, and takes callers from this computer only. Who may read `.cookie` in
 //! the folder may ask it questions.
 
-use chain::{Chain, Network, MAIN, REGTEST, SIGNET, TESTNET4};
+use base::tx::Tx;
 use base::{hex, unhex, Hash};
+use chain::{Chain, Network, MAIN, REGTEST, SIGNET, TESTNET4};
 use peer::net::{self, Event};
 use peer::Peers;
 use rpc::{answer, call, http, Trouble};
@@ -15,10 +16,13 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::mpsc::{channel, Sender};
+use std::time::{Duration, Instant};
 use store::disk::{DiskError, Folder};
 
 /// A snapshot of the coins follows so many bytes of the log.
 const SNAPSHOT_EVERY: u64 = 256 << 20;
+/// How long the peers wait at a time while the pool is filled again.
+const STEP: Duration = Duration::from_millis(50);
 /// Core's least size for the blocks, in MiB.
 const LEAST_PRUNE: u32 = 550;
 
@@ -134,6 +138,33 @@ fn serve(listener: TcpListener, secret: &str, events: Sender<Event<Folder>>) {
     })
 }
 
+/// Fills the pool with what the last run left, in steps, so that others come in between.
+fn bring_back(mut left: std::vec::IntoIter<(i64, Tx)>, events: Sender<Event<Folder>>) {
+    let again = events.clone();
+    let task = move |peers: &mut Peers<Folder>| {
+        let start = Instant::now();
+        while start.elapsed() < STEP {
+            let Some((time, tx)) = left.next() else {
+                peers.pool.is_loaded = true;
+                return Ok(());
+            };
+            peers.pool.bring_back(&peers.chain, &tx, time, net::now() / 1000)?;
+        }
+        bring_back(left, again);
+        Ok(())
+    };
+    let _ = events.send(Event::Task(Box::new(task)));
+}
+
+/// A new file takes the place of the old one when it is whole.
+fn replace(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let new = format!("{path}.new");
+    let mut file = std::fs::File::create(&new)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    std::fs::rename(&new, path)
+}
+
 fn create(path: &str) -> Result<(), String> {
     match Folder::create(path) {
         Ok(()) | Err(DiskError::Exists) => Ok(()),
@@ -161,16 +192,34 @@ fn run() -> Result<(), String> {
     if settings.has_index {
         chain.index_txs(open(&format!("{}/txindex", settings.folder))?).map_err(|error| format!("{error:?}"))?;
     }
-    let peers = Peers::new(chain, random().map_err(|error| error.to_string())?);
+    let mut peers = Peers::new(chain, random().map_err(|error| error.to_string())?);
     let (listener, rpc_listener) = (listen(settings.port)?, listen(settings.rpc_port)?);
     let cookie = format!("{}/.cookie", settings.folder);
     let secret = write_cookie(&cookie).map_err(|error| format!("{cookie}: {error}"))?;
     let (events, inbox) = channel();
     let its_events = events.clone();
     std::thread::spawn(move || serve(rpc_listener, &secret, its_events));
+    let kept = format!("{}/pool", settings.folder);
+    let hash_of = |chain: &Chain<Folder>| chain.entry(chain.tip()).hash;
+    let bytes = std::fs::read(&kept).map_err(|error| error.to_string());
+    match bytes.and_then(|bytes| Ok(peers.pool.recall(&bytes, &hash_of(&peers.chain), net::now() / 1000)?)) {
+        Ok(txs) => {
+            peers.pool.is_loaded = false;
+            bring_back(txs.into_iter(), events.clone());
+        }
+        Err(error) => println!("the pool begins empty: {kept}: {error}"),
+    }
     let result = net::run(peers, Some(listener), &settings.targets, (events, inbox));
     let _ = std::fs::remove_file(&cookie);
-    result.map_err(|error| format!("the disk failed: {error:?}"))
+    let mut peers = result.map_err(|error| format!("the disk failed: {error:?}"))?;
+    // If not all came back yet, the old file knows more.
+    if peers.pool.is_loaded {
+        let bytes = peers.pool.keep(&hash_of(&peers.chain), net::now() / 1000);
+        if let Err(error) = replace(&kept, &bytes) {
+            println!("the pool is lost: {kept}: {error}");
+        }
+    }
+    Ok(())
 }
 
 fn main() {

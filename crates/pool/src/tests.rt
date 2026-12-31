@@ -1,5 +1,6 @@
 //! The records of what Core's nodes were given and said are in testdata/, whose README says how they were made.
 
+use crate::fees::Fees;
 use crate::cluster::{arrange, is_better, Member, MAX_CLUSTER};
 use crate::policy::*;
 use crate::*;
@@ -68,7 +69,12 @@ fn replay(name: &str) {
                 let (target, is_careful) = (words[1].parse().unwrap(), words[2] == "conservative");
                 let ours = match words[5] {
                     "block_policy" => Some(pool.estimate_from_past(target, is_careful)).filter(|past| past.0 != 0),
-                    "mempool_policy" => pool.estimate_from_pool(&chain, is_careful, now),
+                    "mempool_policy" => {
+                        pool.is_loaded = false;
+                        assert_eq!(pool.estimate_from_pool(&chain, is_careful, now), None);
+                        pool.is_loaded = true;
+                        pool.estimate_from_pool(&chain, is_careful, now)
+                    }
                     _ => pool.estimate(&chain, target, is_careful, now),
                 };
                 // The RPC never says less than what the pool takes.
@@ -1044,4 +1050,113 @@ fn a_package_may_be_too_much_for_a_full_pool() {
     let child = spend(&[out(&poor, 0)], &[REWARD - 1000]);
     assert_eq!(told(&bench.package(&[&poor, &child])), ("transaction failed", vec!["mempool full"; 2]));
     assert!(bench.pool.len() == 3 && good.iter().all(|tx| bench.has(tx)));
+}
+
+#[test]
+fn a_pool_comes_back_after_a_start() {
+    let mut bench = Bench::new(110);
+    let parent = spend(&[bench.coin(1)], &[REWARD - 1000]);
+    assert_eq!(bench.admit(&parent), "ok");
+    // The child pays more, and came later.
+    bench.now += 50;
+    let child = spend(&[out(&parent, 0)], &[REWARD - 9000]);
+    let other = spend(&[bench.coin(2)], &[REWARD - 500]);
+    for tx in [&child, &other] {
+        assert_eq!(bench.admit(tx), "ok");
+    }
+    let (tip, now) = (bench.chain.entry(bench.chain.tip()).hash, bench.now + 100);
+    let ids: Vec<Hash> = bench.pool.ids().copied().collect();
+    bench.pool.fees.best = 110;
+    let kept = bench.pool.keep(&tip, now);
+    let start = |now: i64| {
+        let mut pool = Pool::new();
+        for (time, tx) in pool.recall(&kept, &tip, now).unwrap() {
+            pool.bring_back(&bench.chain, &tx, time, now).unwrap();
+        }
+        pool
+    };
+    let mut pool = start(now);
+    assert_eq!(pool.ids().copied().collect::<Vec<Hash>>(), ids);
+    let times = [&parent, &child, &other].map(|tx| pool.get(&tx.txid()).unwrap().time);
+    assert_eq!(times, [bench.now - 50, bench.now, bench.now]);
+    assert_eq!(pool.keep(&tip, now), kept);
+    // The first is two weeks old, and its child can't come without it.
+    assert_eq!(start(bench.now - 50 + 336 * 3600).ids().copied().collect::<Vec<Hash>>(), [other.txid()]);
+    // It also leaves later, when it is two weeks old.
+    let later = spend(&[bench.coin(3)], &[REWARD - 1000]);
+    pool.admit(&bench.chain, &later, bench.now - 49 + 336 * 3600).unwrap();
+    assert!(pool.len() == 2 && pool.get(&parent.txid()).is_none());
+    // A clock that was set back makes no times to come.
+    assert!([&parent, &child, &other].iter().all(|tx| start(bench.now - 500).get(&tx.txid()).unwrap().time == bench.now - 500));
+    // The averages for the fees are good for 60 hours.
+    let best = |hours: i64| start(now + hours * 3600 + (hours > 60) as i64).fees.best;
+    assert_eq!((best(60), best(61)), (110, 0));
+    // Any damage is noticed, and leaves the pool as it was.
+    let mut pool = Pool::new();
+    for at in (0..kept.len()).step_by(101).chain(kept.len() - 40..kept.len()) {
+        let mut damaged = kept.clone();
+        damaged[at] ^= 1;
+        assert_eq!(pool.recall(&damaged, &tip, now).err(), Some("it is damaged"));
+        assert!(pool.recall(&kept[..at], &tip, now).is_err());
+    }
+    // So is another version, though its sum is right.
+    let mut other = kept[..kept.len() - 32].to_vec();
+    other[0] += 1;
+    let sum = sha256(&other);
+    other.extend(sum);
+    assert_eq!(pool.recall(&other, &tip, now).err(), Some("another version wrote it"));
+}
+
+#[test]
+fn estimates_come_back_after_a_start() {
+    let mut fees = Fees::new();
+    for height in 1..=60u32 {
+        let id = |height: u32| [height as u8; 32];
+        fees.new_block(height, &[(id(height - 1), height - 1, 5000.0, 400)], 400);
+        fees.came(id(height), height, 5000.0);
+    }
+    let tip = [7; 32];
+    let mut out = prim::Writer::new();
+    fees.write(&mut out, &tip);
+    let bytes = out.finish();
+    let read = |tip: &Hash, is_too_old: bool| {
+        let mut input = prim::Reader::new(&bytes);
+        let fees = Fees::read(&mut input, tip, is_too_old).unwrap();
+        assert_eq!(input.remaining(), 0);
+        fees
+    };
+    let mut again = read(&tip, false);
+    let expected = fees.estimate(10, false);
+    assert!(expected.0 > 0 && expected.1 == 10);
+    assert_eq!(again.estimate(10, false), expected);
+    assert_eq!(again.blocks, fees.blocks);
+    // The averages stay when the tip is another, but the last blocks go. After 60 hours only they stay.
+    let other = read(&[8; 32], false);
+    assert!(other.blocks.is_empty() && other.estimate(10, false) == expected);
+    let old = read(&tip, true);
+    assert!(old.blocks == fees.blocks && old.estimate(10, false).0 == 0);
+    // One that waits counts as failed, as if it had left.
+    let written = |fees: &mut Fees| {
+        let mut out = prim::Writer::new();
+        fees.write(&mut out, &tip);
+        out.finish()
+    };
+    let mut both = [read(&tip, false), read(&tip, false)];
+    for fees in &mut both {
+        fees.came([200; 32], 60, 5000.0);
+        fees.new_block(61, &[], 0);
+        fees.new_block(62, &[], 0);
+    }
+    both[0].left(&[200; 32], false);
+    let [one, other] = &mut both;
+    assert_eq!(written(one), written(other));
+    // A run that learned little keeps what it was told.
+    let bytes = written(&mut again);
+    assert_eq!(Fees::read(&mut prim::Reader::new(&bytes), &tip, false).unwrap().spans(), (0, 58));
+    // What was learned before counts until this run knows more, or for 6 weeks.
+    again.first = 60;
+    again.best = 60 + 6048;
+    assert_eq!(again.spans(), (6048, 58));
+    again.best += 1;
+    assert_eq!(again.spans(), (6049, 0));
 }

@@ -6,6 +6,7 @@
 
 mod cluster;
 mod fees;
+mod keep;
 pub mod policy;
 mod pool;
 mod template;

@@ -1,0 +1,74 @@
+//! What the pool leaves in a file while the node is off, with a sum at the end.
+
+use crate::fees::Fees;
+use crate::pool::{Pool, Refusal, Why, EXPIRY};
+use base::tx::Tx;
+use base::Hash;
+use chain::Chain;
+use crypto::sha256;
+use prim::{DecodeError, Reader, Writer};
+use store::disk::Disk;
+use store::log::LogError;
+
+/// It changes whenever anything below does.
+const FORMAT: u32 = 1;
+/// How old the averages for the fees may be, in seconds, as in Core.
+const MAX_AGE: i64 = 60 * 60 * 60;
+
+impl Pool {
+    /// The bytes for the file. This is the end of the pool, as those that wait count as failed for the fees.
+    pub fn keep(&mut self, tip: &Hash, now: i64) -> Vec<u8> {
+        let mut out = Writer::new();
+        out.u32(FORMAT);
+        out.u64(now as u64);
+        self.fees.write(&mut out, tip);
+        // Parents come first.
+        for entry in self.ids().filter_map(|id| self.get(id)) {
+            out.u64(entry.time as u64);
+            out.fixed(&entry.tx.encode());
+        }
+        let mut bytes = out.finish();
+        let sum = sha256(&bytes);
+        bytes.extend(sum);
+        bytes
+    }
+
+    /// Takes over what is known of the fees, and gives the transactions with the times at which they came. Nobody has
+    /// checked these again.
+    pub fn recall(&mut self, kept: &[u8], tip: &Hash, now: i64) -> Result<Vec<(i64, Tx)>, &'static str> {
+        let (bytes, sum) = kept.split_at_checked(kept.len().saturating_sub(32)).ok_or("it is too short")?;
+        if sha256(bytes).as_slice() != sum {
+            return Err("it is damaged");
+        }
+        let mut input = Reader::new(bytes);
+        if input.u32() != Ok(FORMAT) {
+            return Err("another version wrote it");
+        }
+        let (fees, txs) = read(&mut input, tip, now).map_err(|_| "it can't be read")?;
+        self.fees = fees;
+        Ok(txs)
+    }
+
+    /// Takes back a transaction that came at this time, if it still may come in.
+    pub fn bring_back<D: Disk>(&mut self, chain: &Chain<D>, tx: &Tx, time: i64, now: i64) -> Result<(), LogError> {
+        if time <= now - EXPIRY {
+            return Ok(());
+        }
+        match self.admit(chain, tx, now) {
+            Err(Refusal { why: Why::Disk(error), .. }) => return Err(error),
+            Err(_) => {}
+            Ok(_) => self.came_at(&tx.txid(), time.min(now)),
+        }
+        Ok(())
+    }
+}
+
+fn read(input: &mut Reader, tip: &Hash, now: i64) -> Result<(Fees, Vec<(i64, Tx)>), DecodeError> {
+    let time = input.u64()? as i64;
+    let fees = Fees::read(input, tip, now.saturating_sub(time) > MAX_AGE)?;
+    let mut txs = Vec::new();
+    while input.remaining() > 0 {
+        txs.push((input.u64()? as i64, Tx::read(input)?));
+    }
+    Ok((fees, txs))
+}

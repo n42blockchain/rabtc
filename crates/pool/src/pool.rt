@@ -15,7 +15,7 @@ use store::log::LogError;
 /// In satoshis for 1,000 bytes: what a transaction pays at least, and what one that replaces others adds.
 pub const MIN_RATE: i64 = 100;
 /// Transactions leave after two weeks, in seconds.
-const EXPIRY: i64 = 336 * 60 * 60;
+pub(crate) const EXPIRY: i64 = 336 * 60 * 60;
 /// How much memory the pool may take.
 pub const LIMIT: usize = 300_000_000;
 /// The least rate falls to half in so many seconds.
@@ -228,6 +228,8 @@ pub struct Pool {
     least_time: i64,
     had_block: bool,
     pub(crate) fees: Fees,
+    /// Whether all that the last run left is here again.
+    pub is_loaded: bool,
 }
 
 /// About what the transaction takes in memory, with all that the pool keeps of it.
@@ -253,6 +255,7 @@ impl Pool {
             least_time: 0,
             had_block: true,
             fees: Fees::new(),
+            is_loaded: true,
         }
     }
 
@@ -703,6 +706,13 @@ impl Pool {
             }
         }
         Ok(Answer { reason, verdicts })
+    }
+
+    pub(crate) fn came_at(&mut self, txid: &Hash, time: i64) {
+        if let Some(entry) = self.entries.get_mut(txid) {
+            entry.time = time;
+            self.oldest = self.oldest.min(time);
+        }
     }
 
     /// Changes the pool as planned, and says what became of each transaction.

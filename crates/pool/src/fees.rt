@@ -6,6 +6,7 @@ use crate::pool::Pool;
 use crate::template::choose;
 use base::Hash;
 use chain::Chain;
+use prim::{DecodeError, Reader, Writer};
 use script::MAX_BLOCK_WEIGHT;
 use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
@@ -18,6 +19,8 @@ const DOUBLE: f64 = 0.95;
 /// The blocks that the guess from the pool looks at, and how much of them has to have come through the pool.
 const WINDOW: usize = 6;
 const LEAST_SEEN: f64 = 0.75;
+/// What a former run learned counts for so many blocks after it.
+const MEMORY: u32 = 6 * 1008;
 
 /// Averages for all rates, by bucket, in which old blocks count ever less.
 #[derive(Debug)]
@@ -72,8 +75,12 @@ impl Stats {
         for (long, count) in self.waiting_long.iter_mut().zip(&mut self.waiting[slot]) {
             *long += std::mem::take(count);
         }
-        let averages = self.in_time.iter_mut().chain(&mut self.failed).chain([&mut self.mined, &mut self.rates]);
-        averages.flatten().for_each(|average| *average *= self.decay);
+        let decay = self.decay;
+        self.averages().for_each(|average| *average *= decay);
+    }
+
+    fn averages(&mut self) -> impl Iterator<Item = &mut f64> {
+        self.in_time.iter_mut().chain(&mut self.failed).chain([&mut self.mined, &mut self.rates]).flatten()
     }
 
     fn mined(&mut self, blocks: usize, bucket: usize, rate: f64) {
@@ -134,10 +141,12 @@ pub(crate) struct Fees {
     long: Stats,
     /// When a transaction came, and its bucket.
     waiting: HashMap<Hash, (u32, usize)>,
-    best: u32,
-    first: u32,
+    pub(crate) best: u32,
+    pub(crate) first: u32,
+    /// The first and the last block that a former run learned from.
+    past: (u32, u32),
     /// The height and the weight of the last blocks, and how much of it came from the pool.
-    blocks: VecDeque<(u32, usize, usize)>,
+    pub(crate) blocks: VecDeque<(u32, usize, usize)>,
 }
 
 impl Fees {
@@ -157,8 +166,56 @@ impl Fees {
             waiting: HashMap::new(),
             best: 0,
             first: 0,
+            past: (0, 0),
             blocks: VecDeque::new(),
         }
+    }
+
+    /// Those that wait count as failed from now on. The last blocks only mean something at the same tip.
+    pub fn write(&mut self, out: &mut Writer, tip: &Hash) {
+        let waiting: Vec<Hash> = self.waiting.keys().copied().collect();
+        waiting.iter().for_each(|id| {
+            self.left(id, false);
+        });
+        let (now, before) = self.spans();
+        let past = if now > before / 2 { (self.first, self.best) } else { self.past };
+        [self.best, past.0, past.1].into_iter().for_each(|height| out.u32(height));
+        self.all().into_iter().flat_map(Stats::averages).for_each(|average| out.u64(average.to_bits()));
+        out.fixed(tip);
+        out.u8(self.blocks.len() as u8);
+        for (height, weight, seen) in &self.blocks {
+            out.u32(*height);
+            out.u64(*weight as u64);
+            out.u64(*seen as u64);
+        }
+    }
+
+    pub fn read(input: &mut Reader, tip: &Hash, is_too_old: bool) -> Result<Fees, DecodeError> {
+        let mut fees = Fees::new();
+        fees.best = input.u32()?;
+        fees.past = (input.u32()?, input.u32()?);
+        for average in fees.all().into_iter().flat_map(Stats::averages) {
+            *average = f64::from_bits(input.u64()?);
+        }
+        if is_too_old {
+            fees = Fees::new();
+        }
+        let is_same = input.array()? == *tip;
+        for _ in 0..input.u8()? {
+            let block = (input.u32()?, input.u64()? as usize, input.u64()? as usize);
+            if is_same {
+                fees.blocks.push_back(block);
+            }
+        }
+        Ok(fees)
+    }
+
+    /// Over how many blocks this run has learned, and a former one, if that isn't too long ago.
+    pub(crate) fn spans(&self) -> (u32, u32) {
+        let now = if self.first == 0 { 0 } else { self.best - self.first };
+        let (first, last) = self.past;
+        let is_known = first != 0 && self.best.saturating_sub(last) <= MEMORY;
+        (now, if is_known { last.saturating_sub(first) } else { 0 })
     }
 
     fn all(&mut self) -> [&mut Stats; 3] {
@@ -221,11 +278,12 @@ impl Fees {
     }
 
     /// A rate and the target that it is for, which may be nearer than the one asked for. Both are 0 without one.
-    fn estimate(&self, target: usize, is_careful: bool) -> (i64, usize) {
+    pub(crate) fn estimate(&self, target: usize, is_careful: bool) -> (i64, usize) {
         if target == 0 || target > self.long.longest() {
             return (0, target);
         }
-        let span = if self.first == 0 { 0 } else { (self.best - self.first) as usize };
+        let (now, before) = self.spans();
+        let span = now.max(before) as usize;
         let target = target.max(2).min(self.long.longest()).min(span / 2);
         if target <= 1 {
             return (0, target);
@@ -264,7 +322,7 @@ impl Pool {
     pub fn estimate_from_pool<D: Disk>(&mut self, chain: &Chain<D>, is_careful: bool, now: i64) -> Option<(i64, usize)> {
         let blocks = &self.fees.blocks;
         let (all, seen) = blocks.iter().fold((0, 0), |sum, block| (sum.0 + block.1, sum.1 + block.2));
-        if blocks.len() < WINDOW || (all >= MAX_BLOCK_WEIGHT && (seen as f64 / all as f64) < LEAST_SEEN) {
+        if !self.is_loaded || blocks.len() < WINDOW || (all >= MAX_BLOCK_WEIGHT && (seen as f64 / all as f64) < LEAST_SEEN) {
             return None;
         }
         let mut chunks: Vec<Rate> = choose(self, chain).chunks;

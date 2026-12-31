@@ -46,7 +46,7 @@ pub fn now() -> i64 {
 
 /// Serves callers, and keeps a connection to each of the targets. `channel` is a new one, and whoever has a copy of its
 /// first end can send tasks. It returns once it is told to stop, or if the disk fails.
-pub fn run<D: Disk + 'static>(mut peers: Peers<D>, listener: Option<TcpListener>, targets: &[SocketAddr], channel: (Sender<Event<D>>, Receiver<Event<D>>)) -> Result<(), LogError> {
+pub fn run<D: Disk + 'static>(mut peers: Peers<D>, listener: Option<TcpListener>, targets: &[SocketAddr], channel: (Sender<Event<D>>, Receiver<Event<D>>)) -> Result<Peers<D>, LogError> {
     let (events, inbox) = channel;
     if let Some(listener) = listener {
         let events = events.clone();
@@ -59,7 +59,7 @@ pub fn run<D: Disk + 'static>(mut peers: Peers<D>, listener: Option<TcpListener>
     loop {
         let result = match inbox.recv_timeout(next_tick.saturating_duration_since(Instant::now())) {
             Ok(Event::Task(task)) => task(&mut peers),
-            Ok(Event::Stop) => return Ok(()),
+            Ok(Event::Stop) => return Ok(peers),
             Ok(Event::Caller(stream)) => {
                 if peers.count(true) < MAX_INBOUND {
                     last_id += 1;
