@@ -120,7 +120,7 @@ fn answers_as_core_gives_them() {
 
 #[test]
 fn packages_as_core_takes_them() {
-    assert_eq!(compare_answers("rpc-package.txt"), 102);
+    assert_eq!(compare_answers("rpc-package.txt"), 103);
 }
 
 /// Leaves out what depends on the program and not on the state.
