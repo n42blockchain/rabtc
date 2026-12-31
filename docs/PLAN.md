@@ -47,10 +47,10 @@ Not used: its JSON, which refuses negative numbers and brings the BLS crate alon
 
 | | Ours | Core 32.2 |
 |---|---|---|
-| Time | 248 s | 94 s |
-| Processor | 854 s | 529 s |
-| Memory at the most | 550 MiB | 442 MiB |
-| Disk after the stop | 3,121 MiB | 2,668 MiB |
+| Time | 150 s | 93 s |
+| Processor | 808 s | 526 s |
+| Memory at the most | 561 MiB | 442 MiB |
+| Disk after the stop | 3,121 MiB | 2,618 MiB |
 | Open files at the most | 16 | 19 |
 
 - The coins have Core's hash at the heights 110, 600, 1200 and 1700, also with `-prune=550` and `-txindex=1`, after 20 kills with `kill -9` on the way, and after a change to another branch, 300 blocks off and 302 on. All 2.7 million coins of a snapshot are byte for byte those of Core's `dumptxoutset`. 3,000 random transactions are the same from both.
@@ -62,7 +62,7 @@ Not used: its JSON, which refuses negative numbers and brings the BLS crate alon
 - Only a part is proved, which [PROOFS.md](PROOFS.md) names. In all else, an index or an overflow is checked while running, and an error there ends the process. So no input from outside may reach one.
 - Testnet4 and signet need the owner's word before the first connection, as mainnet does. Until then their rules are tested with recorded headers.
 - Without `-prune` the log keeps every block. With it, blocks go by themselves; Core can also be told when, with `pruneblockchain`. The size counts blocks and spent coins, and up to 5% more is taken by what frames them.
-- While a snapshot is written, the node does nothing else, for some 3 s at the most. That comes after each 256 MiB of blocks. Nor does it answer while a reorg goes on: 50 s for the 300 blocks above.
+- While a snapshot is written, the node does nothing else, for some 3 s at the most. That comes after each 256 MiB of blocks. Nor does it answer while a reorg goes on: 36 s for the 300 blocks above.
 - What Core's node does and ours doesn't: finding peers by itself (it calls only those of `-connect`), the encrypted transport of BIP 324, compact blocks, `getblocks`, choosing whom to drop when all places for callers are taken, and remembering the addresses of peers that misbehaved. Core speaks to ours without all of these.
 - What Core's pool does and ours doesn't: changed priorities. Core also has one limit for news to peers that called and a higher one for the others, where ours has one for all.
 - After a kill, the index of transactions may have lost what is only in blocks that left the best chain since the last snapshot: such a transaction isn't found, or an earlier of its blocks is named, where Core names the last one. What is in the best chain is always found.
@@ -70,6 +70,7 @@ Not used: its JSON, which refuses negative numbers and brings the BLS crate alon
 - Of a reorg that takes back more than 20 million of weight, only the first blocks up to there come back to the pool. Core counts 20 million bytes of its memory instead, so more come back there: 8,444 transactions against 7,516 in the reorg above. What spends from the others goes too, but counts before in the clusters, so a few more may go than have to.
 - A transaction may have to wait 0 seconds after a parent in the pool (BIP 68). Core keeps the median time from when it came, so when a reorg lets that time fall, it drops the transaction, though it would take it again at once. Ours reckons anew and keeps it. Shown on regtest beside Core 32.2.
 - The pool and the past of the fees are written to the file `pool` when the node is stopped by `stop`, in our own form. After a kill, the file of the last stop is read. Core also writes the fees each hour. As in Core, each transaction comes back alone, so a parent that pays too little by itself is lost with its child. With a full pool of 205,000 small transactions without signatures, a start stands still for 0.15 s on this computer, and all are back after 2 s, during which others are served. The file (31 MB) is read whole and its transactions are held beside the pool while it fills: 402 MB at the most for that pool, which counts as 299 MB.
+- Far below the best header, blocks aren't read for an empty pool, and count with a weight of 0 for the fees. If something comes into the pool while the node is still more than 6 blocks behind, `estimatesmartfee` may give a guess from the pool where Core has none, until 6 more blocks were read.
 - Of chunks that pay the same rate, Core puts the one first that has less of that rate before it in its cluster, then goes by the ids. Ours goes by the age of the cluster. So `getrawmempool` may name such transactions in another order, and a template may choose others among them.
 - What Core's RPC does and ours doesn't:
   - **Methods:** ours has 32, those that a miner, a wallet or a watcher of the chain needs most. The list is at the top of `crates/rpc/src/methods.rt`.
