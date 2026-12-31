@@ -226,7 +226,10 @@ impl Network {
     }
 
     /// What a block at this height may make, in satoshis.
-    pub fn subsidy(&self, height: u32) -> i64 {
+    pub fn subsidy(&self, height: u32) -> i64
+        ensures value { result ≡ specs.subsidy height self.now.halving }
+        ensures bound { result ≤ℤ pos (50 * 100000000) }
+    {
         (50i64 * 100_000_000).checked_shr(height / self.halving).unwrap_or(0)
     }
 

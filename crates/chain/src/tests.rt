@@ -212,10 +212,6 @@ fn first_blocks_and_subsidies() {
         assert_eq!(shown(&genesis.header.hash()), hash);
         assert_eq!(check_block(&genesis, &network), Ok(()));
     }
-    let values = [(0, 50 * COIN), (209_999, 50 * COIN), (210_000, 25 * COIN), (6_929_999, 1), (6_930_000, 0), (u32::MAX, 0)];
-    for (height, value) in values {
-        assert_eq!(MAIN.subsidy(height), value);
-    }
     // From Core's validation_tests.
     let total: i64 = (0..14_000_000).step_by(1000).map(|height| MAIN.subsidy(height) * 1000).sum();
     assert_eq!(total, 2_099_999_997_690_000);

@@ -7,6 +7,11 @@ memory were enough. `./build.sh build` and `test` check no proof, so nothing her
 **Proved**, tests included: no undefined behaviour. Whatever bytes come in, the code reads and writes only its own memory, with
 no use after free and no data race. That is what Rattle's Rust dialect proves without contracts. There are no axioms.
 
+**Proved** by contracts, whose words are in the `specs/` of each crate and follow Core's rule:
+
+- `Network::subsidy`: what a block may make is that of Core's `GetBlockSubsidy` for each height and each interval, and never more
+  than 50 coins. An interval of 0 would panic, and no network has one.
+
 **Not proved**: that anything is correct, but for the contracts below, and that the code doesn't panic, end or run for ever. The
 tests and the runs beside Core speak for that.
 

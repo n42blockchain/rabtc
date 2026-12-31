@@ -1,0 +1,6 @@
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use ℤ, cond, ltb, pos, ◌/◌, ◌*◌, ◌^◌
+
+-- `GetBlockSubsidy` of Core: 50 coins, halved after each interval, and nothing from the 64th halving on.
+abbrev pub subsidy : ℕ → ℕ → ℤ
+subsidy height interval = cond (ltb (height / interval) 64) (pos (50 * 100000000 / 2 ^ (height / interval))) (pos 0)
