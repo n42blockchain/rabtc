@@ -1530,6 +1530,60 @@ fn orphans_have_limits() {
     assert_eq!(count(&node, 3), 0);
     give(&mut node, 4, &orphan(200), now);
     assert_eq!(count(&node, 4), 1);
+    // Of large ones only a few stay. Each of these costs 231, and the 31 others 1.
+    node.gone(3, now);
+    meet(&mut node, 3, false, true, now);
+    node.gone(2, now);
+    let large = |mark: u32| {
+        let mut tx = orphan(mark);
+        let input = tx.inputs[0].clone();
+        tx.inputs.extend((1..2300u32).map(|index| TxIn { from: OutPoint { txid: base::sha256d(&index.to_le_bytes()), index: mark }, ..input.clone() }));
+        tx
+    };
+    for mark in 300..315 {
+        give(&mut node, 3, &large(mark), now);
+    }
+    assert_eq!([1, 2, 3, 4].map(|id| count(&node, id)), [30, 0, 12, 1]);
+}
+
+#[test]
+fn orphans_are_tried_when_nothing_is_missing() {
+    let (mut node, all, now) = ripe(1);
+    meet(&mut node, 1, false, true, now);
+    meet(&mut node, 2, false, true, now);
+    let parents: Vec<Tx> = (0..3).map(|at| spend(&all[at].txs[0], 1000, 0)).collect();
+    let mut child = spend(&parents[0], 5000, 0);
+    child.inputs.extend(parents[1..].iter().map(|tx| spend(tx, 1000, 0).inputs.remove(0)));
+    give(&mut node, 1, &child, now);
+    tell(&mut node, 2, (MSG_WTX, child.wtxid()), now);
+    assert_eq!(node.relay.hints.count(2), 3);
+    // Not after each parent, but after the last.
+    for parent in &parents {
+        assert!(node.relay.retry.is_empty());
+        node.submit_tx(parent, now).unwrap();
+    }
+    assert_eq!(node.relay.retry.iter().collect::<Vec<&Hash>>(), [&child.wtxid()]);
+    // Another takes the place of the first parent before the child has its turn. So that one is missing again.
+    let rival = spend(&all[0].txs[0], 9000, 1);
+    node.submit_tx(&rival, now).unwrap();
+    assert_eq!(node.relay.hints.count(1), 0);
+    node.tick(now).unwrap();
+    assert!(!has(&node, &child) && node.relay.orphans.len() == 1 && node.relay.retry.is_empty());
+    let question = (MSG_TX | WITNESS, parents[0].txid());
+    assert_eq!(heard_items(&mut node, "getdata", now + DELAY), [(1, question)]);
+    // The other peer may be asked too, though it was before.
+    tell(&mut node, 2, (MSG_WTX, child.wtxid()), now);
+    assert_eq!(node.relay.hints.count(2), 1);
+    // A block without any of it changes nothing, and nobody is asked again. They have their turn one by one.
+    node.relay.hints.forget(&parents[0].txid());
+    give(&mut node, 2, &spend(&spend(&all[3].txs[0], 1000, 0), 1000, 0), now);
+    let block = blocks(&node.chain.entry(node.chain.tip()).header.clone(), height(&node) as u32, 1, 9).remove(0);
+    node.submit_block(block, now + 1000).unwrap();
+    // The first had its turn with the block.
+    assert_eq!(node.relay.retry.len(), 1);
+    node.tick(now + 1000).unwrap();
+    tell(&mut node, 1, (MSG_WTX, child.wtxid()), now + 1000);
+    assert_eq!((node.relay.orphans.len(), node.relay.hints.count(1), node.relay.hints.count(2)), (2, 0, 1));
 }
 
 #[test]
@@ -1542,8 +1596,12 @@ fn each_peer_is_asked_once_for_the_parents_of_an_orphan() {
     let mut orphan = spend(&all[0].txs[0], 1000, 0);
     let input = orphan.inputs[0].clone();
     let parent = spend(&all[1].txs[0], 1000, 0);
-    orphan.inputs.push(TxIn { from: OutPoint { txid: parent.txid(), index: 0 }, ..input.clone() });
-    orphan.inputs.extend((1..2300u32).map(|mark| {
+    // Without a witness, it is refused by the id that others know it by.
+    let mut refused = spend(&all[2].txs[0], 1000, 0);
+    refused.outputs[0].script = ANY.to_vec();
+    refused.inputs[0].witness.clear();
+    orphan.inputs.extend([&parent, &refused].map(|tx| TxIn { from: OutPoint { txid: tx.txid(), index: 0 }, ..input.clone() }));
+    orphan.inputs.extend((2..2300u32).map(|mark| {
         let from = OutPoint { txid: base::sha256d(&mark.to_le_bytes()), index: 0 };
         TxIn { from, ..input.clone() }
     }));
@@ -1576,12 +1634,13 @@ fn each_peer_is_asked_once_for_the_parents_of_an_orphan() {
     node.relay.hints.forget(&others[0].1);
     tell(&mut node, 3, name, now);
     assert_eq!(node.relay.hints.count(3), 5000);
-    // One that left and came back is another one. It isn't asked for what has come.
+    // One that left and came back is another one. It isn't asked for what has come or was refused.
     node.gone(2, now);
     meet(&mut node, 2, false, true, now);
     give(&mut node, 4, &parent, now);
+    give(&mut node, 4, &refused, now);
     tell(&mut node, 2, name, now);
-    assert_eq!(node.relay.hints.count(2), 2299);
+    assert_eq!(node.relay.hints.count(2), 2298);
 }
 
 #[test]

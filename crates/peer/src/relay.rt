@@ -16,6 +16,8 @@ use store::disk::Disk;
 use store::log::LogError;
 
 const MAX_ORPHANS: usize = 100;
+/// What all orphans may cost together, where each costs 1 and a tenth of its inputs.
+const MAX_ORPHAN_COST: usize = 3000;
 /// How many we remember, twice: refused or mined ones, and those that a peer knows.
 const MAX_RECENT: usize = 50_000;
 const MAX_KNOWN: usize = 10_000;
@@ -74,7 +76,7 @@ pub(crate) struct Orphan {
     tx: Tx,
     /// Who gave it.
     pub(crate) from: u64,
-    /// The ids of the parents that were missing when it came, and who was asked for them.
+    /// The ids of the parents that are missing, in order, and who was asked for them.
     missing: Vec<Hash>,
     asked: BTreeSet<u64>,
 }
@@ -87,7 +89,7 @@ pub(crate) struct Relay {
     /// By their ids with witnesses.
     pub(crate) orphans: BTreeMap<Hash, Orphan>,
     /// Orphans to be tried again.
-    retry: Vec<Hash>,
+    pub(crate) retry: BTreeSet<Hash>,
     /// Ids that nobody was told of yet.
     news: Vec<Hash>,
     credit: i64,
@@ -210,14 +212,15 @@ impl<D: Disk> Peers<D> {
         Ok(())
     }
 
-    /// If there are too many, one leaves of the peer that gave the most.
+    /// If there are too many, some leave of the peer whose orphans cost the most.
     fn keep_orphan(&mut self, wtxid: Hash, orphan: Orphan) {
         let orphans = &mut self.relay.orphans;
         orphans.insert(wtxid, orphan);
-        if orphans.len() > MAX_ORPHANS {
-            let mut counts: BTreeMap<u64, usize> = BTreeMap::new();
-            orphans.values().for_each(|orphan| *counts.entry(orphan.from).or_default() += 1);
-            let most = counts.into_iter().max_by_key(|(_, count)| *count).map(|(from, _)| from);
+        let cost = |orphan: &Orphan| 1 + orphan.tx.inputs.len() / 10;
+        while orphans.len() > MAX_ORPHANS || orphans.values().map(cost).sum::<usize>() > MAX_ORPHAN_COST {
+            let mut costs: BTreeMap<u64, usize> = BTreeMap::new();
+            orphans.values().for_each(|orphan| *costs.entry(orphan.from).or_default() += cost(orphan));
+            let most = costs.into_iter().max_by_key(|(_, cost)| *cost).map(|(from, _)| from);
             let first = orphans.iter().find(|(_, orphan)| Some(orphan.from) == most).map(|(wtxid, _)| *wtxid);
             first.and_then(|wtxid| orphans.remove(&wtxid));
         }
@@ -229,17 +232,35 @@ impl<D: Disk> Peers<D> {
         relay.hints.forget(&txid);
         relay.hints.forget(&wtxid);
         relay.orphans.remove(&wtxid);
-        let children = relay.orphans.iter().filter(|(_, orphan)| orphan.tx.inputs.iter().any(|input| input.from.txid == txid));
-        relay.retry.extend(children.map(|(wtxid, _)| *wtxid));
+        for (wtxid, orphan) in &mut relay.orphans {
+            if orphan.tx.inputs.iter().any(|input| input.from.txid == txid) {
+                orphan.missing.retain(|id| *id != txid);
+                if orphan.missing.is_empty() {
+                    relay.retry.insert(*wtxid);
+                }
+            }
+        }
         relay.news.push(txid);
     }
 
-    /// Tries one orphan again, so that many of them don't keep everybody waiting.
+    /// Tries one orphan again, so that many of them don't keep everybody waiting. If parents are missing that weren't
+    /// before, whoever gave the orphan is asked for them, and others may be.
     pub(crate) fn retry_orphan(&mut self, now: i64) -> Result<(), LogError> {
-        while let Some(wtxid) = self.relay.retry.pop() {
-            if let Some(orphan) = self.relay.orphans.get(&wtxid) {
-                return self.try_tx(orphan.tx.clone(), None, now);
+        while let Some(wtxid) = self.relay.retry.pop_first() {
+            let Some(tx) = self.relay.orphans.get(&wtxid).map(|orphan| orphan.tx.clone()) else { continue };
+            let missing = self.missing_parents(&tx)?;
+            if missing.is_empty() {
+                return self.try_tx(tx, None, now);
             }
+            let Some(orphan) = self.relay.orphans.get_mut(&wtxid) else { continue };
+            let is_new = missing.iter().any(|id| orphan.missing.binary_search(id).is_err());
+            orphan.missing = missing.clone();
+            if is_new {
+                let from = orphan.from;
+                orphan.asked = [from].into();
+                self.want(from, &missing, false, now);
+            }
+            break;
         }
         Ok(())
     }
