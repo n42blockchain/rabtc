@@ -979,6 +979,14 @@ fn a_pair_replaces_what_pays_less() {
     let after_it = spend(&[out(&first, 0)], &[REWARD - 2020]);
     assert_eq!(told(&bench.package(&[&first, &after_it])).0, "package RBF failed: package feerate is less than or equal to parent feerate");
     assert_eq!(whole(&mut bench), before);
+    // Nor one that pays exactly the same rate as the pair.
+    let first = spend(&[bench.coin(1)], &[REWARD - 1010]);
+    let same = spend(&[out(&first, 0)], &[REWARD - 2020]);
+    assert_eq!(told(&bench.package(&[&first, &same])).0, "package RBF failed: package feerate is less than or equal to parent feerate");
+    assert_eq!(whole(&mut bench), before);
+    let mut other = Bench::new(110);
+    assert_eq!((other.admit(&old), other.admit(&after)), ("ok".to_string(), "ok".to_string()));
+    assert_eq!(told(&other.package(&[&first, &spend(&[out(&first, 0)], &[REWARD - 2021])])).0, "ok");
     let answer = bench.package(&[&poor, &child(2019)]);
     assert_eq!(told(&answer), ("ok", vec!["new"; 2]));
     let gone = |verdict: &Verdict| match verdict {
@@ -1004,6 +1012,9 @@ fn a_package_keeps_the_rules_of_version_three_and_of_dust() {
     let before = whole(&mut bench);
     let of_two = spend(&[out(&poor, 0)], &[REWARD - 2000]);
     assert_eq!(told(&bench.package(&[&poor, &of_two])).0, "TRUC-violation");
+    let of_two = spend(&[bench.coin(1)], &[REWARD]);
+    let of_other = of_three(&[out(&of_two, 0)], &[REWARD - 2000]);
+    assert_eq!(told(&bench.package(&[&of_two, &of_other])).0, "TRUC-violation");
     let both = of_three(&[out(&poor, 0), out(&other, 0)], &[2 * REWARD - 5000]);
     assert_eq!(told(&bench.package(&[&poor, &other, &both])).0, "TRUC-violation");
     let mut large = of_three(&[out(&poor, 0)], &[REWARD - 50_000]);
@@ -1038,6 +1049,40 @@ fn a_package_makes_no_third_generation_of_version_three() {
     let last = spend(&[out(&wrong, 0), out(&poor, 0)], &[REWARD]);
     assert_eq!(told(&bench.package(&[&wrong, &poor, &last])).1[1..], ["min relay fee not met", missing]);
     assert_eq!(bench.pool.len(), 2);
+}
+
+#[test]
+fn sizes_of_packages_have_limits() {
+    let filled = |mut tx: Tx, count: usize| {
+        tx.outputs.push(TxOut { value: 0, script: [&[0x6a], vec![0x51; count].as_slice()].concat() });
+        tx
+    };
+    // 404,000 of weight for both, and one more.
+    for (count, over) in [(3, 0), (2, 1)] {
+        let mut bench = Bench::new(110);
+        let parent = filled(spend(&[bench.coin(1)], &[REWARD / 5; 5]), 50_000);
+        let all: Vec<OutPoint> = (0..count).map(|index| out(&parent, index)).collect();
+        let child = spend(&all, &[REWARD / 5]);
+        let missing = 404_000 + over - parent.weight() - filled(child.clone(), 50_000).weight();
+        let child = filled(child, 50_000 + missing / 4);
+        assert_eq!(parent.weight() + child.weight(), 404_000 + over);
+        let expected = if over == 0 { ("ok", vec!["new"; 2]) } else { ("package-too-large", vec![]) };
+        assert_eq!(told(&bench.package(&[&parent, &child])), expected);
+    }
+    // 1,000 bytes for a child of version 3, with a parent in the pool and with one that comes along.
+    let of_three = |from: OutPoint, value: i64| Tx { version: 3, ..spend(&[from], &[value]) };
+    for (size, is_good) in [(1000, true), (1001, false)] {
+        for fee in [0, 1000] {
+            let mut bench = Bench::new(110);
+            let parent = of_three(bench.coin(1), REWARD - fee);
+            let child = of_three(out(&parent, 0), REWARD - 50_000);
+            let least = filled(child.clone(), 300).weight().div_ceil(4);
+            let child = filled(child, 300 + size - least);
+            assert_eq!(child.weight().div_ceil(4), size);
+            assert_eq!(bench.package(&[&parent, &child]).reason.is_none(), is_good, "{size} {fee}");
+            assert_eq!(bench.pool.len(), if is_good { 2 } else { (fee > 0) as usize });
+        }
+    }
 }
 
 #[test]
