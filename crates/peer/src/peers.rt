@@ -3,7 +3,7 @@
 use crate::headers::LowWork;
 use crate::relay::{Relay, Side};
 use crate::wire::{message, read_item, read_locator, write_items, write_locator, Item, Version};
-use crate::wire::{AGENT, MSG_BLOCK, MSG_TX, MSG_WTX, NODE_NETWORK, NODE_WITNESS, VERSION, WITNESS};
+use crate::wire::{AGENT, MSG_BLOCK, MSG_TX, MSG_WTX, NODE_NETWORK, NODE_NETWORK_LIMITED, NODE_WITNESS, VERSION, WITNESS};
 use base::block::{Block, Header};
 use base::codec::{read_list, read_size, write_size};
 use base::{sha256d, Hash};
@@ -20,6 +20,8 @@ const MAX_ITEMS: usize = 50_000;
 /// How many blocks we ask of one peer at a time, and how far ahead of those we have.
 const MAX_IN_FLIGHT: usize = 16;
 const WINDOW: u32 = 1024;
+/// How deep a block may be that a peer gets from us if we prune: the 288 that we promise, and two for what is on its way.
+const MAX_LIMITED: u32 = 290;
 /// A peer with more new blocks than this to hear of has to ask by itself.
 const MAX_NEWS: usize = 8;
 /// A peer that hasn't taken so many bytes of ours gets no answers for now.
@@ -283,7 +285,9 @@ impl<D: Disk> Peers<D> {
                 let items = read_list(input, read_item)?;
                 if items.len() > MAX_ITEMS {
                     self.punish(id, "getdata with too many items", now);
-                } else {
+                } else if items.iter().any(|item| self.is_too_old(item)) {
+                    self.drop(id, "asks for a block that pruning may have taken", now);
+                } else if let Some(peer) = self.peers.get_mut(&id) {
                     peer.wanted.extend(items);
                 }
             }
@@ -302,10 +306,15 @@ impl<D: Disk> Peers<D> {
         Ok(())
     }
 
+    /// What we offer.
+    pub fn services(&self) -> u64 {
+        NODE_WITNESS | if self.chain.target().is_some() { NODE_NETWORK_LIMITED } else { NODE_NETWORK }
+    }
+
     fn send_version(&mut self, id: u64, now: i64) {
         let version = Version {
             version: VERSION,
-            services: NODE_NETWORK | NODE_WITNESS,
+            services: self.services(),
             time: now / SECOND,
             nonce: self.nonce,
             agent: AGENT.to_string(),
@@ -464,6 +473,13 @@ impl<D: Disk> Peers<D> {
         self.chain.is_in_best(at) || (entry.was_in_best() && !entry.is_failed && age * SECOND < OLD)
     }
 
+    /// Whether pruning may have taken a block that this asks for. Nobody has to learn how far back our blocks go.
+    fn is_too_old(&self, (kind, hash): &Item) -> bool {
+        let is_deep = |at: usize| self.chain.entry(at).height + MAX_LIMITED < self.chain.best().len() as u32 - 1;
+        let is_block = kind & !WITNESS == MSG_BLOCK && self.chain.target().is_some();
+        is_block && self.chain.find(hash).is_some_and(|at| self.may_give(at) && is_deep(at))
+    }
+
     /// Answers what the peer wants, as long as it takes the answers.
     fn serve(&mut self, id: u64) -> Result<(), LogError> {
         let mut missing = Vec::new();
@@ -471,7 +487,7 @@ impl<D: Disk> Peers<D> {
             let Some((kind, hash)) = peer.wanted.pop_front() else { break };
             match kind & !WITNESS {
                 MSG_BLOCK => {
-                    if let Some(at) = self.chain.find(&hash).filter(|at| self.may_give(*at)) {
+                    if let Some(at) = self.chain.find(&hash).filter(|at| self.may_give(*at) && self.chain.entry(*at).has_block()) {
                         let block = self.chain.block(at)?;
                         let has_witness = kind & WITNESS != 0;
                         let bytes = if has_witness { block.encode() } else { block.encode_without_witness() };
@@ -793,7 +809,7 @@ impl<D: Disk> Peers<D> {
             if entry.is_failed {
                 break;
             }
-            if entry.has_block() {
+            if entry.has_block() || entry.is_ready() {
                 if entry.is_ready() {
                     peer.common = at;
                 }

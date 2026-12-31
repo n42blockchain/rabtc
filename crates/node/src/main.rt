@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
-//! The node: `node -datadir=FOLDER [-chain=NAME] [-port=NUMBER] [-rpcport=NUMBER] [-connect=ADDRESS:PORT]...`, with the names of Core.
+//! The node: `node -datadir=FOLDER [-chain=NAME] [-port=NUMBER] [-rpcport=NUMBER] [-prune=MIB]
+//! [-connect=ADDRESS:PORT]...`, with the names of Core.
 //!
 //! It only calls the addresses that it is told, and takes callers from this computer only. Who may read `.cookie` in
 //! the folder may ask it questions.
@@ -18,17 +19,21 @@ use store::disk::{DiskError, Folder};
 
 /// A snapshot of the coins follows so many bytes of the log.
 const SNAPSHOT_EVERY: u64 = 256 << 20;
+/// Core's least size for the blocks, in MiB.
+const LEAST_PRUNE: u32 = 550;
 
 struct Settings {
     folder: String,
     network: Network,
     port: u16,
     rpc_port: u16,
+    /// How many bytes the blocks may take.
+    prune: Option<u64>,
     targets: Vec<SocketAddr>,
 }
 
 fn settings(arguments: impl Iterator<Item = String>) -> Result<Settings, String> {
-    let (mut folder, mut network, mut port, mut rpc_port, mut targets) = (None, REGTEST, None, None, Vec::new());
+    let (mut folder, mut network, mut port, mut rpc_port, mut prune, mut targets) = (None, REGTEST, None, None, None, Vec::new());
     for argument in arguments {
         let wrong = || format!("can't use {argument}");
         let (name, value) = argument.split_once('=').ok_or_else(wrong)?;
@@ -45,6 +50,7 @@ fn settings(arguments: impl Iterator<Item = String>) -> Result<Settings, String>
             }
             "-port" => port = Some(value.parse().map_err(|_| wrong())?),
             "-rpcport" => rpc_port = Some(value.parse().map_err(|_| wrong())?),
+            "-prune" => prune = Some(value.parse::<u32>().ok().filter(|size| *size >= LEAST_PRUNE).ok_or_else(wrong)? as u64 * 1024 * 1024),
             "-connect" => targets.push(value.parse().map_err(|_| wrong())?),
             _ => return Err(wrong()),
         }
@@ -52,7 +58,7 @@ fn settings(arguments: impl Iterator<Item = String>) -> Result<Settings, String>
     let folder = folder.ok_or("-datadir is missing")?;
     // In Core it is the one below for each network.
     let rpc_port = rpc_port.unwrap_or(network.port - 1);
-    Ok(Settings { folder, network, port: port.unwrap_or(network.port), rpc_port, targets })
+    Ok(Settings { folder, network, port: port.unwrap_or(network.port), rpc_port, prune, targets })
 }
 
 fn random() -> std::io::Result<[u8; 32]> {
@@ -127,7 +133,14 @@ fn run() -> Result<(), String> {
     let settings = settings(std::env::args().skip(1))?;
     create(&settings.folder)?;
     let disks = [open(&format!("{}/chain", settings.folder))?, open(&format!("{}/coins", settings.folder))?];
-    let chain = Chain::open(disks, settings.network, SNAPSHOT_EVERY).map_err(|error| format!("{error:?}"))?;
+    // Blocks go in steps of this, which has to be well below the size that they may take.
+    let every = settings.prune.map_or(SNAPSHOT_EVERY, |target| SNAPSHOT_EVERY.min(target / 8));
+    let mut chain = Chain::open(disks, settings.network, every).map_err(|error| format!("{error:?}"))?;
+    match settings.prune {
+        Some(target) => chain.prune_to(target),
+        None if chain.first_kept() > 0 => return Err("old blocks are gone, so -prune is needed".to_string()),
+        None => {}
+    }
     let peers = Peers::new(chain, random().map_err(|error| error.to_string())?);
     let (listener, rpc_listener) = (listen(settings.port)?, listen(settings.rpc_port)?);
     let cookie = format!("{}/.cookie", settings.folder);

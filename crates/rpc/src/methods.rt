@@ -8,7 +8,7 @@ use base::json::{parse, Json};
 use base::tx::{OutPoint, Tx};
 use base::{hex, shown, unhex, Hash};
 use chain::{Chain, Coin, MAIN, MAX_SIGOPS_COST, SIGNET};
-use peer::wire::{AGENT, NODE_NETWORK, NODE_WITNESS, VERSION};
+use peer::wire::{AGENT, VERSION};
 use peer::{service_names, Peers};
 use pool::policy::{fee_at, form_of};
 use pool::{Entry, Pool, Refusal, Why, LIMIT, MAX_CLUSTER, MAX_CLUSTER_WEIGHT, MIN_RATE};
@@ -304,7 +304,7 @@ pub fn call<D: Disk>(peers: &mut Peers<D>, since: i64, now: i64, method: &str, p
         "getblockheader" => {
             let at = find(chain, &given.hash(0, "hash")?, "Block not found")?;
             if given.bool(1, true) {
-                let count = if chain.entry(at).has_block() { chain.block(at)?.txs.len() } else { 0 };
+                let count = chain.entry(at).tx_count as usize;
                 Json::object(header_json(chain, at, count))
             } else {
                 header_hex(chain, at)
@@ -370,7 +370,8 @@ fn has_valid_ops(script: &[u8]) -> bool {
 fn block<D: Disk>(chain: &Chain<D>, given: &Arguments) -> Result<Json, Trouble> {
     let (hash, verbosity) = (given.hash(0, "blockhash")?, given.verbosity(1, 1)?);
     let at = find(chain, &hash, "Block not found")?;
-    let block = read_block(chain, at, "Block not available (not fully downloaded)")?;
+    let is_pruned = chain.entry(at).tx_count > 0;
+    let block = read_block(chain, at, if is_pruned { "Block not available (pruned data)" } else { "Block not available (not fully downloaded)" })?;
     let bytes = block.encode();
     if verbosity <= 0 {
         return Ok(text(hex(&bytes)));
@@ -441,8 +442,15 @@ fn chain_info<D: Disk>(peers: &mut Peers<D>, now: i64) -> Json {
         ("verificationprogress", double(blocks.min(headers).max(1) as f64 / headers.max(1) as f64)),
         ("initialblockdownload", Json::Bool(is_syncing)),
         ("chainwork", text(hex(&tip.work))),
-        ("pruned", Json::Bool(false)),
+        ("pruned", Json::Bool(chain.target().is_some())),
     ];
+    if let Some(target) = chain.target() {
+        members.extend([
+            ("pruneheight", Json::number(chain.first_kept())),
+            ("automatic_pruning", Json::Bool(true)),
+            ("prune_target_size", Json::number(target)),
+        ]);
+    }
     members.extend(chain.network().challenge.map(|challenge| ("signet_challenge", text(challenge))));
     members.push(("warnings", Json::List(Vec::new())));
     Json::object(members)
@@ -666,7 +674,7 @@ fn speed<D: Disk>(chain: &Chain<D>) -> f64 {
 }
 
 fn network_info<D: Disk>(peers: &Peers<D>) -> Json {
-    let (services, inbound, outbound) = (NODE_NETWORK | NODE_WITNESS, peers.count(true), peers.count(false));
+    let (services, inbound, outbound) = (peers.services(), peers.count(true), peers.count(false));
     Json::object(vec![
         // 0.1.0, written as Core writes its own.
         ("version", Json::number(100)),

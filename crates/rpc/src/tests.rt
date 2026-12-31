@@ -459,3 +459,33 @@ fn transactions_with_two_meanings() {
     assert!(inputs(&double_meaning(&push(520), "00000000"), ""));
     assert!(!inputs(&double_meaning(&push(521), "00000000"), ""));
 }
+
+#[test]
+fn a_node_that_prunes() {
+    let mut chain = Chain::open([1, 2].map(FaultyDisk::new), chain::REGTEST, 4000).unwrap();
+    chain.prune_to(4000);
+    let mut node = Peers::new(chain, [1; 32]);
+    let mut whole = self::node(chain::REGTEST);
+    for _ in 0..400 {
+        let mut block = whole.pool.template(&whole.chain, &[0x51], NOW / 1000).block;
+        while !chain::is_enough(&block.header.hash(), block.header.bits, &chain::REGTEST.limit) {
+            block.header.nonce += 1;
+        }
+        assert_eq!(whole.submit_block(block.clone(), NOW).unwrap(), None);
+        assert_eq!(node.submit_block(block, NOW).unwrap(), None);
+    }
+    let first = node.chain.first_kept();
+    assert!((50..=113).contains(&first), "{first}");
+    let info = result(&mut node, "getblockchaininfo", "[]");
+    assert!(info.contains(&format!("\"pruned\":true,\"pruneheight\":{first},\"automatic_pruning\":true,\"prune_target_size\":4000,")), "{info}");
+    assert!(result(&mut whole, "getblockchaininfo", "[]").contains("\"pruned\":false,\"warnings\""));
+    let hash = |node: &Node, height: u32| base::shown(&node.chain.entry(node.chain.best()[height as usize]).hash);
+    let (old, kept) = (hash(&node, first - 1), hash(&node, first));
+    assert_eq!(result(&mut node, "getblock", &format!("[\"{old}\"]")), "-1 Block not available (pruned data)");
+    for (method, params) in [("getblock", format!("[\"{kept}\",3]")), ("getblockheader", format!("[\"{old}\"]"))] {
+        assert_eq!(result(&mut node, method, &params), result(&mut whole, method, &params));
+    }
+    let id = "00".repeat(32);
+    assert_eq!(result(&mut node, "getrawtransaction", &format!("[\"{id}\",0,\"{old}\"]")), "-1 Block not available");
+    assert!(result(&mut node, "getnetworkinfo", "[]").contains("\"localservices\":\"0000000000000408\",\"localservicesnames\":[\"WITNESS\",\"NETWORK_LIMITED\"]"));
+}

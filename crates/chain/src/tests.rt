@@ -9,7 +9,7 @@ use base::block::{Block, Header};
 use base::tx::{OutPoint, Tx, TxIn, TxOut, NOWHERE};
 use base::{hex, sha256d, shown, unhex};
 use prim::{Reader, Writer};
-use script::{push_number, MAX_BLOCK_WEIGHT};
+use script::{push_number, MAX_BLOCK_WEIGHT, OP_RETURN};
 use std::collections::BTreeMap;
 use store::disk::{Disk, DiskError};
 use store::faulty::{FaultyDisk, Random};
@@ -1177,6 +1177,88 @@ fn files_that_no_snapshot_needs_go() {
     // One for each power of two, and those of the snapshot before.
     let files = sides(&disk)[1].list().unwrap().len();
     assert!((2..=12).contains(&files), "{files}");
+}
+
+/// The heights of the best chain's blocks that are here.
+fn heights_here(chain: &Chain<Side>) -> Vec<u32> {
+    chain.best().iter().map(|at| chain.entry(*at)).filter(|entry| entry.has_block()).map(|entry| entry.height).collect()
+}
+
+#[test]
+fn old_blocks_go() {
+    let (disk, every) = (FaultyDisk::new(1), 4000);
+    let open_it = || {
+        let mut chain = Chain::open(sides(&disk), REGTEST, every).unwrap();
+        chain.prune_to(6 * every);
+        chain
+    };
+    let (mut other, _) = grown(REGTEST, 212);
+    let (source, _) = grown(REGTEST, 500);
+    let blocks: Vec<Block> = source.best().iter().map(|at| source.block(*at).unwrap()).collect();
+    let mut chain = open_it();
+    for (height, block) in blocks.iter().enumerate().skip(1) {
+        assert_eq!(give(&mut chain, block), GOOD);
+        let here = heights_here(&chain);
+        assert_eq!(here, (chain.first_kept()..=height as u32).collect::<Vec<u32>>());
+        assert!(here.len() >= 288.min(height + 1), "{height}");
+        if height % 50 == 0 {
+            drop(chain);
+            chain = open_it();
+            assert_eq!(heights_here(&chain), here);
+        }
+    }
+    assert!(chain.first_kept() > 100);
+    assert!(state(&chain) == state(&source));
+    let old = chain.best()[1];
+    assert!(chain.entry(old).was_in_best() && chain.entry(old).tx_count == 1);
+    assert_eq!(give(&mut chain, &blocks[1]), "Ok(false)");
+    // The best chain can still lose 288 blocks.
+    for step in 0..289 {
+        let mut block = child(&other, other.tip(), &[]);
+        block.header.time += (step == 0) as u32;
+        let block = seal(block);
+        assert_eq!(give(&mut other, &block), GOOD);
+        assert_eq!(give(&mut chain, &block), GOOD);
+    }
+    assert_eq!(chain.best().len(), 502);
+    assert!(state(&chain) == state(&other));
+}
+
+#[test]
+fn how_much_is_left() {
+    let (source, _) = grown(REGTEST, 500);
+    let blocks: Vec<Block> = source.best()[1..].iter().map(|at| source.block(*at).unwrap()).collect();
+    // With a snapshot for each block, exactly the blocks go that the snapshot before didn't need.
+    let disk = FaultyDisk::new(1);
+    let open_it = || {
+        let mut chain = Chain::open(sides(&disk), REGTEST, 1).unwrap();
+        chain.prune_to(1);
+        chain
+    };
+    let mut chain = open_it();
+    for (at, block) in blocks[..330].iter().enumerate() {
+        assert_eq!(give(&mut chain, block), GOOD);
+        let height = at as u32 + 1;
+        assert_eq!(chain.first_kept(), height.saturating_sub(288));
+        if height % 40 == 0 {
+            drop(chain);
+            chain = open_it();
+        }
+    }
+    // The log comes near its target. What frames a record isn't counted, as it is little beside a real block.
+    let (disk, target) = (FaultyDisk::new(1), 3_900_000);
+    let mut chain = Chain::open(sides(&disk), REGTEST, 100_000).unwrap();
+    chain.prune_to(target);
+    let (mut most, mut size) = (0, 0);
+    for _ in 0..460 {
+        let mut block = child(&chain, chain.tip(), &[]);
+        block.txs[0].outputs.push(TxOut { value: 0, script: vec![OP_RETURN; 10_000] });
+        assert_eq!(give(&mut chain, &seal(block)), GOOD);
+        let names = sides(&disk)[0].list().unwrap();
+        size = names.iter().filter(|name| name.starts_with("log-")).map(|name| disk.length(name).unwrap()).sum::<u64>();
+        most = most.max(size);
+    }
+    assert!(most <= target * 21 / 20 && size >= target * 9 / 10 && chain.first_kept() > 0, "{most} {size}");
 }
 
 #[test]

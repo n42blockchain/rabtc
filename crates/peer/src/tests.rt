@@ -1589,3 +1589,30 @@ fn blocks_of_the_owner() {
     assert_eq!(node.submit_block(block, now).unwrap(), None);
     assert_eq!((height(&node), node.pool.len()), (121, 0));
 }
+
+#[test]
+fn a_node_that_prunes() {
+    let all = first_blocks(400);
+    let mut chain = Chain::open([1, 2].map(FaultyDisk::new), REGTEST, 4000).unwrap();
+    chain.prune_to(4000);
+    let mut node = Peers::new(chain, [1; 32]);
+    load(&mut node, &all);
+    assert!((50..=113).contains(&node.chain.first_kept()), "{}", node.chain.first_kept());
+    let now = time_of(&all[399]);
+    node.connected(ID, true, now);
+    node.received(ID, "version", &version(5).encode(), now).unwrap();
+    let mut played = Played { node };
+    let offered = Version::read(&mut Reader::new(&played.answers()[0].1)).unwrap();
+    assert_eq!(offered.services, 1 << 3 | 1 << 10);
+    played.say("verack", &[], now);
+    // The tip has the height 400, and the block 110 is 290 below it.
+    let ask = |height: usize| write_items(&[(MSG_BLOCK, all[height - 1].header.hash())]);
+    let is_there = played.node.chain.first_kept() <= 110;
+    assert_eq!(played.say("getdata", &ask(110), now).len(), is_there as usize);
+    assert_eq!(played.say("getdata", &ask(113), now), [("block".to_string(), all[112].encode())]);
+    assert_eq!(names(&played.say("getdata", &ask(109), now)), ["DROP"]);
+    // It neither asks for what it dropped nor takes it.
+    let mut played = Played::new(played.node, false, now);
+    let answers = played.say("headers", &headers_of(&all[..400]), now);
+    assert!(items(&answers, "getdata").is_empty());
+}

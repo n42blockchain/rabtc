@@ -10,6 +10,7 @@ use crate::coins::{Coin, Coins};
 use crate::network::{height_script, may_repeat, Network};
 use crate::work::{add, work_of_bits, Work};
 use base::block::{Block, Header};
+use base::codec::read_size;
 use base::tx::TxOut;
 use base::{shown, Hash};
 use prim::parts::in_parts;
@@ -30,6 +31,8 @@ const FAILED: u8 = 5;
 const PART: usize = 4 << 20;
 /// How far ahead of the best chain a block may be that nobody asked for.
 const FAR: u32 = 288;
+/// With pruning, as many blocks below the tip stay.
+const KEPT: u32 = 288;
 /// How far ahead of the clock a block may be, in seconds.
 const MAX_FUTURE: i64 = 2 * 60 * 60;
 /// How far before its parent the first block with a new difficulty may be (BIP 94).
@@ -63,8 +66,10 @@ pub struct Entry {
     pub work: Work,
     /// The first has itself.
     pub parent: usize,
-    /// The record with the block, or 0.
+    /// The record with the block, or 0 if it never came or was pruned.
     block: u64,
+    /// How many transactions the block has, once it was here.
+    pub tx_count: u32,
     /// The first record with the coins that it spent, or 0.
     spent: u64,
     /// In which order the blocks came whose ancestors are all here, or 0. The first of equal ones wins.
@@ -82,7 +87,7 @@ impl Entry {
         self.spent != 0 || self.parent == 0 && self.height == 0
     }
 
-    /// Whether all blocks before it are here too.
+    /// Whether all blocks before it are here too, or were before they were pruned.
     pub fn is_ready(&self) -> bool {
         self.turn != 0
     }
@@ -106,6 +111,12 @@ pub struct Chain<D> {
     /// The blocks that came before an ancestor, by their parent.
     waiting: HashMap<usize, Vec<usize>>,
     turns: u64,
+    /// How many bytes the log should take, if old blocks may go.
+    target: Option<u64>,
+    /// The last record at some of the latest snapshots, the oldest first.
+    marks: Vec<u64>,
+    /// What the state of the last snapshot needs starts at this record.
+    needed: u64,
 }
 
 fn corrupt(what: &str) -> LogError {
@@ -130,12 +141,16 @@ impl<D: Disk> Chain<D> {
             candidates: BTreeSet::new(),
             waiting: HashMap::new(),
             turns: 0,
+            target: None,
+            marks: Vec::new(),
+            needed: 0,
         };
         let genesis = network.genesis();
         let mut next = 1;
         if let (Some(snapshot), Some(state)) = (&recovered.snapshot, state) {
             chain.read_state(state).map_err(|_| corrupt("the snapshot can't be read"))?;
             next = snapshot.number + 1;
+            chain.forget_pruned();
         } else {
             chain.insert_header(genesis.header, 0);
             chain.best.push(0);
@@ -182,7 +197,8 @@ impl<D: Disk> Chain<D> {
             BLOCK => {
                 let header = Header::read(&mut input).map_err(unreadable)?;
                 let at = self.find(&header.hash()).ok_or_else(|| corrupt("a block has no header"))?;
-                self.insert_block(at, number);
+                let count = read_size(&mut input).map_err(unreadable)? as u32;
+                self.insert_block(at, number, count);
             }
             CONNECT => {
                 let at = self.find(&input.array().map_err(unreadable)?).ok_or_else(|| corrupt("an unknown block"))?;
@@ -217,10 +233,52 @@ impl<D: Disk> Chain<D> {
         if self.written >= self.every {
             self.written = 0;
             self.coins.save()?;
+            // The snapshot before has to do without this one, so what it needs stays until the next.
+            let next = self.first_needed();
+            let needed = std::mem::replace(&mut self.needed, next);
             self.log.snapshot(&self.write_state())?;
             self.coins.saved()?;
+            if self.target.is_some() {
+                self.log.prune(needed)?;
+                self.forget_pruned();
+            }
         }
         Ok(())
+    }
+
+    /// From now on, old blocks go once the log is larger than this.
+    pub fn prune_to(&mut self, target: u64) {
+        self.target = Some(target);
+    }
+
+    pub fn target(&self) -> Option<u64> {
+        self.target
+    }
+
+    /// The height of the first block of the best chain that is here with all after it.
+    pub fn first_kept(&self) -> u32 {
+        self.best.iter().rposition(|at| !self.entries[*at].has_block()).map_or(0, |height| height as u32 + 1)
+    }
+
+    /// The first record that has to stay by the target, and for the blocks that may still leave or join the best chain.
+    fn first_needed(&mut self) -> u64 {
+        let Some(target) = self.target else { return 0 };
+        self.marks.push(self.log.last());
+        // Besides these there are the bytes since the last snapshot, what this one leaves to the next, and a part of a
+        // segment.
+        let kept = (target / self.every).saturating_sub(3) as usize;
+        let Some(over) = (self.marks.len() - 1).checked_sub(kept) else { return 0 };
+        self.marks.drain(..over);
+        let height = self.entries[self.tip()].height;
+        let near = self.entries.iter().filter(|entry| entry.has_block() && entry.height + KEPT > height);
+        near.map(|entry| entry.block).fold(self.marks[0], u64::min)
+    }
+
+    /// Notes which blocks the log has no more. A better chain that leaves the best one before those that are here can't
+    /// be reached any more: then `disconnect` fails and the process ends, as Core does.
+    fn forget_pruned(&mut self) {
+        let first = self.log.first();
+        self.entries.iter_mut().filter(|entry| entry.block < first).for_each(|entry| entry.block = 0);
     }
 
     fn write_state(&self) -> Vec<u8> {
@@ -230,11 +288,15 @@ impl<D: Disk> Chain<D> {
         for entry in &self.entries {
             entry.header.write(&mut out);
             out.u64(entry.block);
+            out.u32(entry.tx_count);
             out.u64(entry.spent);
             out.u64(entry.turn);
             out.bool(entry.is_failed);
         }
         out.u64(self.tip() as u64);
+        out.u64(self.needed);
+        out.u64(self.marks.len() as u64);
+        self.marks.iter().for_each(|mark| out.u64(*mark));
         out.finish()
     }
 
@@ -245,7 +307,7 @@ impl<D: Disk> Chain<D> {
             let parent = if self.entries.is_empty() { Some(0) } else { self.find(&header.previous) };
             let at = self.insert_header(header, parent.ok_or(DecodeError::Invalid)?);
             let entry = &mut self.entries[at];
-            (entry.block, entry.spent) = (input.u64()?, input.u64()?);
+            (entry.block, entry.tx_count, entry.spent) = (input.u64()?, input.u32()?, input.u64()?);
             (entry.turn, entry.is_failed) = (input.u64()?, input.bool()?);
             self.turns = self.turns.max(entry.turn);
             if entry.turn != 0 && !entry.is_failed {
@@ -265,6 +327,8 @@ impl<D: Disk> Chain<D> {
         self.best.push(0);
         self.best.reverse();
         self.lead_anew();
+        self.needed = input.u64()?;
+        self.marks = (0..input.u64()?).map(|_| input.u64()).collect::<Result<Vec<u64>, _>>()?;
         input.finish()
     }
 
@@ -409,7 +473,7 @@ impl<D: Disk> Chain<D> {
             None => (0, own, false),
         };
         let hash = header.hash();
-        self.entries.push(Entry { header, hash, height, work, parent, block: 0, spent: 0, turn: 0, is_failed });
+        self.entries.push(Entry { header, hash, height, work, parent, block: 0, tx_count: 0, spent: 0, turn: 0, is_failed });
         self.by_hash.insert(hash, at);
         if !is_failed && self.leading.last().is_none_or(|last| self.entries[*last].work < work) {
             self.lead(at);
@@ -439,8 +503,8 @@ impl<D: Disk> Chain<D> {
         self.lead(most);
     }
 
-    fn insert_block(&mut self, at: usize, record: u64) {
-        self.entries[at].block = record;
+    fn insert_block(&mut self, at: usize, record: u64, tx_count: u32) {
+        (self.entries[at].block, self.entries[at].tx_count) = (record, tx_count);
         let parent = self.entries[at].parent;
         if at != 0 && self.entries[parent].turn == 0 {
             self.waiting.entry(parent).or_default().push(at);
@@ -557,7 +621,7 @@ impl<D: Disk> Chain<D> {
         let at = self.take_headers(&[block.header], now)?[0];
         let (entry, tip) = (&self.entries[at], &self.entries[self.tip()]);
         let is_far = entry.height > tip.height.saturating_add(FAR);
-        if entry.has_block() || (!is_wanted && (entry.work < tip.work || is_far)) {
+        if entry.has_block() || entry.is_ready() || (!is_wanted && (entry.work < tip.work || is_far)) {
             self.commit()?;
             return Ok(false);
         }
@@ -569,7 +633,7 @@ impl<D: Disk> Chain<D> {
             return Err(reject.into());
         }
         let record = self.write(BLOCK, &block.encode())?;
-        self.insert_block(at, record);
+        self.insert_block(at, record, block.txs.len() as u32);
         let failed = self.activate()?;
         self.commit()?;
         match failed {
