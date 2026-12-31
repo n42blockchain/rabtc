@@ -1108,6 +1108,38 @@ fn a_bad_block_is_not_asked_for_again() {
     assert_eq!(node.count(true), 0);
 }
 
+/// As in Core, the giver of a bad block goes, whoever brings what leads to its check, and nobody who built on it.
+#[test]
+fn whoever_gave_a_bad_block_goes() {
+    let all = first_blocks(4);
+    let mut rich = blocks(&all[3].header, 4, 1, 2).remove(0);
+    rich.txs[0].outputs[0].value += 1;
+    rich.header.merkle_root = rich.txs[0].txid();
+    rich.header = seal(rich.header);
+    let next = blocks(&rich.header, 5, 1, 2).remove(0);
+    let now = time_of(&next);
+    // The last block to come is the one before the bad one, or the one after it.
+    for order in [[(1, &rich), (2, &next), (3, &all[3])], [(1, &rich), (3, &all[3]), (2, &next)], [(3, &all[3]), (2, &next), (1, &rich)], [(2, &next), (1, &rich), (3, &all[3])]] {
+        let mut node = node(REGTEST, 0);
+        load(&mut node, &all[..3]);
+        (1..=3).for_each(|id| join(&mut node, id, true, &[all[3].clone(), rich.clone(), next.clone()], now));
+        for (id, block) in order {
+            node.received(id, "block", &block.encode(), now).unwrap();
+        }
+        assert_eq!(who_got(&hear(&mut node, now), "DROP"), [1]);
+        assert_eq!((height(&node), node.count(true), node.givers.len()), (4, 2, 0));
+    }
+    // A chain as long as ours waits until it is longer. Who gives the bad block a second time didn't bring it.
+    let mut node = node(REGTEST, 0);
+    load(&mut node, &first_blocks(5));
+    (1..=3).for_each(|id| join(&mut node, id, true, &[rich.clone(), next.clone()], now));
+    for (id, block) in [(1, &rich), (3, &rich), (2, &next)] {
+        node.received(id, "block", &block.encode(), now).unwrap();
+    }
+    assert_eq!(who_got(&hear(&mut node, now), "DROP"), [1]);
+    assert_eq!((height(&node), node.count(true)), (5, 2));
+}
+
 #[test]
 fn once_caught_up_there_is_no_hurry() {
     let all = first_blocks(5);

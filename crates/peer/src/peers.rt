@@ -121,6 +121,8 @@ pub struct Peers<D> {
     pub(crate) relay: Relay,
     pub(crate) peers: BTreeMap<u64, Peer>,
     in_flight: HashMap<usize, u64>,
+    /// Who gave the blocks that wait to be checked against the coins.
+    pub(crate) givers: HashMap<usize, u64>,
     /// Once the chain has caught up with the clock, this stays.
     has_synced: bool,
     /// How long a peer may hold up the others.
@@ -143,6 +145,7 @@ impl<D: Disk> Peers<D> {
             relay: Relay::default(),
             peers: BTreeMap::new(),
             in_flight: HashMap::new(),
+            givers: HashMap::new(),
             has_synced: false,
             stalling: STALLING.0,
             last_news: [0; 32],
@@ -632,10 +635,20 @@ impl<D: Disk> Peers<D> {
             }
         }
         match self.chain.accept_block(&block, is_wanted, now / SECOND) {
-            Ok(_) => self.has(id, Some(hash)),
+            Ok(is_new) => {
+                self.has(id, Some(hash));
+                self.givers.extend(self.chain.find(&hash).filter(|_| is_new).map(|at| (at, id)));
+            }
+            // If it only follows a bad one, that one's giver goes.
+            Err(Fail::Rejected(_)) if self.chain.find(&hash).is_some_and(|at| self.chain.entry(self.chain.entry(at).parent).is_failed) => {}
             Err(Fail::Rejected(reject)) => self.judge(id, &reject.reason, now),
             Err(Fail::Disk(error)) => return Err(error.into()),
         }
+        let chain = &self.chain;
+        let is_bad = |at: usize| chain.entry(at).is_failed && !chain.entry(chain.entry(at).parent).is_failed;
+        let bad: Vec<u64> = self.givers.iter().filter(|(at, _)| is_bad(**at)).map(|(_, giver)| *giver).collect();
+        self.givers.retain(|at, _| !chain.entry(*at).is_failed && !chain.is_in_best(*at));
+        bad.into_iter().for_each(|giver| self.punish(giver, "an invalid block", now));
         Ok(())
     }
 
