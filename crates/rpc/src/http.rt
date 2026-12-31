@@ -146,11 +146,8 @@ where
 
 /// Waits for more bytes, but not after this time, however often some come.
 fn more(stream: &mut TcpStream, came: &mut Vec<u8>, by: Instant) -> std::io::Result<()> {
-    let left = by.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        return Err(Error::new(ErrorKind::TimedOut, "the question took too long"));
-    }
-    stream.set_read_timeout(Some(left))?;
+    // If no time is left, this is an error.
+    stream.set_read_timeout(Some(by.saturating_duration_since(Instant::now())))?;
     let mut piece = [0u8; PIECE];
     match stream.read(&mut piece)? {
         0 => Err(Error::new(ErrorKind::UnexpectedEof, "the caller left")),

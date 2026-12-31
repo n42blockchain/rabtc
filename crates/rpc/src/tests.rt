@@ -6,9 +6,11 @@ use crate::methods::{call, satoshis, Trouble};
 use crate::shape::{asm, difficulty, double};
 use base::block::Block;
 use base::json::{parse, Json};
+use base::tx::{Tx, TxIn, TxOut};
 use base::unhex;
-use chain::{Chain, MAIN, REGTEST, SIGNET};
+use chain::{is_enough, Chain, Coin, MAIN, REGTEST, SIGNET};
 use peer::Peers;
+use script::OP_RETURN;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc::{channel, Receiver};
@@ -154,6 +156,9 @@ fn numbers_in_scripts() {
     for (script, text) in [("04ffffffff", "-2147483647"), ("04ffffff7f", "2147483647"), ("0180", "0"), ("020080", "0"), ("020081", "-256"), ("0102", "2"), ("00", "0"), ("050000000001", "0000000001")] {
         assert_eq!(asm(&unhex(script).unwrap(), false), text);
     }
+    // Only what has the form of a signature loses its last byte.
+    assert_eq!(asm(&unhex("050000000001").unwrap(), true), "0000000001");
+    assert_eq!(asm(&unhex("09300602010102010101").unwrap(), true), "3006020101020101[ALL]");
 }
 
 #[test]
@@ -181,7 +186,9 @@ fn time_and_the_end() {
     assert_eq!(result(&mut node, "uptime", "[]"), "5");
     assert_eq!(result(&mut node, "stop", "[]"), "\"raBTC stopping\"");
     assert_eq!(result(&mut node, "getconnectioncount", "[]"), "0");
-    assert!(result(&mut node, "getnetworkinfo", "[]").contains("\"localservicesnames\":[\"NETWORK\",\"WITNESS\"]"));
+    let info = result(&mut node, "getnetworkinfo", "[]");
+    // Core's own client reads the first network.
+    assert!(info.contains("\"localservicesnames\":[\"NETWORK\",\"WITNESS\"]") && info.contains("\"networks\":[{\"name\":\"ipv4\","), "{info}");
 }
 
 #[test]
@@ -344,4 +351,109 @@ fn what_stands_around_a_question() {
     let mixed = "[{\"method\":\"a\",\"params\":[1],\"id\":7},7]";
     assert_eq!(say(Some(mixed)), (200, "[{\"result\":[1],\"error\":null,\"id\":7},{\"result\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid Request object\"},\"id\":null}]".to_string()));
     assert_eq!(calls, 5);
+}
+
+#[test]
+fn which_estimate_was_taken() {
+    let record = std::fs::read_to_string("testdata/pool-fee_small.txt").unwrap();
+    let (mut node, mut now) = (node(REGTEST), 0);
+    let (mut from_past, mut from_pool) = (0, 0);
+    let mut taken = 0;
+    for line in record.lines() {
+        let words: Vec<&str> = line.split(' ').collect();
+        match words[0] {
+            // A new start, with nothing in the pool yet.
+            "N" => assert_eq!(node.pool.len(), 0),
+            "T" => now = words[1].parse::<i64>().unwrap() * 1000,
+            "B" => drop(node.submit_block(Block::decode(&unhex(words[1]).unwrap()).unwrap(), now).unwrap()),
+            "X" => {
+                let params = Json::List(vec![Json::Text(words[1].to_string()), Json::number(0)]);
+                call(&mut node, 0, now, "sendrawtransaction", params).unwrap();
+            }
+            "E" => {
+                let rate: i64 = words[3].parse().unwrap();
+                match words[5] {
+                    "block_policy" => from_past = rate,
+                    "mempool_policy" => from_pool = rate,
+                    _ => {
+                        let params = Json::List(vec![Json::number(words[1]), Json::Text(words[2].to_string())]);
+                        let answer = written(&call(&mut node, 0, now, "estimatesmartfee", params).unwrap());
+                        if rate == 0 {
+                            assert_eq!(answer, format!("{{\"errors\":[\"Insufficient data or no feerate found\"],\"blocks\":{}}}", words[4]));
+                            continue;
+                        }
+                        let is_pool = from_pool != 0 && from_pool < from_past;
+                        let name = if is_pool { "mempool_policy" } else { "block_policy" };
+                        let ours = |name: &str| format!("{{\"feerate\":{},\"estimator\":\"{name}\",\"blocks\":{}}}", written(&Json::amount(rate)), words[4]);
+                        // Equal ones may have been raised to the least rate, and then the record doesn't say which it was.
+                        assert!(answer == ours(name) || from_pool == from_past && answer == ours("mempool_policy"), "{line}: {answer}");
+                        taken += is_pool as usize;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(taken > 0);
+    // Once most of what is mined never was in the pool, the pool can't tell any more.
+    for _ in 0..2 {
+        mine_stranger(&mut node, now);
+    }
+    let answer = result(&mut node, "estimatesmartfee", "[1008,\"conservative\"]");
+    assert!(answer.contains("\"estimator\":\"block_policy\""), "{answer}");
+}
+
+/// Adds a block with a transaction of 600,000 bytes that the pool never saw.
+fn mine_stranger(node: &mut Node, now: i64) {
+    let height = node.chain.best().len() as u32;
+    let is_free = |coin: &Coin| coin.output.script == [0x51] && (!coin.is_coinbase || coin.height + 100 <= height);
+    let from = *node.chain.coins().iter().find(|(_, coin)| is_free(coin)).unwrap().0;
+    let script = [&[OP_RETURN], vec![0; 600_000].as_slice()].concat();
+    let input = TxIn { from, script: Vec::new(), sequence: u32::MAX, witness: Vec::new() };
+    let tx = Tx { version: 2, inputs: vec![input], outputs: vec![TxOut { value: 0, script }], lock_time: 0 };
+    let mut block = node.pool.template(&node.chain, &[], now / 1000).block;
+    block.txs.truncate(1);
+    block.txs[0].outputs[0].value = REGTEST.subsidy(height);
+    block.txs.push(tx);
+    // Without witnesses there is no need for the commitment to them.
+    block.txs[0].outputs.truncate(1);
+    block.txs[0].inputs[0].witness.clear();
+    block.header.merkle_root = block.merkle_root().0;
+    while !is_enough(&block.header.hash(), block.header.bits, &REGTEST.limit) {
+        block.header.nonce += 1;
+    }
+    assert_eq!(node.submit_block(block, now).unwrap(), None);
+}
+
+/// A transaction with a witness that can also be read as one without inputs, whose only output has the rest as its
+/// script. These are the pushes in front of the first script's length.
+fn double_meaning(script: &str, sequence: &str) -> String {
+    let script_size = script.len() / 2;
+    let size = if script_size < 253 { format!("{script_size:02x}") } else { format!("fd{:02x}{:02x}", script_size & 0xff, script_size >> 8) };
+    // From the last seven bytes of the value on: the last of those pushes what follows.
+    let rest = format!("00{sequence}01{}{size}{script}0100", if size.len() == 2 { "0000000000000000" } else { "0000000000000001" });
+    // The id's other bytes and the index of the output come before that.
+    let left = |used: usize| 32 - used + 4 + rest.len() / 2;
+    let start = if left(8) < 253 { format!("{:02x}{}", left(8), "00".repeat(24)) } else { format!("fd{:02x}{:02x}{}", left(10) & 0xff, left(10) >> 8, "00".repeat(22)) };
+    format!("02000000000101{}{start}00000000{rest}00000000", "00".repeat(7))
+}
+
+#[test]
+fn transactions_with_two_meanings() {
+    let mut node = node(REGTEST);
+    let mut inputs = |hex: &str, flag: &str| {
+        let shown = result(&mut node, "decoderawtransaction", &format!("[\"{hex}\"{flag}]"));
+        assert!(shown.starts_with("{\"txid\""), "{shown}");
+        !shown.contains("\"vin\":[]")
+    };
+    // The one with a witness, if its scripts make sense, or if those of neither do.
+    let (good, unknown) = (double_meaning("51", "00000000"), double_meaning("ba", "00000000"));
+    assert!(inputs(&good, "") && inputs(&good, ",true") && !inputs(&good, ",false"));
+    assert!(!inputs(&unknown, "") && inputs(&unknown, ",true"));
+    assert!(inputs(&double_meaning("ba", "ffffffff"), ""));
+    assert!(inputs(&double_meaning("b9", "00000000"), ""));
+    // Nothing may push more than 520 bytes.
+    let push = |size: usize| format!("4d{:02x}{:02x}{}", size & 0xff, size >> 8, "00".repeat(size));
+    assert!(inputs(&double_meaning(&push(520), "00000000"), ""));
+    assert!(!inputs(&double_meaning(&push(521), "00000000"), ""));
 }

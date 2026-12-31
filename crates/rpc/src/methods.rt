@@ -344,9 +344,10 @@ fn find<D: Disk>(chain: &Chain<D>, hash: &Hash, otherwise: &str) -> Result<usize
 /// Reads a transaction in the form with witnesses (`Some(true)`), in that without, or in the one that makes more sense.
 fn read_tx(text: &str, which: Option<bool>) -> Option<Tx> {
     let bytes = unhex(text)?;
-    let is_sane = |script: &Vec<u8>| script.len() <= MAX_SCRIPT && has_valid_ops(script);
+    // Core also looks at the length and lets a coinbase pass. Neither can matter: if both forms can be read, the longer
+    // script is in the one without witnesses, and a coinbase can't be read in both.
     let is_right = |tx: &Tx| {
-        (tx.is_coinbase() || tx.inputs.iter().all(|input| is_sane(&input.script))) && tx.outputs.iter().all(|output| is_sane(&output.script))
+        tx.inputs.iter().all(|input| has_valid_ops(&input.script)) && tx.outputs.iter().all(|output| has_valid_ops(&output.script))
     };
     let full = Some(&bytes).filter(|_| which != Some(false)).and_then(|bytes| Tx::decode(bytes).ok());
     if full.as_ref().is_some_and(is_right) {
@@ -679,6 +680,13 @@ fn network_info<D: Disk>(peers: &Peers<D>) -> Json {
         ("connections", Json::number(inbound + outbound)),
         ("connections_in", Json::number(inbound)),
         ("connections_out", Json::number(outbound)),
+        ("networks", Json::List(["ipv4", "ipv6"].into_iter().map(|name| Json::object(vec![
+            ("name", text(name)),
+            ("limited", Json::Bool(false)),
+            ("reachable", Json::Bool(true)),
+            ("proxy", text("")),
+            ("proxy_randomize_credentials", Json::Bool(false)),
+        ])).collect())),
         ("relayfee", Json::amount(MIN_RATE)),
         ("incrementalfee", Json::amount(MIN_RATE)),
         ("localaddresses", Json::List(Vec::new())),
