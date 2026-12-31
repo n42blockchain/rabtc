@@ -10,7 +10,7 @@ use base::key::tweak;
 use base::tx::{OutPoint, Tx, TxIn, TxOut, NOWHERE};
 use base::{hash160, hex, shown, tagged, unhex};
 use crypto::sha256;
-use prim::Writer;
+use prim::{Reader, Writer};
 use std::collections::HashMap;
 
 const FLAGS: [(&str, u32); 21] = [
@@ -336,6 +336,47 @@ fn edges_of_forms() {
         let found = spend(input, output, vec![vec![1]], ALL);
         assert_eq!(found, Err(Error::DiscourageUpgradableWitnessProgram));
     }
+}
+
+/// As `script_assets_test` of Core.
+#[test]
+fn spends_of_a_core_node() {
+    const CONSENSUS: [u32; 7] = [
+        flags::P2SH,
+        flags::DERSIG,
+        flags::NULLDUMMY,
+        flags::CHECKLOCKTIMEVERIFY,
+        flags::CHECKSEQUENCEVERIFY,
+        flags::WITNESS,
+        flags::TAPROOT,
+    ];
+    let sets: Vec<u32> = (0..128u32)
+        .map(|bits| (0..7).filter(|at| bits >> at & 1 == 1).map(|at| CONSENSUS[at]).sum())
+        .filter(|set| set & flags::WITNESS == 0 || set & flags::P2SH != 0)
+        .filter(|set| set & flags::TAPROOT == 0 || set & flags::WITNESS != 0)
+        .collect();
+    let (mut good, mut bad) = (0, 0);
+    for case in &vectors("taproot.json") {
+        let mut tx = Tx::decode(&unhex(text(member(case, &["tx"]))).unwrap()).unwrap();
+        let read = |output: &Json| TxOut::read(&mut Reader::new(&unhex(text(output)).unwrap())).unwrap();
+        let spent: Vec<TxOut> = member(case, &["prevouts"]).list().unwrap().iter().map(read).collect();
+        let index = member(case, &["index"]).integer().unwrap() as usize;
+        let listed = read_flags(text(member(case, &["flags"])));
+        let is_final = case.get("final").is_some();
+        for (name, count) in [("success", &mut good), ("failure", &mut bad)] {
+            let Some(spend) = case.get(name) else { continue };
+            tx.inputs[index].script = unhex(text(member(spend, &["scriptSig"]))).unwrap();
+            let witness = member(spend, &["witness"]).list().unwrap();
+            tx.inputs[index].witness = witness.iter().map(|item| unhex(text(item)).unwrap()).collect();
+            let must = |set: u32| if name == "success" { is_final || set & !listed == 0 } else { listed & !set == 0 };
+            for set in sets.iter().filter(|set| must(**set)) {
+                let found = run(&tx, &spent, index, *set);
+                assert_eq!(found.is_ok(), name == "success", "{found:?} {:?}", member(case, &["comment"]));
+            }
+            *count += 1;
+        }
+    }
+    assert!(good >= 674 && bad >= 661, "{good} {bad}");
 }
 
 /// Spends an output whose only leaf is this script, with these elements before it.
