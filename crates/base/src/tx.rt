@@ -1,0 +1,149 @@
+//! Transactions, with the witnesses of BIP 144.
+
+use crate::codec::{read_bytes, read_list, write_bytes, write_size};
+use crate::{sha256d, Hash};
+use prim::{DecodeError, Reader, Writer};
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct OutPoint {
+    pub txid: Hash,
+    pub index: u32,
+}
+
+/// What the input of a coinbase names.
+pub const NOWHERE: OutPoint = OutPoint { txid: [0; 32], index: u32::MAX };
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TxIn {
+    pub from: OutPoint,
+    pub script: Vec<u8>,
+    pub sequence: u32,
+    pub witness: Vec<Vec<u8>>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TxOut {
+    /// In satoshis. It may be negative until somebody checks it.
+    pub value: i64,
+    pub script: Vec<u8>,
+}
+
+impl TxOut {
+    pub fn read(input: &mut Reader) -> Result<TxOut, DecodeError> {
+        Ok(TxOut { value: input.u64()? as i64, script: read_bytes(input)? })
+    }
+
+    pub fn write(&self, out: &mut Writer) {
+        out.u64(self.value as u64);
+        write_bytes(out, &self.script);
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Tx {
+    pub version: u32,
+    pub inputs: Vec<TxIn>,
+    pub outputs: Vec<TxOut>,
+    pub lock_time: u32,
+}
+
+fn read_input(input: &mut Reader) -> Result<TxIn, DecodeError> {
+    let from = OutPoint { txid: input.array()?, index: input.u32()? };
+    Ok(TxIn { from, script: read_bytes(input)?, sequence: input.u32()?, witness: Vec::new() })
+}
+
+impl Tx {
+    pub fn read(input: &mut Reader) -> Result<Tx, DecodeError> {
+        let version = input.u32()?;
+        let mut inputs = read_list(input, read_input)?;
+        let mut outputs = Vec::new();
+        // No inputs stand for the mark of the longer form, and a flag follows.
+        let flag = if inputs.is_empty() { input.u8()? } else { 0 };
+        if flag != 0 {
+            inputs = read_list(input, read_input)?;
+        }
+        if flag != 0 || !inputs.is_empty() {
+            outputs = read_list(input, TxOut::read)?;
+        }
+        if flag & 1 != 0 {
+            for one in &mut inputs {
+                one.witness = read_list(input, read_bytes)?;
+            }
+            if inputs.iter().all(|one| one.witness.is_empty()) {
+                return Err(DecodeError::Invalid);
+            }
+        }
+        if flag > 1 {
+            return Err(DecodeError::Invalid);
+        }
+        Ok(Tx { version, inputs, outputs, lock_time: input.u32()? })
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Tx, DecodeError> {
+        let mut input = Reader::new(bytes);
+        let tx = Tx::read(&mut input)?;
+        input.finish()?;
+        Ok(tx)
+    }
+
+    pub fn has_witness(&self) -> bool {
+        self.inputs.iter().any(|one| !one.witness.is_empty())
+    }
+
+    fn write(&self, out: &mut Writer, with_witness: bool) {
+        out.u32(self.version);
+        if with_witness {
+            out.fixed(&[0, 1]);
+        }
+        write_size(out, self.inputs.len());
+        for one in &self.inputs {
+            out.fixed(&one.from.txid);
+            out.u32(one.from.index);
+            write_bytes(out, &one.script);
+            out.u32(one.sequence);
+        }
+        write_size(out, self.outputs.len());
+        for one in &self.outputs {
+            one.write(out);
+        }
+        if with_witness {
+            for one in &self.inputs {
+                write_size(out, one.witness.len());
+                for item in &one.witness {
+                    write_bytes(out, item);
+                }
+            }
+        }
+        out.u32(self.lock_time);
+    }
+
+    /// With the witnesses, if there are any.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Writer::new();
+        self.write(&mut out, self.has_witness());
+        out.finish()
+    }
+
+    pub fn encode_without_witness(&self) -> Vec<u8> {
+        let mut out = Writer::new();
+        self.write(&mut out, false);
+        out.finish()
+    }
+
+    pub fn txid(&self) -> Hash {
+        sha256d(&self.encode_without_witness())
+    }
+
+    pub fn wtxid(&self) -> Hash {
+        sha256d(&self.encode())
+    }
+
+    /// Four for each byte, but one for those of the witnesses (BIP 141).
+    pub fn weight(&self) -> usize {
+        self.encode_without_witness().len() * 3 + self.encode().len()
+    }
+
+    pub fn is_coinbase(&self) -> bool {
+        self.inputs.len() == 1 && self.inputs[0].from == NOWHERE
+    }
+}

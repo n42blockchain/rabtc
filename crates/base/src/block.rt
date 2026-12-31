@@ -1,0 +1,100 @@
+//! Blocks, their headers and the roots of their transactions.
+
+use crate::codec::{read_list, write_size};
+use crate::tx::Tx;
+use crate::{sha256d, Hash};
+use prim::{DecodeError, Reader, Writer};
+
+pub const HEADER_BYTES: usize = 80;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Header {
+    pub version: i32,
+    pub previous: Hash,
+    pub merkle_root: Hash,
+    pub time: u32,
+    pub bits: u32,
+    pub nonce: u32,
+}
+
+impl Header {
+    pub fn read(input: &mut Reader) -> Result<Header, DecodeError> {
+        Ok(Header {
+            version: input.u32()? as i32,
+            previous: input.array()?,
+            merkle_root: input.array()?,
+            time: input.u32()?,
+            bits: input.u32()?,
+            nonce: input.u32()?,
+        })
+    }
+
+    pub fn write(&self, out: &mut Writer) {
+        out.u32(self.version as u32);
+        out.fixed(&self.previous);
+        out.fixed(&self.merkle_root);
+        out.u32(self.time);
+        out.u32(self.bits);
+        out.u32(self.nonce);
+    }
+
+    pub fn hash(&self) -> Hash {
+        let mut out = Writer::new();
+        self.write(&mut out);
+        sha256d(&out.finish())
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Block {
+    pub header: Header,
+    pub txs: Vec<Tx>,
+}
+
+impl Block {
+    pub fn decode(bytes: &[u8]) -> Result<Block, DecodeError> {
+        let mut input = Reader::new(bytes);
+        let block = Block { header: Header::read(&mut input)?, txs: read_list(&mut input, Tx::read)? };
+        input.finish()?;
+        Ok(block)
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Writer::new();
+        self.header.write(&mut out);
+        write_size(&mut out, self.txs.len());
+        for tx in &self.txs {
+            out.fixed(&tx.encode());
+        }
+        out.finish()
+    }
+
+    /// What `merkle_root` says of the ids. The header should have the same root.
+    pub fn merkle_root(&self) -> (Hash, bool) {
+        merkle_root(self.txs.iter().map(|tx| tx.txid()).collect())
+    }
+
+    /// The root of the ids with witnesses, where the coinbase counts as 0 (BIP 141).
+    pub fn witness_root(&self) -> Hash {
+        let id = |(at, tx): (usize, &Tx)| if at == 0 { [0; 32] } else { tx.wtxid() };
+        merkle_root(self.txs.iter().enumerate().map(id).collect()).0
+    }
+}
+
+/// The root, and whether two equal hashes stood side by side. Then another list has the same root, since a last hash
+/// without a partner is joined with itself (CVE-2012-2459), and the block may be a changed copy of a good one.
+pub fn merkle_root(mut hashes: Vec<Hash>) -> (Hash, bool) {
+    let mut is_mutated = false;
+    while hashes.len() > 1 {
+        let join = |pair: &[Hash]| {
+            let last = pair[pair.len() - 1];
+            let mut both = [0u8; 64];
+            both[..32].copy_from_slice(&pair[0]);
+            both[32..].copy_from_slice(&last);
+            sha256d(&both)
+        };
+        is_mutated |= hashes.chunks(2).any(|pair| pair.len() == 2 && pair[0] == pair[1]);
+        hashes = hashes.chunks(2).map(join).collect();
+    }
+    (hashes.first().copied().unwrap_or([0; 32]), is_mutated)
+}

@@ -1,7 +1,9 @@
 //! The vectors are in testdata/, whose README says where each file is from. Tests run in the folder above it.
 
+use crate::block::{merkle_root, Block};
 use crate::codec::{read_size, write_size, MAX_SIZE};
 use crate::json::{parse, Json};
+use crate::tx::Tx;
 use crate::{hash160, hex, sha256d, shown, tagged, unhex, Hash};
 use prim::{DecodeError, Reader, Writer};
 use std::fs::read_to_string;
@@ -53,6 +55,108 @@ fn sizes_have_one_form() {
     }
     assert_eq!(read("fe01000002"), Err(DecodeError::TooLong));
     assert_eq!(read("ffffffffffffffffff"), Err(DecodeError::TooLong));
+}
+
+#[test]
+fn blocks_of_core() {
+    let filters = vectors("blockfilters.json");
+    let stats = vectors("rpc_getblockstats.json");
+    let mut blocks: Vec<(Vec<u8>, Option<String>)> =
+        member(&stats, &["blocks"]).list().unwrap().iter().map(|block| (bytes(block), None)).collect();
+    for row in &filters.list().unwrap()[1..] {
+        let row = row.list().unwrap();
+        blocks.push((bytes(&row[2]), Some(row[1].text().unwrap().to_string())));
+    }
+    let (mut committed, mut with_witness) = (0, 0);
+    for (bytes, hash) in &blocks {
+        let block = Block::decode(bytes).unwrap();
+        assert_eq!(&block.encode(), bytes);
+        assert_eq!(block.merkle_root(), (block.header.merkle_root, false));
+        if let Some(hash) = hash {
+            assert_eq!(&shown(&block.header.hash()), hash);
+        }
+        assert!(block.txs[0].is_coinbase() && block.txs[1..].iter().all(|tx| !tx.is_coinbase()));
+        with_witness += block.txs[1..].iter().filter(|tx| tx.has_witness()).count();
+        for output in &block.txs[0].outputs {
+            if let Some(root) = output.script.strip_prefix(&[0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed]) {
+                let reserved = &block.txs[0].inputs[0].witness[0];
+                assert_eq!(sha256d(&[block.witness_root().as_slice(), reserved.as_slice()].concat()), root);
+                committed += 1;
+            }
+        }
+        // No part of a block is one, nor is a block with more behind it.
+        for length in (0..bytes.len()).step_by(7) {
+            assert!(Block::decode(&bytes[..length]).is_err());
+        }
+        assert_eq!(Block::decode(&[bytes.as_slice(), &[0]].concat()), Err(DecodeError::Trailing));
+    }
+    assert!(blocks.len() > 100 && committed > 50 && with_witness > 0, "{} {committed} {with_witness}", blocks.len());
+}
+
+#[test]
+fn damaged_blocks_are_refused_or_read_in_one_way() {
+    let stats = vectors("rpc_getblockstats.json");
+    let good = bytes(member(&stats, &["blocks"]).list().unwrap().last().unwrap());
+    let (mut state, mut read) = (1u64, 0);
+    for _ in 0..20_000 {
+        let mut damaged = good.clone();
+        for _ in 0..2 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            damaged[(state >> 8) as usize % good.len()] = state as u8;
+        }
+        if let Ok(block) = Block::decode(&damaged) {
+            assert_eq!(block.encode(), damaged);
+            read += 1;
+        }
+    }
+    assert!(read > 1000 && read < 20_000, "{read}");
+}
+
+#[test]
+fn equal_hashes_side_by_side_are_seen() {
+    let hash = |at: u8| [at; 32];
+    let six: Vec<Hash> = (1..=6).map(hash).collect();
+    let mut eight = six.clone();
+    eight.extend_from_slice(&six[4..]);
+    assert_eq!(merkle_root(six.clone()).0, merkle_root(eight.clone()).0);
+    assert!(!merkle_root(six).1);
+    assert!(merkle_root(eight).1);
+    assert_eq!(merkle_root(Vec::new()), ([0; 32], false));
+    assert_eq!(merkle_root(vec![hash(7)]), (hash(7), false));
+    let doubled = |hash: Hash| sha256d(&[hash, hash].concat());
+    assert_eq!(merkle_root(vec![hash(1), hash(1)]), (doubled(hash(1)), true));
+}
+
+#[test]
+fn forms_of_transactions() {
+    let input = format!("{}00000000{}ffffffff", "11".repeat(32), "00");
+    let output = "010000000000000000";
+    let plain = format!("0200000001{input}01{output}00000000");
+    let tx = Tx::decode(&unhex(&plain).unwrap()).unwrap();
+    assert_eq!(tx.txid(), tx.wtxid());
+    assert_eq!(tx.weight(), 60 * 4);
+    let long = format!("02000000000101{input}01{output}01020000000000");
+    let with_witness = Tx::decode(&unhex(&long.replace("01020000000000", "0201aa0000000000")).unwrap()).unwrap();
+    assert_eq!(with_witness.inputs[0].witness, vec![vec![0xaa], vec![]]);
+    assert_eq!(with_witness.txid(), tx.txid());
+    assert_ne!(with_witness.wtxid(), tx.wtxid());
+    assert_eq!(with_witness.weight(), 60 * 4 + 2 + 4);
+    assert_eq!(Tx::decode(&with_witness.encode()), Ok(with_witness));
+    // Neither an input nor an output, as Core reads it.
+    assert!(Tx::decode(&unhex("02000000000000000000").unwrap()).unwrap().outputs.is_empty());
+    for wrong in [
+        // The longer form without a witness.
+        format!("02000000000101{input}01{output}0000000000"),
+        // Unknown flags.
+        format!("02000000000201{input}01{output}00000000"),
+        format!("02000000000301{input}01{output}0101aa00000000"),
+        // A list that says it is much longer than the bytes.
+        "02000000fe00000002".to_string(),
+    ] {
+        assert!(Tx::decode(&unhex(&wrong).unwrap()).is_err(), "{wrong}");
+    }
 }
 
 #[test]
