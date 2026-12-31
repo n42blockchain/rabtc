@@ -32,7 +32,7 @@ const FAR: u32 = 288;
 /// How far ahead of the clock a block may be, in seconds.
 const MAX_FUTURE: i64 = 2 * 60 * 60;
 /// How far before its parent the first block with a new difficulty may be (BIP 94).
-const MAX_TIMEWARP: i64 = 600;
+pub const MAX_TIMEWARP: i64 = 600;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Fail {

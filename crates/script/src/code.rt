@@ -100,7 +100,7 @@ pub fn push_number(script: &mut Vec<u8>, number: i64) {
 
 /// The bytes that the last operation pushes, if all operations push something. An operation for a small number counts
 /// as one, but its bytes as none. This is what BIP 16 takes for a script before running anything.
-pub(crate) fn last_push(script: &[u8]) -> Option<&[u8]> {
+pub fn last_push(script: &[u8]) -> Option<&[u8]> {
     let (mut rest, mut last) = (script, &[][..]);
     while !rest.is_empty() {
         let (op, data) = next_op(&mut rest)?;
@@ -112,7 +112,7 @@ pub(crate) fn last_push(script: &[u8]) -> Option<&[u8]> {
     Some(last)
 }
 
-pub(crate) fn is_p2sh(script: &[u8]) -> bool {
+pub fn is_p2sh(script: &[u8]) -> bool {
     script.len() == 23 && script[..2] == [OP_HASH160, 20] && script[22] == OP_EQUAL
 }
 

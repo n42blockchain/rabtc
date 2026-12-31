@@ -151,7 +151,7 @@ const REPEATS: [(u32, &str); 2] = [
 
 impl Network {
     /// How many blocks have the same difficulty.
-    pub(crate) fn interval(&self) -> u32 {
+    pub fn interval(&self) -> u32 {
         self.timespan / 600
     }
 

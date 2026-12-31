@@ -10,7 +10,8 @@ mod sighash;
 mod verify;
 
 pub use check::{check_transaction, sigop_cost, MAX_BLOCK_WEIGHT, MAX_MONEY};
-pub use code::{count_sigops, next_op, opcode_name, push, push_number, MAX_SCRIPT, OP_CHECKSIG, OP_RETURN};
+pub use code::{count_sigops, is_p2sh, last_push, next_op, opcode_name, push, push_number, MAX_SCRIPT};
+pub use code::{OP_CHECKMULTISIG, OP_CHECKSIG, OP_RESERVED, OP_RETURN};
 pub use sighash::{Input, Leaf, Spending};
 pub use verify::verify;
 
@@ -38,6 +39,8 @@ pub mod flags {
     pub const DISCOURAGE_UPGRADABLE_TAPROOT_VERSION: u32 = 1 << 18;
     pub const DISCOURAGE_OP_SUCCESS: u32 = 1 << 19;
     pub const DISCOURAGE_UPGRADABLE_PUBKEYTYPE: u32 = 1 << 20;
+    /// All that Core wants of a transaction before it has a block: everything but SIGPUSHONLY.
+    pub const STANDARD: u32 = (1 << 21) - 1 & !SIGPUSHONLY;
 }
 
 macro_rules! errors {

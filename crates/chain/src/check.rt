@@ -9,7 +9,7 @@ use base::sha256d;
 use base::tx::Tx;
 use script::{check_transaction, sigop_cost, MAX_BLOCK_WEIGHT, MAX_MONEY};
 
-pub(crate) const MAX_SIGOPS_COST: usize = 80_000;
+pub const MAX_SIGOPS_COST: usize = 80_000;
 /// How many blocks a coin of a coinbase waits, itself included.
 const MATURITY: u32 = 100;
 /// From here on, a lock time is one of the clock and not a height.
