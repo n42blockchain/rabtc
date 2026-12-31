@@ -2,12 +2,11 @@
 
 use crate::address::{address_of, base58, bech32, read_base58, read_bech32, script_of, Prefixes, MAIN, REGTEST, TEST};
 use crate::block::{merkle_root, Block};
-use crate::codec::{read_size, write_size, MAX_SIZE};
 use crate::json::{parse, Json};
 use crate::key::{is_x_only_key, read_key, tweak, verify_ecdsa, verify_schnorr};
 use crate::tx::Tx;
 use crate::{hash160, hex, sha256d, shown, tagged, unhex, Hash};
-use prim::{DecodeError, Reader, Writer};
+use prim::{DecodeError, Writer};
 use std::fs::read_to_string;
 
 fn file(name: &str) -> String {
@@ -38,25 +37,6 @@ fn hashes() {
     assert_eq!(unhex("0g"), None);
     assert_eq!(unhex("é"), None);
     assert_eq!(unhex("aF"), Some(vec![0xaf]));
-}
-
-#[test]
-fn sizes_have_one_form() {
-    for size in [0usize, 1, 252, 253, 0xffff, 0x10000, MAX_SIZE as usize] {
-        let mut out = Writer::new();
-        write_size(&mut out, size);
-        let bytes = out.finish();
-        assert_eq!(read_size(&mut Reader::new(&bytes)), Ok(size));
-        for length in 0..bytes.len() {
-            assert_eq!(read_size(&mut Reader::new(&bytes[..length])), Err(DecodeError::Truncated));
-        }
-    }
-    let read = |text: &str| read_size(&mut Reader::new(&unhex(text).unwrap()));
-    for longer in ["fdfc00", "feffff0000", "ffffffffff00000000"] {
-        assert_eq!(read(longer), Err(DecodeError::Invalid));
-    }
-    assert_eq!(read("fe01000002"), Err(DecodeError::TooLong));
-    assert_eq!(read("ffffffffffffffffff"), Err(DecodeError::TooLong));
 }
 
 #[test]

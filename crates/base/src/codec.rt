@@ -6,7 +6,10 @@ use prim::{DecodeError, Reader, Writer};
 pub const MAX_SIZE: u64 = 0x0200_0000;
 
 #[total]
-pub fn read_size(input: &mut Reader) -> Result<usize, DecodeError> {
+pub fn read_size(input: &mut Reader) -> Result<usize, DecodeError>
+    ensures good { (size : ℕ) → result ≡ Ok size → (size ≤ 0x200_0000) × (input.old.rest.now ≡ specs.compact_size size ++ input.new.rest.now) }
+    ensures complete { (size : ℕ) (rest : List ℕ) → size ≤ 0x200_0000 → input.old.rest.now ≡ specs.compact_size size ++ rest → result ≡ Ok size }
+{
     let (size, least) = match input.u8()? {
         253 => (input.u16()? as u64, 253),
         254 => (input.u32()? as u64, 1 << 16),
@@ -19,7 +22,9 @@ pub fn read_size(input: &mut Reader) -> Result<usize, DecodeError> {
     if size > MAX_SIZE { Err(DecodeError::TooLong) } else { Ok(size as usize) }
 }
 
-pub fn write_size(out: &mut Writer, size: usize) {
+pub fn write_size(out: &mut Writer, size: usize)
+    ensures { out.new.bytes ≡ out.old.bytes ++ specs.compact_size size }
+{
     if size < 253 {
         out.u8(size as u8);
     } else if size <= 0xffff {

@@ -1,0 +1,9 @@
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Numbers.Bits use little_endian
+from RattleGenerated.Prelude use List, [], cond, ltb, ◌^◌, ◌∷◌
+
+-- `WriteCompactSize` of Core: the size in one byte, or behind a mark in 2, 4 or 8, whichever is the first that has room.
+abbrev pub compact_size : ℕ → List ℕ
+compact_size size =
+  cond (ltb size 253) (size ∷ []) (cond (ltb size (2 ^ 16)) (253 ∷ little_endian 2 size)
+    (cond (ltb size (2 ^ 32)) (254 ∷ little_endian 4 size) (255 ∷ little_endian 8 size)))

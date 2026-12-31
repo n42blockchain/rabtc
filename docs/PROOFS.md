@@ -16,6 +16,8 @@ no use after free and no data race. That is what Rattle's Rust dialect proves wi
   the coins are worth beyond the outputs, and not negative.
 - `target_of`: it gives the number that Core's `SetCompact` makes of the bits, and none exactly where Core refuses them: for the
   bit of the sign, for 0 and for more than 256 bits. It never panics, and it ends.
+- `write_size` and `read_size`: what is written is the form of Core's `WriteCompactSize`. What is read is that form of the size
+  that comes out, so a longer form is refused, and each size up to Core's limit is read back.
 - `bits_of`: it gives what Core's `GetCompact` makes of the number. It never panics, and it ends.
 
 **Proved** for whatever bytes come in: these never panic and always end. In `base` the readers of sizes, lists, transactions,

@@ -1,0 +1,13 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.base.crate.needs use codec-write_size-returns-goal
+from RattleGenerated.Prelude use inl, inr
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from std.List use append_assoc
+
+pub codec-write_size-returns {𝓁} : codec-write_size-returns-goal {𝓁}
+codec-write_size-returns known = elim known.if-size-lt253.branch [
+  | inl way ↦ grind (way.u8.ensures.value, way.if-size-lt253.is)
+  | inr way ↦ grind (append_assoc, way.if-size-lt253.is, way.if-size-le65535.branch)
+]
