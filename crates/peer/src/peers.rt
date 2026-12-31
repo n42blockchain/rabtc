@@ -22,6 +22,8 @@ const MAX_IN_FLIGHT: usize = 16;
 const WINDOW: u32 = 1024;
 /// How deep a block may be that a peer gets from us if we prune: the 288 that we promise, and two for what is on its way.
 const MAX_LIMITED: u32 = 290;
+/// From which depth on we don't ask for a block of a peer that prunes, as it may be gone there.
+const MIN_LIMITED: u32 = 286;
 /// A peer with more new blocks than this to hear of has to ask by itself.
 const MAX_NEWS: usize = 8;
 /// A peer that hasn't taken so many bytes of ours gets no answers for now.
@@ -105,8 +107,11 @@ pub(crate) struct Peer {
 
 impl Peer {
     fn has_blocks(&self) -> bool {
-        let both = NODE_NETWORK | NODE_WITNESS;
-        self.version.as_ref().is_some_and(|version| version.services & both == both)
+        self.offers(NODE_WITNESS) && (self.offers(NODE_NETWORK) || self.offers(NODE_NETWORK_LIMITED))
+    }
+
+    fn offers(&self, service: u64) -> bool {
+        self.version.as_ref().is_some_and(|version| version.services & service != 0)
     }
 }
 
@@ -823,7 +828,7 @@ impl<D: Disk> Peers<D> {
                     }
                 }
                 break;
-            } else {
+            } else if peer.offers(NODE_NETWORK) || entry.height + MIN_LIMITED > chain.entry(best).height {
                 wanted.push(at);
                 if peer.in_flight.len() + wanted.len() == MAX_IN_FLIGHT {
                     break;

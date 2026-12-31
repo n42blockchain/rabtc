@@ -1591,6 +1591,23 @@ fn blocks_of_the_owner() {
 }
 
 #[test]
+fn a_peer_that_prunes() {
+    let all = first_blocks(400);
+    let now = time_of(&all[399]);
+    for (services, first) in [(NODE_NETWORK_LIMITED | NODE_WITNESS, Some(115)), (NODE_NETWORK | NODE_WITNESS, Some(11)), (NODE_NETWORK_LIMITED, None)] {
+        let mut node = node(REGTEST, 0);
+        load(&mut node, &all[..10]);
+        node.connected(ID, false, now);
+        let mut played = Played { node };
+        played.say("version", &Version { services, ..version(5) }.encode(), now);
+        played.say("verack", &[], now);
+        let asked = items(&played.say("headers", &headers_of(&all), now), "getdata");
+        let expected: Vec<Item> = first.map_or(Vec::new(), |first| all[first - 1..first + 15].iter().map(|block| (MSG_BLOCK | WITNESS, block.header.hash())).collect());
+        assert!(asked == expected, "{services:x}: {}", asked.len());
+    }
+}
+
+#[test]
 fn a_node_that_prunes() {
     let all = first_blocks(400);
     let mut chain = Chain::open([1, 2].map(FaultyDisk::new), REGTEST, 4000).unwrap();
