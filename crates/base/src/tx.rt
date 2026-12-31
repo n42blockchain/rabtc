@@ -10,6 +10,13 @@ pub struct OutPoint {
     pub index: u32,
 }
 
+impl OutPoint {
+    pub fn write(&self, out: &mut Writer) {
+        out.fixed(&self.txid);
+        out.u32(self.index);
+    }
+}
+
 /// What the input of a coinbase names.
 pub const NOWHERE: OutPoint = OutPoint { txid: [0; 32], index: u32::MAX };
 
@@ -45,6 +52,13 @@ pub struct Tx {
     pub inputs: Vec<TxIn>,
     pub outputs: Vec<TxOut>,
     pub lock_time: u32,
+}
+
+pub fn write_witness(out: &mut Writer, witness: &[Vec<u8>]) {
+    write_size(out, witness.len());
+    for item in witness {
+        write_bytes(out, item);
+    }
 }
 
 fn read_input(input: &mut Reader) -> Result<TxIn, DecodeError> {
@@ -97,8 +111,7 @@ impl Tx {
         }
         write_size(out, self.inputs.len());
         for one in &self.inputs {
-            out.fixed(&one.from.txid);
-            out.u32(one.from.index);
+            one.from.write(out);
             write_bytes(out, &one.script);
             out.u32(one.sequence);
         }
@@ -108,10 +121,7 @@ impl Tx {
         }
         if with_witness {
             for one in &self.inputs {
-                write_size(out, one.witness.len());
-                for item in &one.witness {
-                    write_bytes(out, item);
-                }
+                write_witness(out, &one.witness);
             }
         }
         out.u32(self.lock_time);

@@ -109,6 +109,15 @@ pub fn verify_ecdsa(key: &[u8], hash: &Hash, signature: &[u8]) -> bool {
     check().unwrap_or(false)
 }
 
+/// Whether the s of this signature, without its last byte for the kind of hash, is at most half of the order. As in
+/// libsecp256k1, a signature with a number out of range counts as one of zeros.
+pub fn has_low_s(signature: &[u8]) -> bool {
+    match read_loose_der(signature) {
+        Some((r, s)) if [r, s].iter().all(|number| Number::<Order>::from_bytes(number).is_some()) => secp::is_low(&s),
+        _ => true,
+    }
+}
+
 /// r and s as `ecdsa_signature_parse_der_lax` in Core's `pubkey.cpp` finds them: with more zeros than needed, lengths in
 /// a longer form, any bytes at the end, a wrong length for the whole, and no sign.
 fn read_loose_der(bytes: &[u8]) -> Option<([u8; 32], [u8; 32])> {
