@@ -1,6 +1,6 @@
 //! The pool, as Core's `MemPoolAccept` and `CTxMemPool` keep it.
 
-use crate::cluster::{arrange, is_better, Chunk, Member, Rate};
+use crate::cluster::{arrange, cut, is_better, Chunk, Link, Member, Rate};
 use crate::fees::Fees;
 use crate::policy::*;
 use base::tx::{OutPoint, Tx, TxOut};
@@ -835,15 +835,27 @@ impl Pool {
         Ok(())
     }
 
+    fn links(&self) -> Vec<Link> {
+        let (mut links, mut last) = (Vec::new(), BTreeMap::new());
+        for ((Reverse(rate), cluster, _), ids) in &self.chunks {
+            for id in ids {
+                let Some(entry) = self.entries.get(id) else { continue };
+                let needs = entry.tx.inputs.iter().map(|input| input.from.txid).chain(last.insert(*cluster, *id)).collect();
+                links.push(Link { id: *id, size: entry.rate().size, rate: *rate, needs });
+            }
+        }
+        links
+    }
+
     /// Fills the pool anew after some blocks left the best chain, with their transactions and with what was in it.
     fn come_back<D: Disk>(&mut self, chain: &Chain<D>, mut path: Vec<usize>, now: i64) -> Result<(), LogError> {
-        let ids: Vec<Hash> = self.ids().copied().collect();
+        let (ids, mut links) = (self.ids().copied().collect::<Vec<Hash>>(), self.links());
         let mut old = std::mem::take(&mut self.entries);
         self.by_wtxid.clear();
         self.spenders.clear();
         self.chunks.clear();
         self.memory = 0;
-        let mut returned = 0;
+        let (mut returned, mut lost) = (0, BTreeSet::new());
         while let Some(at) = path.pop().filter(|_| returned < MAX_RETURNED) {
             for tx in &chain.block(at)?.txs {
                 returned += tx.weight();
@@ -853,12 +865,27 @@ impl Pool {
                         self.apply(plan);
                     }
                     Err(Refusal { why: Why::Disk(error), .. }) => return Err(error),
-                    Err(_) => {}
+                    Err(_) if chain.coins().has_any(tx.txid(), tx.outputs.len())? => {}
+                    Err(_) => drop(lost.insert(tx.txid())),
                 }
             }
         }
+        // What can't be without a lost one doesn't take a place from others.
+        for id in &ids {
+            if old[id].tx.inputs.iter().any(|input| lost.contains(&input.from.txid)) {
+                lost.insert(*id);
+            }
+        }
+        links.retain(|link| !lost.contains(&link.id));
+        links.extend(self.links());
+        let too_many: BTreeSet<Hash> = cut(&links).into_iter().collect();
+        self.remove(&too_many.iter().filter(|id| self.entries.contains_key(*id)).copied().collect::<Vec<Hash>>());
         for id in ids {
             let Some(entry) = old.remove(&id) else { continue };
+            if too_many.contains(&id) {
+                self.fees.left(&id, false);
+                continue;
+            }
             let mode = Mode { is_back: true, is_verified: true, ..Mode::default() };
             match self.check(chain, std::slice::from_ref(&entry.tx), now, mode).map_err(Stop::refusal) {
                 Ok(mut plan) => {

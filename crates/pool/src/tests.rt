@@ -1,7 +1,7 @@
 //! The records of what Core's nodes were given and said are in testdata/, whose README says how they were made.
 
 use crate::fees::Fees;
-use crate::cluster::{arrange, is_better, Member, MAX_CLUSTER};
+use crate::cluster::{arrange, cut, is_better, Link, Member, MAX_CLUSTER};
 use crate::policy::*;
 use crate::*;
 use base::block::Block;
@@ -91,7 +91,7 @@ macro_rules! replays {
     ($($name:ident)*) => { $(#[test] fn $name() { replay(stringify!($name)); })* };
 }
 
-replays!(feature_rbf mempool_truc mempool_accept mempool_sigoplimit rpc_packages mempool_dust fee_small);
+replays!(feature_rbf mempool_truc mempool_accept mempool_sigoplimit rpc_packages mempool_dust fee_small reorg_cut);
 
 fn solved(mut block: Block) -> Block {
     while !is_enough(&block.header.hash(), block.header.bits, &REGTEST.limit) {
@@ -169,6 +169,19 @@ fn a_cluster_has_limits() {
     // Two clusters may have more together.
     heavy[2].parents.clear();
     assert_eq!(arrange(&heavy).unwrap().len(), 2);
+}
+
+#[test]
+fn of_equal_rates_the_smaller_comes_first() {
+    let id = |at: usize| [at as u8; 32];
+    let link = |at: usize, size: i64, needs| Link { id: id(at), size, rate: Rate { fee: size, size }, needs };
+    // Both can't stay beside the first.
+    let links = [link(1, 1000, vec![]), link(2, 300_000, vec![id(1)]), link(3, 200_000, vec![id(1)])];
+    assert_eq!(cut(&links), [id(2)]);
+    // In a chunk, which the last makes one.
+    let member = |at: usize, fee, size, parents| Member { id: id(at), rate: Rate { fee, size }, parents };
+    let two = [member(1, 20, 20, vec![]), member(2, 10, 10, vec![]), member(3, 90, 10, vec![id(1), id(2)])];
+    assert_eq!(arrange(&two).unwrap()[0][0].ids, [id(2), id(1), id(3)]);
 }
 
 #[test]

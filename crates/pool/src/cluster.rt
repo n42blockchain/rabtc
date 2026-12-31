@@ -4,8 +4,8 @@
 //! parents that it needs, so the rates of the chunks only fall.
 
 use base::Hash;
-use std::cmp::Ordering;
-use std::collections::{HashMap, VecDeque};
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, VecDeque};
 use std::ops::{Add, Sub};
 
 /// More in one cluster aren't let in, nor so much weight.
@@ -123,6 +123,57 @@ pub(crate) fn arrange(members: &[Member]) -> Option<Vec<Vec<Chunk>>> {
     Some(clusters)
 }
 
+/// A transaction in the order of its cluster.
+pub(crate) struct Link {
+    pub id: Hash,
+    pub size: i64,
+    /// That of its chunk.
+    pub rate: Rate,
+    /// The one before it in the cluster, and its parents.
+    pub needs: Vec<Hash>,
+}
+
+/// What has to go when clusters have come to hang together and one is too large by that. As in Core, the best chunks
+/// come first, but each cluster in its order, and one that would make too much goes with all that need it.
+pub(crate) fn cut(links: &[Link]) -> Vec<Hash> {
+    let places: HashMap<Hash, usize> = links.iter().enumerate().map(|(at, link)| (link.id, at)).collect();
+    let needs: Vec<BTreeSet<usize>> =
+        links.iter().map(|link| link.needs.iter().filter_map(|id| places.get(id).copied()).collect()).collect();
+    let (mut missing, mut later) = (Vec::new(), vec![Vec::new(); links.len()]);
+    for (at, needs) in needs.iter().enumerate() {
+        missing.push(needs.len());
+        needs.iter().for_each(|need| later[*need].push(at));
+    }
+    let turn = |at: usize| (links[at].rate, Reverse(links[at].rate.size), Reverse(at));
+    let mut ready: BinaryHeap<_> = (0..links.len()).filter(|at| missing[*at] == 0).map(turn).collect();
+    // What hangs together so far has one of its members for a root, which knows the count and the size.
+    let (mut roots, mut sums) = ((0..links.len()).collect::<Vec<usize>>(), vec![(0, 0); links.len()]);
+    while let Some((_, _, Reverse(at))) = ready.pop() {
+        let near: BTreeSet<usize> = needs[at].iter().map(|need| root_of(&mut roots, *need)).collect();
+        let sum = near.iter().fold((1, links[at].size), |sum, root| (sum.0 + sums[*root].0, sum.1 + sums[*root].1));
+        if sum.0 > MAX_CLUSTER || sum.1 > MAX_CLUSTER_WEIGHT {
+            continue;
+        }
+        near.iter().for_each(|root| roots[*root] = at);
+        sums[at] = sum;
+        for next in &later[at] {
+            missing[*next] -= 1;
+            if missing[*next] == 0 {
+                ready.push(turn(*next));
+            }
+        }
+    }
+    links.iter().zip(sums).filter(|(_, sum)| sum.0 == 0).map(|(link, _)| link.id).collect()
+}
+
+fn root_of(roots: &mut [usize], mut at: usize) -> usize {
+    while roots[at] != at {
+        roots[at] = roots[roots[at]];
+        at = roots[at];
+    }
+    at
+}
+
 fn members_of(mut bits: u64) -> impl Iterator<Item = usize> {
     std::iter::from_fn(move || {
         let at = bits.trailing_zeros() as usize;
@@ -140,7 +191,9 @@ fn sort(rates: &[Rate], parents: &[u64], part: u64, order: &mut Vec<usize>) {
         return;
     }
     let mut left = part;
-    while let Some(next) = members_of(left).find(|at| parents[*at] & left == 0) {
+    // As in Core, the best of those that can come goes first, which tells where a cut falls.
+    let turn = |at: &usize| (rates[*at], Reverse(rates[*at].size), Reverse(*at));
+    while let Some(next) = members_of(left).filter(|at| parents[*at] & left == 0).max_by_key(turn) {
         order.push(next);
         left &= !(1 << next);
     }
