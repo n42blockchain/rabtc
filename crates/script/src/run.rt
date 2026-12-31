@@ -257,7 +257,6 @@ impl<'a, 'b> Machine<'a, 'b> {
                 }
                 OP_SIZE => stack.push(from_number(peek(stack, 1)?.len() as i64)),
                 OP_EQUAL | OP_EQUALVERIFY => {
-                    need(stack, 2)?;
                     let is_equal = pop(stack)? == pop(stack)?;
                     finish(stack, is_equal, op == OP_EQUALVERIFY, Error::EqualVerify)?;
                 }
@@ -318,7 +317,6 @@ impl<'a, 'b> Machine<'a, 'b> {
                     self.separator = position;
                 }
                 OP_CHECKSIG | OP_CHECKSIGVERIFY => {
-                    need(stack, 2)?;
                     let key = pop(stack)?;
                     let signature = pop(stack)?;
                     let is_good = self.check_signature(&signature, &key, code)?;
@@ -399,8 +397,8 @@ impl<'a, 'b> Machine<'a, 'b> {
     /// Whether each signature is one of a key, in the same order. Both are taken from the end, and which of them are
     /// looked at is part of the rules, as a bad form of one fails the script.
     fn check_many(&mut self, signatures: &[Vec<u8>], keys: &[Vec<u8>], code: &[u8]) -> Result<bool, Error> {
-        let in_turn: Vec<&[u8]> = signatures.iter().rev().map(|signature| signature.as_slice()).collect();
-        let code = self.code_without(code, &in_turn)?;
+        let taken_out: Vec<&[u8]> = signatures.iter().map(|signature| signature.as_slice()).collect();
+        let code = self.code_without(code, &taken_out)?;
         let (mut signatures_left, mut keys_left) = (signatures.len(), keys.len());
         while signatures_left > 0 && signatures_left <= keys_left {
             if self.check_ecdsa(&signatures[signatures_left - 1], &keys[keys_left - 1], &code)? {
