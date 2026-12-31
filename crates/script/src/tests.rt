@@ -354,6 +354,17 @@ fn edges_of_forms() {
         push(&mut script, &vec![7; size]);
         assert_eq!(script, [start, vec![7; size]].concat());
     }
+    // With the flag, only the shortest form is good.
+    for size in [2, 75, 76, 255, 256, 520] {
+        let forms = [vec![size as u8], vec![0x4c, size as u8], vec![0x4d, size as u8, (size >> 8) as u8], vec![0x4e, size as u8, (size >> 8) as u8, 0, 0]];
+        let shortest = if size <= 75 { 0 } else if size <= 255 { 1 } else { 2 };
+        for (at, start) in forms.into_iter().enumerate().skip(shortest) {
+            let output = TxOut { value: 0, script: [start, vec![7; size], script("DROP 1")].concat() };
+            let expected = if at == shortest { Ok(()) } else { Err(Error::MinimalData) };
+            assert_eq!(spend(Vec::new(), output.clone(), Vec::new(), flags::MINIMALDATA), expected, "{size} {at}");
+            assert_eq!(spend(Vec::new(), output, Vec::new(), 0), Ok(()));
+        }
+    }
     // Before Taproot, anybody could spend its outputs.
     let output = TxOut { value: 0, script: [&[0x51, 32], [1u8; 32].as_slice()].concat() };
     for witness in [Vec::new(), vec![vec![1]]] {
@@ -369,6 +380,35 @@ fn edges_of_forms() {
         assert_eq!(spend(input.clone(), output.clone(), vec![vec![1]], ALL & !later), Ok(()));
         let found = spend(input, output, vec![vec![1]], ALL);
         assert_eq!(found, Err(Error::DiscourageUpgradableWitnessProgram));
+    }
+}
+
+/// Two of Core's cases in `script_tests.json`, changed.
+#[test]
+fn signatures_out_of_order_and_their_kinds() {
+    let rows = vectors("script_tests.json");
+    let find = |name: &str| {
+        let row = rows.iter().filter_map(|row| row.list()).find(|row| row.len() == 5 && text(&row[4]) == name).unwrap();
+        (text(&row[0]).to_string(), TxOut { value: 0, script: script(text(&row[1])) })
+    };
+    let (input, output) = find("P2SH(2-of-3)");
+    let mut words: Vec<&str> = input.split_whitespace().collect();
+    assert_eq!(words.len(), 7);
+    assert_eq!(spend(script(&words.join(" ")), output.clone(), Vec::new(), flags::P2SH), Ok(()));
+    words.swap(1, 3);
+    words.swap(2, 4);
+    assert_eq!(spend(script(&words.join(" ")), output, Vec::new(), flags::P2SH), Err(Error::EvalFalse));
+
+    let (input, output) = find("P2PK");
+    for kind in 0..=255u8 {
+        let mut input = script(&input);
+        *input.last_mut().unwrap() = kind;
+        let expected = match kind {
+            1 => Ok(()),
+            2 | 3 | 0x81..=0x83 => Err(Error::EvalFalse),
+            _ => Err(Error::SigHashtype),
+        };
+        assert_eq!(spend(input, output.clone(), Vec::new(), flags::STRICTENC), expected, "{kind}");
     }
 }
 
