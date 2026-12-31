@@ -87,7 +87,6 @@ struct Peer {
     was_asked_for_news: bool,
     wants_headers: bool,
     knows_we_want_headers: bool,
-    news: Vec<usize>,
     in_flight: Vec<usize>,
     /// Since when the first of those is due.
     due_since: i64,
@@ -110,7 +109,8 @@ pub struct Peers<D> {
     in_flight: HashMap<usize, u64>,
     /// Once the chain has caught up with the clock, this stays.
     has_synced: bool,
-    stalling: i64,
+    /// How long a peer may hold up the others.
+    pub(crate) stalling: i64,
     /// The last block whose news made us ask a peer that we don't sync from.
     last_news: Hash,
     seed: [u8; 32],
@@ -203,7 +203,7 @@ impl<D: Disk> Peers<D> {
 
     /// Whether the next message of this peer may come. It waits until the peer has taken the answers to the last.
     pub fn is_ready(&self, id: u64) -> bool {
-        self.peers.get(&id).is_none_or(|peer| peer.wanted.is_empty() && peer.queued < MAX_QUEUED)
+        self.peers.get(&id).is_none_or(|peer| peer.queued < MAX_QUEUED)
     }
 
     /// Time has passed. This wants to be called several times each second.
@@ -294,7 +294,7 @@ impl<D: Disk> Peers<D> {
             self.drop(id, "too old a version");
             return Ok(());
         }
-        if peer.is_inbound && version.nonce == self.nonce {
+        if version.nonce == self.nonce {
             self.drop(id, "connected to ourselves");
             return Ok(());
         }
@@ -595,9 +595,8 @@ impl<D: Disk> Peers<D> {
             at = self.chain.entry(at).parent;
         }
         news.reverse();
-        for peer in self.peers.values_mut().filter(|peer| peer.is_ready) {
-            peer.news.extend(&news);
-        }
+        let ready: Vec<u64> = self.peers.iter().filter(|(_, peer)| peer.is_ready).map(|(id, _)| *id).collect();
+        ready.into_iter().for_each(|id| self.tell_news(id, &news));
     }
 
     /// Does for this peer what is due, apart from answers.
@@ -623,7 +622,6 @@ impl<D: Disk> Peers<D> {
             self.send(id, "ping", &nonce.to_le_bytes());
         }
         self.start_headers(id, now);
-        self.tell_news(id);
         if let Some(reason) = self.is_too_slow(id, now) {
             self.drop(id, reason);
             return;
@@ -668,27 +666,19 @@ impl<D: Disk> Peers<D> {
         [peer.best, peer.told].into_iter().flatten().any(|end| self.chain.ancestor(end, height) == at)
     }
 
-    /// Tells of new blocks, with their headers if the peer wants those and knows the one before.
-    fn tell_news(&mut self, id: u64) {
-        let Some(peer) = self.peers.get_mut(&id) else { return };
-        let news = std::mem::take(&mut peer.news);
+    /// Tells of new blocks, one after the other, with their headers if the peer wants those and knows the one before.
+    fn tell_news(&mut self, id: u64, news: &[usize]) {
+        self.has(id, None);
         let Some(peer) = self.peers.get(&id) else { return };
-        let Some(last) = news.last().copied() else { return };
         let new: Vec<usize> = news.iter().copied().skip_while(|at| self.has_header(peer, *at)).collect();
-        let Some(first) = new.first() else { return };
-        let follows = |pair: &[usize]| self.chain.entry(pair[1]).parent == pair[0];
-        let fits = peer.wants_headers
-            && news.len() <= MAX_NEWS
-            && news.iter().all(|at| self.chain.is_in_best(*at))
-            && news.windows(2).all(follows)
-            && self.has_header(peer, self.chain.entry(*first).parent);
-        if fits {
+        let (Some(first), Some(last)) = (new.first(), new.last()) else { return };
+        if peer.wants_headers && self.has_header(peer, self.chain.entry(*first).parent) {
             self.send_headers(id, &new);
             if let Some(peer) = self.peers.get_mut(&id) {
-                peer.told = Some(last);
+                peer.told = Some(*last);
             }
-        } else if !self.has_header(peer, last) {
-            let hash = self.chain.entry(last).hash;
+        } else {
+            let hash = self.chain.entry(*last).hash;
             self.send(id, "inv", &write_items(&[(MSG_BLOCK, hash)]));
         }
     }

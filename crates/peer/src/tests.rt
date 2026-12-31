@@ -325,6 +325,7 @@ fn silent_peers_go() {
 
     let node = self::node(REGTEST, 0);
     let mut played = Played::new(node, true, now);
+    played.say("pong", &[1; 8], now);
     assert_eq!(played.tick(now + 2 * MINUTE), []);
     assert!(played.tick(now + 20 * MINUTE).is_empty() && played.is_there());
     assert_eq!(names(&played.tick(now + 20 * MINUTE + 1)), ["DROP"]);
@@ -337,7 +338,6 @@ fn silent_peers_go() {
     played.say("version", &version(5).encode(), now);
     let answers = played.say("verack", &[], now);
     let ping = &answers.iter().find(|(name, _)| name == "ping").unwrap().1;
-    played.say("pong", &[1; 8], now);
     played.say("pong", ping, now);
     assert_eq!(played.tick(now + 2 * MINUTE), []);
     assert_eq!(names(&played.tick(now + 2 * MINUTE + 1)), ["ping"]);
@@ -530,56 +530,106 @@ fn a_peer_that_does_not_listen_gets_no_more() {
     assert!(played.node.is_ready(ID));
 }
 
+/// Connects a peer that says what it has.
+fn join(node: &mut Node, id: u64, is_inbound: bool, headers: &[Block], now: i64) {
+    node.connected(id, is_inbound, now);
+    node.received(id, "version", &version(id + 10).encode(), now).unwrap();
+    node.received(id, "verack", &[], now).unwrap();
+    if !headers.is_empty() {
+        node.received(id, "headers", &headers_of(headers), now).unwrap();
+    }
+}
+
+/// What each peer was asked or told, as it takes all of it, and answers pings.
+fn hear(node: &mut Node, now: i64) -> Vec<(u64, String, Vec<u8>)> {
+    let mut heard = Vec::new();
+    for order in node.orders() {
+        match order {
+            Order::Send(id, bytes) => {
+                node.sent(id, bytes.len()).unwrap();
+                let (command, payload) = open(&bytes);
+                if command == "ping" {
+                    node.received(id, "pong", &payload, now).unwrap();
+                }
+                heard.push((id, command, payload));
+            }
+            Order::Drop(id, reason) => heard.push((id, "DROP".to_string(), reason.into_bytes())),
+        }
+    }
+    heard
+}
+
+/// The blocks that each peer was asked for.
+fn asked(heard: &[(u64, String, Vec<u8>)]) -> BTreeMap<u64, Vec<Hash>> {
+    let mut asked: BTreeMap<u64, Vec<Hash>> = BTreeMap::new();
+    for (id, command, payload) in heard {
+        let hashes = items(&[(command.clone(), payload.clone())], "getdata").into_iter().map(|(_, hash)| hash);
+        hashes.for_each(|hash| asked.entry(*id).or_default().push(hash));
+    }
+    asked
+}
+
+fn who_got(heard: &[(u64, String, Vec<u8>)], name: &str) -> Vec<u64> {
+    heard.iter().filter(|(_, command, _)| command == name).map(|(id, ..)| *id).collect()
+}
+
+/// 70 peers have the same blocks. All that were asked delivered, but for the first one.
+fn stalled(all: &[Block], now: i64) -> Node {
+    let mut node = node(REGTEST, 0);
+    for id in 0..70 {
+        join(&mut node, id, false, all, now);
+    }
+    let first = asked(&hear(&mut node, now));
+    assert_eq!(first.keys().copied().collect::<Vec<u64>>(), (0..64).collect::<Vec<u64>>());
+    for (id, hashes) in &first {
+        let start = *id as usize * 16;
+        assert_eq!(*hashes, all[start..start + 16].iter().map(|block| block.header.hash()).collect::<Vec<Hash>>());
+    }
+    for (at, block) in all[..1024].iter().enumerate().skip(16) {
+        node.received(at as u64 / 16, "block", &block.encode(), now).unwrap();
+    }
+    assert!(asked(&hear(&mut node, now)).is_empty());
+    node
+}
+
 #[test]
 fn blocks_come_from_all_within_a_window() {
     let all = first_blocks(1100);
     let now = time_of(&all[1099]);
-    let mut node = node(REGTEST, 0);
-    for id in 0..70 {
-        node.connected(id, false, now);
-        node.received(id, "version", &version(id + 10).encode(), now).unwrap();
-        node.received(id, "verack", &[], now).unwrap();
-        node.received(id, "headers", &headers_of(&all), now).unwrap();
-    }
-    let mut asked: BTreeMap<u64, Vec<Hash>> = BTreeMap::new();
-    let mut note = |node: &mut Node| {
-        for order in node.orders() {
-            match order {
-                Order::Send(id, bytes) => {
-                    let answers = [open(&bytes)];
-                    node.sent(id, bytes.len()).unwrap();
-                    asked.entry(id).or_default().extend(items(&answers, "getdata").iter().map(|(_, hash)| *hash));
-                }
-                Order::Drop(id, reason) => {
-                    assert_eq!((id, reason.as_str()), (0, "holds up the other blocks"));
-                    asked.entry(1000).or_default();
-                }
-            }
-        }
-        asked.clone()
-    };
-    let first = note(&mut node);
-    assert!((0..64).all(|id| first[&id].len() == 16));
-    assert!((64..70).all(|id| first.get(&id).is_none_or(|asked| asked.is_empty())));
-    assert_eq!(first.values().map(|asked| asked.len()).sum::<usize>(), 1024);
-    assert_eq!(first[&0][0], all[0].header.hash());
-    // All but the first peer deliver. The others have to wait for it, so it goes after two seconds.
-    for (at, block) in all[..1024].iter().enumerate().skip(16) {
-        node.received(at as u64 / 16, "block", &block.encode(), now).unwrap();
-    }
-    assert_eq!(note(&mut node).get(&1000), None);
+    // The first peer holds up the others, so it goes after two seconds.
+    let mut node = stalled(&all, now);
     node.tick(now + 2000);
-    assert_eq!(note(&mut node).get(&1000), None);
+    assert_eq!(hear(&mut node, now), []);
     node.tick(now + 2001);
     node.tick(now + 2001);
-    let last = note(&mut node);
-    assert!(last.contains_key(&1000));
-    let again: Vec<u64> = (1..70).filter(|id| last.get(id).is_some_and(|asked| asked.contains(&all[0].header.hash()))).collect();
-    assert_eq!(again.len(), 1);
-    for block in &all[..16] {
-        node.received(again[0], "block", &block.encode(), now + 2001).unwrap();
+    let heard = hear(&mut node, now + 2001);
+    assert_eq!(who_got(&heard, "DROP"), [0]);
+    let next = asked(&heard);
+    assert_eq!(next.len(), 1);
+    // The next one has twice the time.
+    let next = *next.keys().next().unwrap();
+    node.tick(now + 6001);
+    assert!(who_got(&hear(&mut node, now + 6001), "DROP").is_empty());
+    node.received(next, "block", &all[0].encode(), now + 6001).unwrap();
+    assert_eq!(node.stalling, 3400);
+    for block in &all[1..16] {
+        node.received(next, "block", &block.encode(), now + 6001).unwrap();
     }
-    assert_eq!(height(&node), 1024);
+    assert_eq!((height(&node), node.stalling), (1024, 2000));
+}
+
+#[test]
+fn a_block_ends_the_stalling() {
+    let all = first_blocks(1100);
+    let now = time_of(&all[1099]);
+    let mut node = stalled(&all, now);
+    node.received(0, "block", &all[1].encode(), now + 1999).unwrap();
+    // Those who wait notice it anew.
+    node.tick(now + 1999);
+    node.tick(now + 3999);
+    assert!(who_got(&hear(&mut node, now + 3999), "DROP").is_empty());
+    node.tick(now + 4000);
+    assert_eq!(who_got(&hear(&mut node, now + 4000), "DROP"), [0]);
 }
 
 #[test]
@@ -592,6 +642,15 @@ fn a_block_has_to_come_in_time() {
     played.say("block", &all[0].encode(), now + 9 * MINUTE);
     assert!(!names(&played.tick(now + 19 * MINUTE)).contains(&"DROP"));
     assert!(names(&played.tick(now + 19 * MINUTE + 1)).contains(&"DROP"));
+    // Each other peer that delivers too gives five more.
+    let mut node = node(REGTEST, 0);
+    join(&mut node, 1, false, &all, now);
+    join(&mut node, 2, false, &all, now);
+    assert_eq!(asked(&hear(&mut node, now)).len(), 2);
+    node.tick(now + 15 * MINUTE);
+    assert!(who_got(&hear(&mut node, now + 15 * MINUTE), "DROP").is_empty());
+    node.tick(now + 15 * MINUTE + 1);
+    assert_eq!(who_got(&hear(&mut node, now), "DROP"), [1, 2]);
 }
 
 #[test]
@@ -718,6 +777,11 @@ fn two_rounds_of_headers() {
     assert!(progress.ready == all[100..1499] && progress.next == hash(2498));
     let progress = low.go_on(start, &all[2499..2600], true).unwrap();
     assert!(progress.ready == all[1499..2600] && progress.next.is_none());
+
+    // More may come than in the first round, once there is enough work.
+    let mut low = begin(1 << 30, 5002);
+    low.go_on(start, &all[..2500], true).unwrap();
+    assert_eq!(low.go_on(start, &all, true).unwrap().ready.len(), 3000);
 
     // Another chain than in the first round is noticed before its headers are ready.
     let mut low = begin(1 << 30, 5002);
@@ -869,4 +933,190 @@ fn over_sockets() {
         };
         assert!([ErrorKind::UnexpectedEof, ErrorKind::ConnectionReset].contains(&end), "{end:?}");
     }
+}
+
+#[test]
+fn whom_we_ask() {
+    let all = first_blocks(10);
+    let now = time_of(&all[9]);
+    // Far behind the clock, we load from those that we chose, if there are any.
+    let late = now + 2 * DAY;
+    let mut node = node(REGTEST, 0);
+    join(&mut node, 1, false, &all[..4], late);
+    join(&mut node, 2, true, &all, late);
+    assert_eq!(asked(&hear(&mut node, late)).keys().copied().collect::<Vec<u64>>(), [1]);
+    let mut node = self::node(REGTEST, 0);
+    join(&mut node, 2, true, &all, late);
+    assert_eq!(asked(&hear(&mut node, late)).len(), 1);
+    // Near the clock, we load from all, and ask all what they have.
+    let mut node = self::node(REGTEST, 0);
+    load(&mut node, &all[..5]);
+    join(&mut node, 1, false, &[], now);
+    join(&mut node, 2, true, &[], now);
+    let heard = hear(&mut node, now);
+    assert_eq!(who_got(&heard, "getheaders"), [1, 2]);
+    // Two best blocks with the same work are both of interest.
+    let side = blocks(&all[4].header, 5, 1, 9);
+    node.received(2, "headers", &headers_of(&all[5..6]), now).unwrap();
+    node.received(2, "headers", &headers_of(&side), now).unwrap();
+    assert_eq!(asked(&hear(&mut node, now))[&2], [all[5].header.hash(), side[0].header.hash()]);
+
+    // A chain with too little work is of none, even if we know it.
+    for (least, count) in [(22, 1), (23, 0)] {
+        let mut node = self::node(strict(least), 0);
+        let headers: Vec<Header> = all.iter().map(|block| block.header).collect();
+        node.chain.accept_headers(&headers, now / 1000).unwrap();
+        join(&mut node, 1, false, &all, now);
+        assert_eq!(asked(&hear(&mut node, now)).len(), count);
+    }
+}
+
+#[test]
+fn news_from_those_we_do_not_sync_from() {
+    // Peer 1 is the one that we have asked for all headers. The others may bring news, each once.
+    let now = START + 2 * DAY;
+    let mut node = node(REGTEST, 0);
+    for id in 1..5 {
+        join(&mut node, id, true, &[], now);
+    }
+    assert_eq!(who_got(&hear(&mut node, now), "getheaders"), [1]);
+    for (id, hash, expected) in [(2, 7, vec![2]), (2, 8, vec![]), (3, 7, vec![]), (3, 8, vec![3]), (4, 8, vec![])] {
+        node.received(id, "inv", &write_items(&[(MSG_BLOCK, [hash; 32])]), now).unwrap();
+        assert_eq!(who_got(&hear(&mut node, now), "getheaders"), expected);
+    }
+}
+
+#[test]
+fn news_only_when_we_know_better() {
+    let all = first_blocks(6);
+    let now = time_of(&all[5]);
+    for (network, now, expected) in [
+        (REGTEST, now, vec![1]),
+        (REGTEST, now + DAY + MINUTE, vec![]),
+        (strict(14), now, vec![1]),
+        (strict(15), now, vec![]),
+    ] {
+        let mut node = node(network, 0);
+        load(&mut node, &all[..5]);
+        join(&mut node, 1, true, &[], now);
+        // This one isn't through with the handshake.
+        node.connected(2, true, now);
+        node.received(2, "version", &version(12).encode(), now).unwrap();
+        join(&mut node, 3, true, &[], now);
+        hear(&mut node, now);
+        node.chain.accept_headers(&[all[5].header], now / 1000).unwrap();
+        node.received(3, "headers", &headers_of(&all[5..]), now).unwrap();
+        node.received(3, "block", &all[5].encode(), now).unwrap();
+        assert_eq!(height(&node), 6);
+        assert_eq!(who_got(&hear(&mut node, now), "inv"), expected);
+    }
+}
+
+#[test]
+fn forks_from_long_ago() {
+    let all = first_blocks(300);
+    let now = time_of(&all[299]);
+    let mut node = node(REGTEST, 0);
+    load(&mut node, &all);
+    let mut played = Played::new(node, true, now);
+    for (parent, is_stored) in [(154, false), (155, true)] {
+        let side = blocks(&all[parent - 1].header, parent as u32, 1, 4);
+        played.say("headers", &headers_of(&side), now);
+        played.say("block", &side[0].encode(), now);
+        let found = played.node.chain.find(&side[0].header.hash());
+        assert_eq!(found.is_some(), is_stored);
+        // Nobody asked for the block itself, and it isn't better than what we have.
+        assert!(found.is_none_or(|at| !played.node.chain.entry(at).has_block()));
+    }
+    assert!(played.is_there());
+    // Old headers that we know tell us what the peer has.
+    let mut node = self::node(REGTEST, 0);
+    load(&mut node, &all);
+    let mut played = Played::new(node, true, now);
+    assert_eq!(names(&played.say("headers", &headers_of(&all[..5]), now)), ["sendheaders"]);
+}
+
+#[test]
+fn blocks_that_left_the_best_chain() {
+    let all = first_blocks(10);
+    let side = blocks(&all[4].header, 5, 6, 1);
+    let mut node = node(REGTEST, 0);
+    load(&mut node, &all);
+    load(&mut node, &side);
+    let now = time_of(&side[5]);
+    let mut played = Played::new(node, true, now);
+    let wanted = write_items(&[(MSG_BLOCK | WITNESS, all[9].header.hash())]);
+    assert_eq!(played.say("getdata", &wanted, now), [("block".to_string(), all[9].encode())]);
+    // Thirty days later it is gone.
+    for (seconds, count) in [(30 * 24 * 60 * 60 - 1, 1), (30 * 24 * 60 * 60, 0)] {
+        let mut last = blocks(&side[5].header, 11, 1, 1)[0].clone();
+        last.header.time = all[9].header.time + seconds;
+        last.header = seal(last.header);
+        let mut node = self::node(REGTEST, 0);
+        [&all[..], &side, &[last]].iter().for_each(|blocks| load(&mut node, blocks));
+        let mut played = Played::new(node, true, now);
+        assert_eq!(played.say("getdata", &wanted, now).len(), count);
+    }
+}
+
+#[test]
+fn a_bad_block_is_not_asked_for_again() {
+    let all = first_blocks(5);
+    let mut rich = blocks(&all[4].header, 5, 1, 2)[0].clone();
+    rich.txs[0].outputs[0].value += 1;
+    rich.header.merkle_root = rich.txs[0].txid();
+    rich.header = seal(rich.header);
+    let next = blocks(&rich.header, 6, 2, 2);
+    let now = time_of(&next[1]);
+    let mut node = node(REGTEST, 0);
+    load(&mut node, &all);
+    join(&mut node, 1, false, &[&[rich.clone()], &next[..]].concat(), now);
+    assert_eq!(asked(&hear(&mut node, now))[&1].len(), 3);
+    for block in [&rich, &next[0], &next[1]] {
+        node.received(1, "block", &block.encode(), now).unwrap();
+    }
+    node.tick(now);
+    assert!(asked(&hear(&mut node, now)).is_empty());
+    assert_eq!(height(&node), 5);
+    // Others may not know, and stay when they tell of it. But a new block on top of it is their fault.
+    join(&mut node, 2, true, &[rich], now);
+    assert_eq!(node.count(true), 1);
+    node.received(2, "headers", &headers_of(&blocks(&next[1].header, 8, 1, 2)), now).unwrap();
+    assert_eq!(node.count(true), 0);
+}
+
+#[test]
+fn once_caught_up_there_is_no_hurry() {
+    let all = first_blocks(5);
+    let now = time_of(&all[4]);
+    let mut node = node(REGTEST, 0);
+    join(&mut node, 1, false, &all, now);
+    for block in &all {
+        node.received(1, "block", &block.encode(), now).unwrap();
+    }
+    hear(&mut node, now);
+    let later = now + 3 * DAY;
+    join(&mut node, 2, false, &[], later);
+    for minute in 0..60 {
+        node.tick(later + minute * MINUTE);
+        assert!(who_got(&hear(&mut node, later + minute * MINUTE), "DROP").is_empty());
+    }
+}
+
+#[test]
+fn no_more_callers_than_there_is_room_for() {
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || crate::net::run(node(REGTEST, 0), Some(listener), &[]));
+    let mut callers: Vec<TcpStream> = (0..190).map(|_| TcpStream::connect(address).unwrap()).collect();
+    let mut last = callers.pop().unwrap();
+    last.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    assert_eq!(last.read(&mut [0; 1]).unwrap(), 0);
+    // The one before is still there, as nobody has spoken yet.
+    let mut stays = callers.pop().unwrap();
+    stays.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    assert!(stays.read(&mut [0; 1]).is_err());
 }
