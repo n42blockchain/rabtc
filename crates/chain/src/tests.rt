@@ -653,13 +653,70 @@ fn time_that_work_takes() {
     assert!(takes_longer(&one, &add(&one, &one), bits, 599) && !takes_longer(&one, &one, bits, 0));
 }
 
+/// What differs between the networks, as Core 32.2 has it in `kernel/chainparams.cpp`. The first blocks have their own test.
 #[test]
-fn assumed_blocks_are_those_of_core() {
-    let hashes = [MAIN, TESTNET4, SIGNET].map(|network| shown(&network.assumed_valid.unwrap()));
-    assert_eq!(hashes[0], "00000000000000000000748969ec33043c0e52a763c6dd5193861f559f2c72e3");
-    assert_eq!(hashes[1], "0000000021df65b91665a342e26ceb05e54826ad7d8fcd40316230058fa3b865");
-    assert_eq!(hashes[2], "00000002a5e0ba0498f1e9f4591af0b66b63c654665efe65206fd0ae7bbaf923");
-    assert!(REGTEST.assumed_valid.is_none());
+fn networks_are_those_of_core() {
+    let (days, most) = (24 * 60 * 60, "00000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+    let shown_all = |network: Network| {
+        (
+            (network.name, network.magic, network.port, network.sync_period, network.sync_buffer),
+            (network.prefixes.key_hash, network.prefixes.script_hash, network.prefixes.segwit),
+            [hex(&network.min_work), network.assumed_valid.as_ref().map_or(String::new(), shown), hex(&network.limit)],
+            [network.bip34, network.bip65, network.bip66, network.csv, network.segwit, network.halving, network.timespan],
+            (network.allows_easy, network.bip94, network.never_changes, network.challenge),
+        )
+    };
+    let owned = |texts: [&str; 3]| texts.map(str::to_string);
+    let main = (
+        ("main", [0xf9, 0xbe, 0xb4, 0xd9], 8333, 649, 15_400),
+        (0, 5, "bc"),
+        owned([
+            "000000000000000000000000000000000000000145ec036acc5ba740052af1a0",
+            "00000000000000000000748969ec33043c0e52a763c6dd5193861f559f2c72e3",
+            most,
+        ]),
+        [227_931, 388_381, 363_725, 419_328, 481_824, 210_000, 14 * days],
+        (false, false, false, None),
+    );
+    assert_eq!(shown_all(MAIN), main);
+    let testnet4 = (
+        ("testnet4", [0x1c, 0x16, 0x3f, 0x28], 48_333, 616, 16_199),
+        (111, 196, "tb"),
+        owned([
+            "000000000000000000000000000000000000000000000e346a558455ade8eca9",
+            "0000000021df65b91665a342e26ceb05e54826ad7d8fcd40316230058fa3b865",
+            most,
+        ]),
+        [1, 1, 1, 1, 1, 210_000, 14 * days],
+        (true, true, false, None),
+    );
+    assert_eq!(shown_all(TESTNET4), testnet4);
+    let challenge = "512103ad5e0edad18cb1f0fc0d28a3d4f1f3e445640337489abb10404f2d1e086be430210359ef5021964fe22d6f8e05b2463c9540ce96883fe3b278760f048f5189f2e6c452ae";
+    let signet = (
+        ("signet", [0x0a, 0x03, 0xcf, 0x40], 38_333, 629, 15_885),
+        (111, 196, "tb"),
+        owned([
+            "00000000000000000000000000000000000000000000000000001090e9dc1520",
+            "00000002a5e0ba0498f1e9f4591af0b66b63c654665efe65206fd0ae7bbaf923",
+            "00000377ae000000000000000000000000000000000000000000000000000000",
+        ]),
+        [1, 1, 1, 1, 1, 210_000, 14 * days],
+        (false, false, false, Some(challenge)),
+    );
+    assert_eq!(shown_all(SIGNET), signet);
+    let regtest = (
+        ("regtest", [0xfa, 0xbf, 0xb5, 0xda], 18_444, 275, 7_017),
+        (111, 196, "bcrt"),
+        owned([&"0".repeat(64), "", &["7", &"f".repeat(63)].concat()]),
+        [1, 1, 1, 1, 0, 150, days],
+        (true, false, true, None),
+    );
+    assert_eq!(shown_all(REGTEST), regtest);
+    for network in [MAIN, TESTNET4, SIGNET, REGTEST] {
+        assert_eq!(network.easiest, bits_of(&network.limit));
+    }
+    // Core makes the magic of a signet from its challenge.
+    assert_eq!(sha256d(&[&[71], unhex(challenge).unwrap().as_slice()].concat())[..4], SIGNET.magic);
 }
 
 /// A chain with the rules of testnet4 but the work of regtest, of so many headers ten minutes apart.
@@ -1210,6 +1267,31 @@ fn chains_of_headers() {
     assert_eq!(give(&mut chain, &bad), "bad-cb-amount");
     assert_eq!(chain.leading(), [0, 1, 2]);
     assert!(chain.entry(2).was_in_best() && !chain.entry(3).was_in_best());
+
+    // Of two with the same work, the first one leads after it.
+    let (mut chain, _) = grown(REGTEST, 2);
+    let mut beside = |parent: usize, nonce: u32| {
+        let mut header = child(&chain, parent, &[]).header;
+        header.nonce += nonce;
+        chain.accept_headers(&[seal_header(header)], DUMPED).unwrap()[0]
+    };
+    let (first, second, low) = (beside(2, 1000), beside(2, 2000), beside(0, 3000));
+    let mut bad = child(&chain, 1, &[]);
+    bad.txs[0].outputs[0].value += 1;
+    let bad = seal(bad);
+    assert_eq!(give(&mut chain, &bad), GOOD);
+    let mut parent = chain.find(&bad.header.hash()).unwrap();
+    for _ in 0..2 {
+        let next = child(&chain, parent, &[]);
+        parent = chain.accept_headers(&[next.header], DUMPED).unwrap()[0];
+    }
+    assert_eq!(chain.leading().last(), Some(&parent));
+    let next = child(&chain, chain.find(&bad.header.hash()).unwrap(), &[]);
+    assert_eq!(give(&mut chain, &next), "bad-cb-amount");
+    assert!(chain.entry(parent).is_failed && chain.entry(first).work == chain.entry(second).work);
+    assert_eq!(chain.leading(), [0, 1, 2, first]);
+    // The first block was in it from the start, but not one that only follows it.
+    assert!(chain.entry(0).was_in_best() && !chain.entry(low).was_in_best() && !chain.entry(first).was_in_best());
 }
 
 #[test]
