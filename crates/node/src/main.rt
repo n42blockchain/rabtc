@@ -1,13 +1,19 @@
 #![dialect(Rust)]
 
-//! The node: `node -datadir=FOLDER [-chain=NAME] [-port=NUMBER] [-connect=ADDRESS:PORT]...`, with the names of Core.
+//! The node: `node -datadir=FOLDER [-chain=NAME] [-port=NUMBER] [-rpcport=NUMBER] [-connect=ADDRESS:PORT]...`, with the names of Core.
 //!
-//! It only calls the addresses that it is told, and takes callers from this computer only.
+//! It only calls the addresses that it is told, and takes callers from this computer only. Who may read `.cookie` in
+//! the folder may ask it questions.
 
 use chain::{Chain, Network, MAIN, REGTEST, SIGNET, TESTNET4};
-use peer::{net, Peers};
-use std::io::Read;
+use base::hex;
+use peer::net::{self, Event};
+use peer::Peers;
+use rpc::{answer, call, http, Trouble};
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::os::unix::fs::OpenOptionsExt;
+use std::sync::mpsc::{channel, Sender};
 use store::disk::{DiskError, Folder};
 
 /// A snapshot of the coins follows so many bytes of the log.
@@ -17,11 +23,12 @@ struct Settings {
     folder: String,
     network: Network,
     port: u16,
+    rpc_port: u16,
     targets: Vec<SocketAddr>,
 }
 
 fn settings(arguments: impl Iterator<Item = String>) -> Result<Settings, String> {
-    let (mut folder, mut network, mut port, mut targets) = (None, REGTEST, None, Vec::new());
+    let (mut folder, mut network, mut port, mut rpc_port, mut targets) = (None, REGTEST, None, None, Vec::new());
     for argument in arguments {
         let wrong = || format!("can't use {argument}");
         let (name, value) = argument.split_once('=').ok_or_else(wrong)?;
@@ -37,11 +44,71 @@ fn settings(arguments: impl Iterator<Item = String>) -> Result<Settings, String>
                 }
             }
             "-port" => port = Some(value.parse().map_err(|_| wrong())?),
+            "-rpcport" => rpc_port = Some(value.parse().map_err(|_| wrong())?),
             "-connect" => targets.push(value.parse().map_err(|_| wrong())?),
             _ => return Err(wrong()),
         }
     }
-    Ok(Settings { folder: folder.ok_or("-datadir is missing")?, network, port: port.unwrap_or(network.port), targets })
+    let folder = folder.ok_or("-datadir is missing")?;
+    // In Core it is the one below for each network.
+    let rpc_port = rpc_port.unwrap_or(network.port - 1);
+    Ok(Settings { folder, network, port: port.unwrap_or(network.port), rpc_port, targets })
+}
+
+fn random() -> std::io::Result<[u8; 32]> {
+    let mut bytes = [0; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn listen(port: u16) -> Result<TcpListener, String> {
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    TcpListener::bind(address).map_err(|error| format!("{address}: {error}"))
+}
+
+/// Writes a new password where only the owner can read it, in the form of Core's file.
+fn write_cookie(path: &str) -> std::io::Result<String> {
+    let secret = format!("__cookie__:{}", hex(&random()?));
+    if let Err(error) = std::fs::remove_file(path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(error);
+        }
+    }
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+    file.write_all(secret.as_bytes())?;
+    Ok(secret)
+}
+
+/// Answers questions in the loop of the node, one at a time.
+fn serve(listener: TcpListener, secret: &str, events: Sender<Event<Folder>>) {
+    let since = net::now();
+    http::listen(listener, http::authorization(secret), move |text| {
+        let mut is_stopping = false;
+        let reply = answer(text, &mut |method, params| {
+            let (sender, result) = channel();
+            let is_stop = method == "stop";
+            let task = move |peers: &mut Peers<Folder>| {
+                let result = match call(peers, since, net::now(), &method, params) {
+                    Ok(result) => Ok(result),
+                    Err(Trouble::Fault(fault)) => Err(fault),
+                    Err(Trouble::Disk(error)) => return Err(error),
+                };
+                // The caller may have left.
+                let _ = sender.send(result);
+                Ok(())
+            };
+            let _ = events.send(Event::Task(Box::new(task)));
+            // Without an answer, the node is about to end.
+            let result = result.recv().unwrap_or_else(|_| Err(rpc::Fault { code: -1, text: "Shutting down".to_string() }));
+            is_stopping |= is_stop && result.is_ok();
+            result
+        });
+        let events = events.clone();
+        let stop: Box<dyn FnOnce()> = Box::new(move || {
+            let _ = events.send(Event::Stop);
+        });
+        (reply, is_stopping.then_some(stop))
+    })
 }
 
 fn run() -> Result<(), String> {
@@ -52,12 +119,16 @@ fn run() -> Result<(), String> {
     }
     let folder = Folder::open(&settings.folder).map_err(|error| format!("{}: {error:?}", settings.folder))?;
     let chain = Chain::open(folder, settings.network, SNAPSHOT_EVERY).map_err(|error| format!("{error:?}"))?;
-    let mut seed = [0; 32];
-    std::fs::File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut seed)).map_err(|error| error.to_string())?;
-    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, settings.port));
-    let listener = TcpListener::bind(address).map_err(|error| format!("{address}: {error}"))?;
-    let error = net::run(Peers::new(chain, seed), Some(listener), &settings.targets);
-    Err(format!("the disk failed: {error:?}"))
+    let peers = Peers::new(chain, random().map_err(|error| error.to_string())?);
+    let (listener, rpc_listener) = (listen(settings.port)?, listen(settings.rpc_port)?);
+    let cookie = format!("{}/.cookie", settings.folder);
+    let secret = write_cookie(&cookie).map_err(|error| format!("{cookie}: {error}"))?;
+    let (events, inbox) = channel();
+    let its_events = events.clone();
+    std::thread::spawn(move || serve(rpc_listener, &secret, its_events));
+    let result = net::run(peers, Some(listener), &settings.targets, (events, inbox));
+    let _ = std::fs::remove_file(&cookie);
+    result.map_err(|error| format!("the disk failed: {error:?}"))
 }
 
 fn main() {
