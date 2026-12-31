@@ -1,0 +1,149 @@
+//! Signatures as the scripts check them: ECDSA with all the forms that Bitcoin ever took, and BIP 340's with the
+//! tweaks of BIP 341.
+
+use crate::{tagged, Hash};
+use secp::curve::{digits, Curve, Point, Term, DIGITS, WINDOW};
+use secp::number::{words_of, Number, Prime, Words};
+use secp::PublicKey;
+use std::sync::OnceLock;
+
+/// secp256k1 once more, as `secp` keeps its own to itself.
+#[derive(Clone, Copy)]
+struct Koblitz;
+#[derive(Clone, Copy)]
+struct Base;
+#[derive(Clone, Copy)]
+struct Order;
+
+impl Prime for Base {
+    const PRIME: Words = [0xffff_fffe_ffff_fc2f, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff];
+    const NEGATED_INVERSE: u64 = 0xd838_091d_d225_3531;
+    const SQUARE: Words = [0xac91_b0be_0a72_44f9, 0xb642_1533_2a7f_3bb9, 0x9606_e13d_0c05_28c7, 0x35c2_3d44_9f71_4620];
+}
+
+impl Prime for Order {
+    const PRIME: Words = [0xbfd2_5e8c_d036_4141, 0xbaae_dce6_af48_a03b, 0xffff_ffff_ffff_fffe, 0xffff_ffff_ffff_ffff];
+    const NEGATED_INVERSE: u64 = 0x4b0d_ff66_5588_b13f;
+    const SQUARE: Words = [0x896c_f214_67d7_d140, 0x7414_96c2_0e7c_f878, 0xe697_f5e4_5bcd_07c6, 0x9d67_1cd5_81c6_9bc5];
+}
+
+impl Curve for Koblitz {
+    type Base = Base;
+    type Order = Order;
+    const HAS_MINUS_THREE: bool = false;
+    const B: Words = [7, 0, 0, 0];
+    const GENERATOR: [Words; 2] = [
+        [0x59f2_815b_16f8_1798, 0x029b_fcdb_2dce_28d9, 0x55a0_6295_ce87_0b07, 0x79be_667e_f9dc_bbac],
+        [0x9c47_d08f_fb10_d4b8, 0xfd17_b448_a685_5419, 0x5da4_fbfc_0e11_08a8, 0x483a_da77_26a3_c465],
+    ];
+}
+
+/// a G + b P.
+fn sum(a: Number<Order>, b: Number<Order>, point: &Point<Koblitz>) -> Point<Koblitz> {
+    static GENERATOR: OnceLock<Vec<Point<Koblitz>>> = OnceLock::new();
+    const GENERATOR_WINDOW: u32 = 12;
+    let of_generator = GENERATOR.get_or_init(|| Point::generator().multiples(GENERATOR_WINDOW));
+    let terms = [
+        Term { digits: digits(&a.to_words(), GENERATOR_WINDOW), multiples: of_generator },
+        Term { digits: digits(&b.to_words(), WINDOW), multiples: &point.multiples(WINDOW) },
+    ];
+    Point::sum(&terms, DIGITS)
+}
+
+/// The point that a key of 32 bytes stands for, whose y is even.
+fn lift(x: &[u8; 32]) -> Option<Point<Koblitz>> {
+    Point::with_x(Number::from_bytes(x)?, false)
+}
+
+pub fn is_x_only_key(x: &[u8; 32]) -> bool {
+    lift(x).is_some()
+}
+
+/// Whether this is a signature of BIP 340.
+pub fn verify_schnorr(x: &[u8; 32], message: &Hash, signature: &[u8; 64]) -> bool {
+    let check = || {
+        let (mut r, mut s) = ([0u8; 32], [0u8; 32]);
+        r.copy_from_slice(&signature[..32]);
+        s.copy_from_slice(&signature[32..]);
+        let (expected, s) = (Number::<Base>::from_bytes(&r)?, Number::<Order>::from_bytes(&s)?);
+        let challenge = Number::<Order>::from_words(words_of(&tagged("BIP0340/challenge", &[&r, x, message])));
+        let (found, y) = sum(s, challenge.negate(), &lift(x)?).affine()?;
+        Some(!y.is_odd() && found.equals(expected))
+    };
+    check().unwrap_or(false)
+}
+
+/// The output key of BIP 341 for this inner key and the root of the scripts, if there are any, and whether its y is odd.
+pub fn tweak(inner: &[u8; 32], scripts: Option<&Hash>) -> Option<([u8; 32], bool)> {
+    let root: &[u8] = scripts.map_or(&[], |root| root);
+    let tweak = Number::<Order>::from_bytes(&tagged("TapTweak", &[inner, root]))?;
+    let (x, y) = sum(tweak, Number::one(), &lift(inner)?).affine()?;
+    Some((x.to_bytes(), y.is_odd()))
+}
+
+/// A key in one of the forms that libsecp256k1 reads: 33 bytes, 65 bytes, or 65 whose first also tells whether y is odd.
+pub fn read_key(bytes: &[u8]) -> Option<PublicKey> {
+    match (bytes.first()?, bytes.len()) {
+        (2 | 3, 33) => PublicKey::from_bytes(bytes.try_into().ok()?),
+        (4, 65) => PublicKey::from_x_y(bytes[1..].try_into().ok()?),
+        (6 | 7, 65) if bytes[64] & 1 == bytes[0] & 1 => PublicKey::from_x_y(bytes[1..].try_into().ok()?),
+        _ => None,
+    }
+}
+
+/// Whether this signature, without its last byte for the kind of hash, is one of the hash. It may be in any form that
+/// Bitcoin took before BIP 66, and have a high s: rules against these are the scripts' own.
+pub fn verify_ecdsa(key: &[u8], hash: &Hash, signature: &[u8]) -> bool {
+    let check = || {
+        let (r, mut s) = read_loose_der(signature)?;
+        if !secp::is_low(&s) {
+            s = Number::<Order>::from_bytes(&s)?.negate().to_bytes();
+        }
+        let mut both = [0u8; 64];
+        both[..32].copy_from_slice(&r);
+        both[32..].copy_from_slice(&s);
+        Some(read_key(key)?.verify(hash, &both))
+    };
+    check().unwrap_or(false)
+}
+
+/// r and s as `ecdsa_signature_parse_der_lax` in Core's `pubkey.cpp` finds them: with more zeros than needed, lengths in
+/// a longer form, any bytes at the end, a wrong length for the whole, and no sign.
+fn read_loose_der(bytes: &[u8]) -> Option<([u8; 32], [u8; 32])> {
+    let mut rest = bytes.strip_prefix(&[0x30])?;
+    let length = take_byte(&mut rest)?;
+    if length >= 0x80 {
+        rest = rest.get(length as usize - 0x80..)?;
+    }
+    Some((take_integer(&mut rest)?, take_integer(&mut rest)?))
+}
+
+fn take_byte(rest: &mut &[u8]) -> Option<u8> {
+    let (first, others) = rest.split_first()?;
+    *rest = others;
+    Some(*first)
+}
+
+fn take_integer(rest: &mut &[u8]) -> Option<[u8; 32]> {
+    if take_byte(rest)? != 2 {
+        return None;
+    }
+    let mut length = take_byte(rest)? as usize;
+    if length >= 0x80 {
+        let bytes = without_zeros(rest.get(..length - 0x80)?);
+        *rest = &rest[length - 0x80..];
+        if bytes.len() >= 4 {
+            return None;
+        }
+        length = bytes.iter().fold(0, |length, byte| length << 8 | *byte as usize);
+    }
+    let digits = without_zeros(rest.get(..length)?);
+    *rest = &rest[length..];
+    let mut number = [0u8; 32];
+    number.get_mut(32usize.checked_sub(digits.len())?..)?.copy_from_slice(digits);
+    Some(number)
+}
+
+fn without_zeros(bytes: &[u8]) -> &[u8] {
+    &bytes[bytes.iter().take_while(|byte| **byte == 0).count()..]
+}

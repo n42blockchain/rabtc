@@ -5,6 +5,7 @@
 pub mod block;
 pub mod codec;
 pub mod json;
+pub mod key;
 pub mod tx;
 
 use crypto::{ripemd160, sha256, Sha256};

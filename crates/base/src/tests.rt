@@ -3,6 +3,7 @@
 use crate::block::{merkle_root, Block};
 use crate::codec::{read_size, write_size, MAX_SIZE};
 use crate::json::{parse, Json};
+use crate::key::{is_x_only_key, read_key, tweak, verify_ecdsa, verify_schnorr};
 use crate::tx::Tx;
 use crate::{hash160, hex, sha256d, shown, tagged, unhex, Hash};
 use prim::{DecodeError, Reader, Writer};
@@ -157,6 +158,74 @@ fn forms_of_transactions() {
     ] {
         assert!(Tx::decode(&unhex(&wrong).unwrap()).is_err(), "{wrong}");
     }
+}
+
+#[test]
+fn signatures_as_libsecp256k1_judges_them() {
+    let file = file("signatures.txt");
+    let mut counts = [0usize; 4];
+    for line in file.lines() {
+        let words: Vec<&str> = line.split(' ').collect();
+        let is_good = words[words.len() - 1] == "1";
+        match words[0] {
+            "ecdsa" => {
+                let (key, signature) = (unhex(words[1]).unwrap(), unhex(words[3]).unwrap());
+                assert_eq!(verify_ecdsa(&key, &array(words[2]), &signature), is_good, "{line}");
+                counts[is_good as usize] += 1;
+            }
+            "schnorr" => {
+                assert_eq!(verify_schnorr(&array(words[1]), &array(words[2]), &array(words[3])), is_good, "{line}");
+                counts[2] += 1;
+            }
+            _ => {
+                let expected = if words[3] == "-" { None } else { Some((array(words[3]), is_good)) };
+                assert_eq!(tweak(&array(words[1]), Some(&array(words[2]))), expected, "{line}");
+                counts[3] += 1;
+            }
+        }
+    }
+    assert_eq!(counts, [530, 670, 200, 100]);
+}
+
+#[test]
+fn schnorr_of_bip_340() {
+    let file = file("bip340_test_vectors.csv");
+    let mut count = 0;
+    for line in file.lines().skip(1) {
+        let words: Vec<&str> = line.split(',').collect();
+        // The scripts only sign hashes.
+        if words[4].len() == 64 {
+            let found = verify_schnorr(&array(words[2]), &array(words[4]), &array(words[5]));
+            assert_eq!(found, words[6] == "TRUE", "{line}");
+            count += 1;
+        }
+    }
+    assert_eq!(count, 15);
+}
+
+#[test]
+fn keys_have_three_forms() {
+    let generator = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    let y = "483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8";
+    let read = |text: String| read_key(&unhex(&text).unwrap()).map(|key| hex(&key.to_bytes()));
+    let short = Some(format!("02{generator}"));
+    assert_eq!(read(format!("02{generator}")), short);
+    assert_eq!(read(format!("04{generator}{y}")), short);
+    assert_eq!(read(format!("06{generator}{y}")), short);
+    for wrong in [
+        String::new(),
+        format!("07{generator}{y}"),
+        format!("05{generator}{y}"),
+        format!("02{generator}{y}"),
+        format!("04{generator}"),
+        format!("00{generator}"),
+        format!("04{generator}{generator}"),
+        format!("02{}", "ff".repeat(32)),
+    ] {
+        assert_eq!(read(wrong), None);
+    }
+    assert!(is_x_only_key(&array(generator)));
+    assert!(!is_x_only_key(&[0xff; 32]));
 }
 
 #[test]
