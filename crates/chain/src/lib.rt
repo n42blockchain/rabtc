@@ -8,6 +8,7 @@ mod check;
 mod coins;
 mod network;
 mod signet;
+mod table;
 mod work;
 
 pub use chain::{Chain, Entry, Fail, MAX_TIMEWARP};

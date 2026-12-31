@@ -111,14 +111,23 @@ fn serve(listener: TcpListener, secret: &str, events: Sender<Event<Folder>>) {
     })
 }
 
+fn create(path: &str) -> Result<(), String> {
+    match Folder::create(path) {
+        Ok(()) | Err(DiskError::Exists) => Ok(()),
+        Err(error) => Err(format!("{path}: {error:?}")),
+    }
+}
+
+fn open(path: &str) -> Result<Folder, String> {
+    create(path)?;
+    Folder::open(path).map_err(|error| format!("{path}: {error:?}"))
+}
+
 fn run() -> Result<(), String> {
     let settings = settings(std::env::args().skip(1))?;
-    match Folder::create(&settings.folder) {
-        Ok(()) | Err(DiskError::Exists) => {}
-        Err(error) => return Err(format!("{}: {error:?}", settings.folder)),
-    }
-    let folder = Folder::open(&settings.folder).map_err(|error| format!("{}: {error:?}", settings.folder))?;
-    let chain = Chain::open(folder, settings.network, SNAPSHOT_EVERY).map_err(|error| format!("{error:?}"))?;
+    create(&settings.folder)?;
+    let disks = [open(&format!("{}/chain", settings.folder))?, open(&format!("{}/coins", settings.folder))?];
+    let chain = Chain::open(disks, settings.network, SNAPSHOT_EVERY).map_err(|error| format!("{error:?}"))?;
     let peers = Peers::new(chain, random().map_err(|error| error.to_string())?);
     let (listener, rpc_listener) = (listen(settings.port)?, listen(settings.rpc_port)?);
     let cookie = format!("{}/.cookie", settings.folder);

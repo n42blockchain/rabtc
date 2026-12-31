@@ -2,14 +2,17 @@
 
 use crate::check::{check_witnesses, commitment};
 use crate::signet::is_solved;
+use crate::table::Table;
 use crate::work::{is_enough, work_of};
 use crate::*;
 use base::block::{Block, Header};
 use base::tx::{OutPoint, Tx, TxIn, TxOut, NOWHERE};
 use base::{hex, sha256d, shown, unhex};
+use prim::{Reader, Writer};
 use script::{push_number, MAX_BLOCK_WEIGHT};
-use store::disk::Disk;
-use store::faulty::FaultyDisk;
+use std::collections::BTreeMap;
+use store::disk::{Disk, DiskError};
+use store::faulty::{FaultyDisk, Random};
 use store::log::LogError;
 
 /// When Core ran `feature_block.py`.
@@ -24,8 +27,57 @@ fn number(hash: &str) -> [u8; 32] {
     unhex(hash).unwrap().try_into().unwrap()
 }
 
-fn open(network: Network) -> Chain<FaultyDisk> {
-    Chain::open(FaultyDisk::new(1), network, 1 << 30).unwrap()
+/// One simulated disk as two, for the log and the table, so that both crash at once.
+struct Side(FaultyDisk, bool);
+
+impl Disk for Side {
+    fn list(&self) -> Result<Vec<String>, DiskError> {
+        Ok(self.0.list()?.into_iter().filter(|name| name.starts_with("table-") == self.1).collect())
+    }
+    fn length(&self, name: &str) -> Result<u64, DiskError> {
+        self.0.length(name)
+    }
+    fn read_at(&self, name: &str, offset: u64, count: usize) -> Result<Vec<u8>, DiskError> {
+        self.0.read_at(name, offset, count)
+    }
+    fn create(&mut self, name: &str) -> Result<(), DiskError> {
+        self.0.create(name)
+    }
+    fn write_at(&mut self, name: &str, offset: u64, bytes: &[u8]) -> Result<(), DiskError> {
+        self.0.write_at(name, offset, bytes)
+    }
+    fn sync(&mut self, name: &str) -> Result<(), DiskError> {
+        self.0.sync(name)
+    }
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), DiskError> {
+        self.0.rename(from, to)
+    }
+    fn remove(&mut self, name: &str) -> Result<(), DiskError> {
+        self.0.remove(name)
+    }
+    fn sync_names(&mut self) -> Result<(), DiskError> {
+        self.0.sync_names()
+    }
+    fn close(&mut self, name: &str) {
+        self.0.close(name)
+    }
+    fn random(&mut self) -> Result<[u8; 32], DiskError> {
+        self.0.random()
+    }
+}
+
+fn sides(disk: &FaultyDisk) -> [Side; 2] {
+    [false, true].map(|is_table| Side(disk.clone(), is_table))
+}
+
+fn all_coins<D: Disk>(chain: &Chain<D>) -> Vec<(OutPoint, Coin)> {
+    let mut all = Vec::new();
+    chain.coins().for_each(|from, coin| all.push((from, coin))).unwrap();
+    all
+}
+
+fn open(network: Network) -> Chain<Side> {
+    Chain::open(sides(&FaultyDisk::new(1)), network, 1 << 30).unwrap()
 }
 
 fn reason<T: std::fmt::Debug>(result: Result<T, Fail>) -> String {
@@ -67,7 +119,7 @@ fn recorded_network() -> Network {
 
 /// All coins in order, so that two sets can be compared.
 fn coins<D: Disk>(chain: &Chain<D>) -> [u8; 32] {
-    let mut all: Vec<Vec<u8>> = chain.coins().iter().map(|(from, coin)| format!("{from:?} {coin:?}").into_bytes()).collect();
+    let mut all: Vec<Vec<u8>> = all_coins(chain).iter().map(|(from, coin)| format!("{from:?} {coin:?}").into_bytes()).collect();
     all.sort();
     sha256d(&all.concat())
 }
@@ -273,7 +325,7 @@ const LATER: std::ops::Range<usize> = 185..187;
 #[test]
 fn verdicts_of_feature_block() {
     let disk = FaultyDisk::new(1);
-    let mut chain = Chain::open(disk.clone(), recorded_network(), 1 << 20).unwrap();
+    let mut chain = Chain::open(sides(&disk), recorded_network(), 1 << 20).unwrap();
     for (row, block) in recorded().iter().enumerate() {
         if !LATER.contains(&row) {
             replay(&mut chain, block, DUMPED);
@@ -281,7 +333,7 @@ fn verdicts_of_feature_block() {
     }
     let last = state(&chain);
     drop(chain);
-    let chain = Chain::open(disk, recorded_network(), 1 << 20).unwrap();
+    let chain = Chain::open(sides(&disk), recorded_network(), 1 << 20).unwrap();
     assert!(state(&chain) == last);
 }
 
@@ -299,7 +351,7 @@ fn crashes(part: u64, restart: fn(&FaultyDisk)) {
     // Up to the first spends, reorgs and refusals.
     let blocks = &recorded()[..154];
     let first = 98;
-    let open = |disk: &FaultyDisk| Chain::open(disk.clone(), recorded_network(), 1 << 13);
+    let open = |disk: &FaultyDisk| Chain::open(sides(&disk), recorded_network(), 1 << 13);
     let mut states = Vec::new();
     let disk = FaultyDisk::new(part);
     let mut chain = open(&disk).unwrap();
@@ -413,7 +465,7 @@ fn seal(mut block: Block) -> Block {
 }
 
 /// A block on top of `parent` with these transactions after the coinbase, a minute later.
-fn child(chain: &Chain<FaultyDisk>, parent: usize, txs: &[Tx]) -> Block {
+fn child(chain: &Chain<Side>, parent: usize, txs: &[Tx]) -> Block {
     let entry = chain.entry(parent);
     let mut all = vec![coinbase(entry.height + 1, chain.network().subsidy(entry.height + 1))];
     all.extend_from_slice(txs);
@@ -431,14 +483,14 @@ fn commit(mut block: Block) -> Block {
     seal(block)
 }
 
-fn give(chain: &mut Chain<FaultyDisk>, block: &Block) -> String {
+fn give(chain: &mut Chain<Side>, block: &Block) -> String {
     reason(chain.accept_block(block, true, DUMPED))
 }
 
 const GOOD: &str = "Ok(true)";
 
 /// A chain with this many blocks, whose coinbases it gives by height.
-fn grown(network: Network, count: u32) -> (Chain<FaultyDisk>, Vec<Tx>) {
+fn grown(network: Network, count: u32) -> (Chain<Side>, Vec<Tx>) {
     let mut chain = open(network);
     let mut coinbases = vec![network.genesis().txs[0].clone()];
     for _ in 0..count {
@@ -496,7 +548,7 @@ fn seal_header(mut header: Header) -> Header {
 }
 
 /// A chain with the rules of testnet4 but the work of regtest, of so many headers ten minutes apart.
-fn headers_only(network: Network, count: usize) -> Chain<FaultyDisk> {
+fn headers_only(network: Network, count: usize) -> Chain<Side> {
     let mut chain = open(network);
     let mut headers: Vec<Header> = Vec::new();
     let mut previous = chain.entry(0).header;
@@ -672,7 +724,7 @@ fn locks_in_blocks() {
 fn witnesses_of_a_block() {
     let (mut chain, coinbases) = grown(Network { segwit: 102, ..REGTEST }, 100);
     let whole = coinbases[1].outputs[0].value;
-    let with = |chain: &Chain<FaultyDisk>, from: &Tx| {
+    let with = |chain: &Chain<Side>, from: &Tx| {
         let mut tx = pay(vec![spend(from, 0)], whole);
         tx.outputs[0].script = [[0x00, 0x20].as_slice(), &base::sha256d(b"")].concat();
         tx.inputs[0].witness = vec![vec![1]];
@@ -688,7 +740,7 @@ fn witnesses_of_a_block() {
 
     let plain = child(&chain, chain.tip(), &[]);
     let good = commit(plain.clone());
-    let refused = |chain: &mut Chain<FaultyDisk>, change: &dyn Fn(&mut Block), expected: &str| {
+    let refused = |chain: &mut Chain<Side>, change: &dyn Fn(&mut Block), expected: &str| {
         let mut block = good.clone();
         change(&mut block);
         assert_eq!(give(chain, &block), expected);
@@ -737,7 +789,7 @@ fn blocks_out_of_order() {
     let blocks: Vec<Block> = source.best()[1..].iter().map(|at| source.block(*at).unwrap()).collect();
     let headers: Vec<Header> = blocks.iter().map(|block| block.header).collect();
     let disk = FaultyDisk::new(1);
-    let mut chain = Chain::open(disk.clone(), REGTEST, 700).unwrap();
+    let mut chain = Chain::open(sides(&disk), REGTEST, 700).unwrap();
     assert_eq!(give(&mut chain, &blocks[3]), "prev-blk-not-found");
     chain.accept_headers(&headers, DUMPED).unwrap();
     for at in [7, 3, 1, 2, 5] {
@@ -746,7 +798,7 @@ fn blocks_out_of_order() {
         assert_eq!(give(&mut chain, &blocks[at]), "Ok(false)");
         // What waits survives, in the log and in a snapshot.
         drop(chain);
-        chain = Chain::open(disk.clone(), REGTEST, 700).unwrap();
+        chain = Chain::open(sides(&disk), REGTEST, 700).unwrap();
     }
     assert_eq!(give(&mut chain, &blocks[0]), GOOD);
     assert_eq!(chain.best().len(), 5);
@@ -817,10 +869,10 @@ fn many_spent_coins() {
             inputs.push(TxIn { from: OutPoint { txid, index }, script: Vec::new(), sequence: 0, witness: Vec::new() });
         }
     }
-    let before = chain.coins().len();
+    let before = all_coins(&chain).len();
     let block = child(&chain, chain.tip(), &[pay(inputs, 0)]);
     assert_eq!(give(&mut chain, &block), GOOD);
-    assert_eq!(chain.coins().len(), before - 500 + 2);
+    assert_eq!(all_coins(&chain).len(), before - 500 + 2);
     // A better chain on the side brings them back.
     let mut side = child(&chain, chain.find(&block.header.previous).unwrap(), &[]);
     side.header.time += 1;
@@ -828,18 +880,18 @@ fn many_spent_coins() {
     assert_eq!(give(&mut chain, &side), GOOD);
     let next = child(&chain, chain.find(&side.header.hash()).unwrap(), &[]);
     assert_eq!(give(&mut chain, &next), GOOD);
-    assert_eq!(chain.coins().len(), before + 2);
-    assert!(chain.coins().iter().filter(|(_, coin)| coin.output.script == script).count() == 500);
+    assert_eq!(all_coins(&chain).len(), before + 2);
+    assert!(all_coins(&chain).iter().filter(|(_, coin)| coin.output.script == script).count() == 500);
 }
 
 #[test]
 fn another_network() {
     let disk = FaultyDisk::new(1);
-    drop(Chain::open(disk.clone(), REGTEST, 1).unwrap());
-    assert!(matches!(Chain::open(disk, SIGNET, 1), Err(LogError::Corrupt(_))));
+    drop(Chain::open(sides(&disk), REGTEST, 1).unwrap());
+    assert!(matches!(Chain::open(sides(&disk), SIGNET, 1), Err(LogError::Corrupt(_))));
     let disk = FaultyDisk::new(1);
-    drop(Chain::open(disk.clone(), REGTEST, 1 << 20).unwrap());
-    assert!(matches!(Chain::open(disk, SIGNET, 1 << 20), Err(LogError::Corrupt(_))));
+    drop(Chain::open(sides(&disk), REGTEST, 1 << 20).unwrap());
+    assert!(matches!(Chain::open(sides(&disk), SIGNET, 1 << 20), Err(LogError::Corrupt(_))));
 }
 
 #[test]
@@ -887,7 +939,7 @@ fn relative_locks_to_the_second() {
 #[test]
 fn the_first_of_equal_blocks_stays() {
     let disk = FaultyDisk::new(1);
-    let mut chain = Chain::open(disk.clone(), REGTEST, 1).unwrap();
+    let mut chain = Chain::open(sides(&disk), REGTEST, 1).unwrap();
     let first = child(&chain, 0, &[]);
     let mut second = first.clone();
     second.header.time += 1;
@@ -896,7 +948,7 @@ fn the_first_of_equal_blocks_stays() {
     assert_eq!(give(&mut chain, &second), GOOD);
     assert_eq!(state(&chain).0, shown(&first.header.hash()));
     drop(chain);
-    let chain = Chain::open(disk, REGTEST, 1).unwrap();
+    let chain = Chain::open(sides(&disk), REGTEST, 1).unwrap();
     assert_eq!(state(&chain).0, shown(&first.header.hash()));
 }
 
@@ -923,7 +975,7 @@ fn outputs_that_never_become_coins() {
     tx.outputs = scripts.into_iter().map(|script| TxOut { value: 0, script }).collect();
     let block = child(&chain, chain.tip(), &[tx.clone()]);
     assert_eq!(give(&mut chain, &block), GOOD);
-    let is_coin = |index| chain.coins().get(&OutPoint { txid: tx.txid(), index }).is_some();
+    let is_coin = |index| chain.coins().get(&OutPoint { txid: tx.txid(), index }).unwrap().is_some();
     assert_eq!([0, 1, 2, 3, 4].map(is_coin), [true, true, false, false, true]);
 }
 
@@ -961,7 +1013,7 @@ fn chains_of_headers() {
     let mut chain = headers_only(REGTEST, 40);
     assert_eq!(chain.best(), &[0]);
     assert_eq!(chain.leading(), (0..41).collect::<Vec<usize>>().as_slice());
-    let heights = |chain: &Chain<FaultyDisk>, at| {
+    let heights = |chain: &Chain<Side>, at| {
         let known = |hash: &base::Hash| chain.entry(chain.find(hash).unwrap()).height;
         chain.locator(at).iter().map(known).collect::<Vec<u32>>()
     };
@@ -1016,4 +1068,151 @@ fn bits_that_may_follow() {
     assert!(MAIN.may_follow(2016, 0x1c38_7f6f, 0x1d00_e1fd));
     assert!(!MAIN.may_follow(2016, 0x1c38_7f6f, 0x1d00_e1fe));
     assert!(TESTNET4.may_follow(2015, bits, 5));
+}
+
+type Small = Table<FaultyDisk, 8>;
+
+/// Saves the table, and gives what an owner would keep in its snapshot.
+fn save(table: &mut Small) -> Vec<u8> {
+    let mut out = Writer::new();
+    table.save().unwrap();
+    table.write_state(&mut out);
+    table.saved().unwrap();
+    out.finish()
+}
+
+fn all_of(table: &Small) -> Vec<([u8; 8], Vec<u8>)> {
+    let mut all = Vec::new();
+    table.for_each(|key, value| all.push((key, value))).unwrap();
+    all
+}
+
+#[test]
+fn a_table_is_like_a_map() {
+    let (disk, mut random) = (FaultyDisk::new(1), Random::new(7));
+    let mut table: Small = Table::open(disk.clone(), None).unwrap();
+    let mut map: BTreeMap<[u8; 8], Vec<u8>> = BTreeMap::new();
+    let (mut kept, mut most_files) = (Vec::new(), 0);
+    for round in 0..60 {
+        // Many changes and few, so that files are joined and also left alone.
+        for _ in 0..random.below(if round % 3 == 0 { 600 } else { 20 }) {
+            let key = random.below(1500).to_be_bytes();
+            if random.below(3) == 0 {
+                table.remove(key);
+                map.remove(&key);
+            } else {
+                // Some values are longer than a page.
+                let size = if random.below(50) == 0 { 10_000 } else { random.below(60) };
+                let value = vec![random.next() as u8; size as usize];
+                table.insert(key, value.clone(), !map.contains_key(&key));
+                map.insert(key, value);
+            }
+        }
+        for number in 0..1600u64 {
+            let key = number.to_be_bytes();
+            assert!(table.get(&key).unwrap() == map.get(&key).cloned(), "round {round}, key {number}");
+        }
+        assert!(all_of(&table).into_iter().eq(map.clone()));
+        let state = save(&mut table);
+        kept.push((state, map.clone()));
+        most_files = most_files.max(disk.list().unwrap().len());
+        // An owner may have to go back to the snapshot before the last.
+        let back = 1 + random.below(2) as usize;
+        if kept.len() >= 2 && random.below(2) == 0 {
+            kept.truncate(kept.len() + 1 - back);
+            let (state, old) = kept[kept.len() - 1].clone();
+            table = Table::open(disk.clone(), Some(&mut Reader::new(&state))).unwrap();
+            map = old;
+            // The one before that has no files any more.
+            kept = vec![(state, map.clone())];
+        }
+    }
+    assert!((4..20).contains(&most_files), "{most_files}");
+    table = Table::open(disk.clone(), None).unwrap();
+    assert!(all_of(&table).is_empty() && disk.list().unwrap().is_empty());
+}
+
+#[test]
+fn a_table_outlasts_a_power_loss() {
+    for seed in 0..20 {
+        let disk = FaultyDisk::new(seed);
+        let mut table: Small = Table::open(disk.clone(), None).unwrap();
+        table.insert([1; 8], vec![1], true);
+        let state = save(&mut table);
+        disk.restart_after_power_loss();
+        let table = Small::open(disk, Some(&mut Reader::new(&state))).unwrap();
+        assert_eq!(all_of(&table), [([1; 8], vec![1])]);
+    }
+}
+
+#[test]
+fn a_table_forgets_what_is_gone() {
+    let disk = FaultyDisk::new(1);
+    let mut table: Small = Table::open(disk.clone(), None).unwrap();
+    table.insert([1; 8], vec![1], true);
+    table.remove([1; 8]);
+    save(&mut table);
+    assert!(disk.list().unwrap().is_empty());
+    let count = 1000u64;
+    (0..count).for_each(|number| table.insert(number.to_be_bytes(), vec![1], true));
+    save(&mut table);
+    (0..count).for_each(|number| table.remove(number.to_be_bytes()));
+    for _ in 0..3 {
+        save(&mut table);
+        table.insert([1; 8], vec![1], false);
+    }
+    // What is left are the files of the last two snapshots, each with one entry at the most.
+    let names = disk.list().unwrap();
+    assert!(names.len() == 2 && names.iter().all(|name| disk.length(name).unwrap() < 200), "{names:?}");
+}
+
+#[test]
+fn files_that_no_snapshot_needs_go() {
+    let disk = FaultyDisk::new(1);
+    let mut chain = Chain::open(sides(&disk), REGTEST, 1).unwrap();
+    for _ in 0..60 {
+        let block = child(&chain, chain.tip(), &[]);
+        assert_eq!(give(&mut chain, &block), GOOD);
+    }
+    // One for each power of two, and those of the snapshot before.
+    let files = sides(&disk)[1].list().unwrap().len();
+    assert!((2..=12).contains(&files), "{files}");
+}
+
+#[test]
+fn a_coinbase_that_comes_again() {
+    let tx = coinbase(1, COIN);
+    let (txid, from) = (tx.txid(), OutPoint { txid: tx.txid(), index: 0 });
+    let mut coins = Coins::open(FaultyDisk::new(1), None).unwrap();
+    coins.apply(&tx, txid, 1, true);
+    coins.save().unwrap();
+    // As in two blocks of the main network. The first is lost for good.
+    coins.apply(&tx, txid, 2, false);
+    assert_eq!(coins.get(&from).unwrap().unwrap().height, 2);
+    let input = TxIn { from, script: Vec::new(), sequence: 0, witness: Vec::new() };
+    coins.apply(&Tx { version: 1, inputs: vec![input], outputs: Vec::new(), lock_time: 0 }, [1; 32], 3, true);
+    assert!(coins.get(&from).unwrap().is_none());
+}
+
+#[test]
+fn a_table_notices_damage() {
+    let disk = FaultyDisk::new(1);
+    let mut table: Small = Table::open(disk.clone(), None).unwrap();
+    for number in 0..1000u64 {
+        table.insert(number.to_be_bytes(), vec![7; 20], true);
+    }
+    let state = save(&mut table);
+    let name = disk.list().unwrap()[0].clone();
+    let length = disk.length(&name).unwrap();
+    for at in (0..length).step_by(97).chain(length - 40..length) {
+        disk.flip(&name, at);
+        let result = Small::open(disk.clone(), Some(&mut Reader::new(&state))).and_then(|table| table.for_each(|_, _| {}));
+        assert!(matches!(result, Err(LogError::Corrupt(_)) | Err(LogError::Disk(_))), "{at}: {result:?}");
+        disk.flip(&name, at);
+    }
+    assert!(all_of(&Small::open(disk.clone(), Some(&mut Reader::new(&state))).unwrap()).len() == 1000);
+    // A file that nobody made here isn't touched.
+    let mut other = disk.clone();
+    other.create("table-1").unwrap();
+    assert!(Small::open(disk, Some(&mut Reader::new(&state))).is_err());
 }

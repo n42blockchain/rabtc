@@ -10,7 +10,11 @@ The aim is the behaviour of Bitcoin Core's node in as little Rattle as possible.
 | 4 | `peer`, `node` | Handshake, headers first, blocks, inventory, limits for each peer, and a program that runs it | 1,400, done | 4,500 blocks from a Core on regtest to ours, on to another of ours, and from there to another Core, then new blocks, a reorg of 24 blocks and a `kill -9` with the same tip on all four; damaged, oversized and wrong messages; every time limit from both sides |
 | 5 | `pool`, `peer` | Mempool, policy, replacement, fee estimate, block templates, and transactions from and to other nodes | 1,600, done | What Core's nodes were given and said in seven of its functional tests, with the same verdicts, pools and estimates from ours; the order of clusters against trying all; every limit from both sides; and 240 transactions, replacements, blocks and an orphan between two Cores that only our two nodes connect, with the same pools in the end |
 | 6 | `rpc`, `node` | JSON-RPC with Core's names, fields and errors, a password, loopback only; the program itself | 1,500, done | 430 questions to a Core and to ours on the same regtest chain, right, wrong and damaged ones, with status and answer compared field by field, of which nearly all are recorded in the repository; a block from our template that both take; every limit of the server from both sides |
-| 7 | | Wallet, indexes, pruning, mainnet sync | | Only on the owner's word |
+| 7a | `chain` | The coins in a table on the disk, with only the latest changes in memory | 350, done | The table against a map, with random changes, restarts and steps back; the crashes of stage 3; and `kill -9` some 900 times |
+| 7b | `chain`, `peer`, `rpc` | Pruning | 100 | Beside a pruned Core |
+| 7c | `chain`, `rpc` | Indexes: transactions first | 100 | Beside a Core with the same indexes |
+| 7d | `wallet`, `rpc` | Wallet | open | Beside Core's wallet on regtest |
+| 7e | | Mainnet sync, pruned, as the disk here has no room for the whole chain | | The coins' hash at a height beside Core's own; the owner's word comes before the first connection |
 
 Tests come to about half as much again.
 
@@ -21,7 +25,7 @@ Tests come to about half as much again.
 - **`prim`:** reading and writing little-endian integers.
 - **`crypto`:** SHA-256, RIPEMD-160 and SHA-1.
 - **`secp`:** ECDSA, and the curve's arithmetic for Schnorr and tweaks, which it doesn't have.
-- **`store`, from stage 3:** the log with snapshots. A block is one record, below its limit of 8 MiB. The UTXO set stays in memory, and a snapshot may have 1 GiB. That is enough for regtest and probably for signet, but not for mainnet, so stage 7 needs a table on the disk.
+- **`store`, from stage 3:** the log with snapshots. A block is one record, below its limit of 8 MiB. A snapshot may have 1 GiB, which the headers of mainnet don't come near. The coins would, so they are in a table of our own.
 - **Its build script and the watcher** that gives way when another client measures.
 
 Not used: its JSON, which refuses negative numbers and brings the BLS crate along, and its HTTP server, which brings the EVM along. Its libp2p streams have no use here.
@@ -32,6 +36,7 @@ Not used: its JSON, which refuses negative numbers and brings the BLS crate alon
 - Testnet4 and signet need the owner's word before the first connection, as mainnet does. Until then their rules are tested with recorded headers.
 - An input whose many signatures each sign with another kind of hash makes us hash the transaction for each. Core keeps SHA-256 half done for this, which `crypto` can't copy yet. The verdict is the same, only later.
 - The log keeps every block and is never cut. Opening reads what came after the last snapshot.
+- When the coins' table joins its largest files, the node does nothing else. On mainnet that may take minutes, though rarely.
 - What Core's node does and ours doesn't: finding peers by itself (it calls only those of `-connect`), the encrypted transport of BIP 324, compact blocks, `getblocks`, choosing whom to drop when all places for callers are taken, and remembering the addresses of peers that misbehaved. Core speaks to ours without all of these.
 - What Core's pool does and ours doesn't: packages, so a parent that pays too little by itself doesn't come in with its child; keeping the pool and the past of the fees over a restart; telling again and again of a transaction of the owner until a peer asks for it; and changed priorities. Core also has one limit for news to peers that called and a higher one for the others, where ours has one for all.
 - What Core's RPC does and ours doesn't:

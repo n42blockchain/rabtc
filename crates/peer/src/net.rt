@@ -101,7 +101,7 @@ pub fn run<D: Disk + 'static>(mut peers: Peers<D>, listener: Option<TcpListener>
         }
         if Instant::now() >= next_tick {
             next_tick = Instant::now() + TICK;
-            peers.tick(now());
+            peers.tick(now())?;
         }
         if Instant::now() >= next_call {
             next_call = Instant::now() + CALL_TIME;

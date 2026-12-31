@@ -21,7 +21,7 @@ fn pay_any() -> Vec<u8> {
 }
 
 fn open() -> Node {
-    Chain::open(FaultyDisk::new(1), REGTEST, 1 << 30).unwrap()
+    Chain::open([1, 2].map(FaultyDisk::new), REGTEST, 1 << 30).unwrap()
 }
 
 fn words(line: &str) -> Vec<&str> {

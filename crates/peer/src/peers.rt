@@ -223,11 +223,11 @@ impl<D: Disk> Peers<D> {
         self.peers.get(&id).is_none_or(|peer| peer.queued < MAX_QUEUED)
     }
 
-    /// Time has passed. This wants to be called several times each second.
-    pub fn tick(&mut self, now: i64) {
+    /// Time has passed. This wants to be called several times each second. An error is one of the disk, as in `received`.
+    pub fn tick(&mut self, now: i64) -> Result<(), LogError> {
         let ids: Vec<u64> = self.peers.keys().copied().collect();
         ids.into_iter().for_each(|id| self.act(id, now));
-        self.relay_tick(now);
+        self.relay_tick(now)
     }
 
     /// A message has come. An error is one of the disk, and the process has to end.
@@ -238,10 +238,10 @@ impl<D: Disk> Peers<D> {
             Err(Trouble::Disk(error)) => return Err(error),
         }
         self.serve(id)?;
-        self.retry_orphan(now);
+        self.retry_orphan(now)?;
         if self.chain.tip() != tip {
             self.new_tip(tip, now)?;
-            self.tick(now);
+            self.tick(now)?;
         } else {
             self.act(id, now);
         }
@@ -392,7 +392,7 @@ impl<D: Disk> Peers<D> {
             match kind & !WITNESS {
                 MSG_BLOCK => {}
                 MSG_TX | MSG_WTX => {
-                    self.hint(id, (kind, hash), now);
+                    self.hint(id, (kind, hash), now)?;
                     continue;
                 }
                 _ => continue,

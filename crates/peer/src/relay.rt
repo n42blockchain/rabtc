@@ -93,20 +93,21 @@ impl<D: Disk> Peers<D> {
     }
 
     /// A peer tells of a transaction.
-    pub(crate) fn hint(&mut self, id: u64, (kind, hash): Item, now: i64) {
+    pub(crate) fn hint(&mut self, id: u64, (kind, hash): Item, now: i64) -> Result<(), LogError> {
         let is_wtxid = kind == MSG_WTX;
-        let Some(peer) = self.peers.get_mut(&id).filter(|peer| peer.side.uses_wtxid == is_wtxid) else { return };
+        let Some(peer) = self.peers.get_mut(&id).filter(|peer| peer.side.uses_wtxid == is_wtxid) else { return Ok(()) };
         peer.side.known.add(&hash, MAX_KNOWN);
         if self.is_syncing(now) {
-            return;
+            return Ok(());
         }
         if let Some((tx, _)) = self.relay.orphans.get(&hash).filter(|_| is_wtxid) {
             // It should know the parents too.
-            let parents = self.missing_parents(tx);
+            let parents = self.missing_parents(tx)?;
             self.want(id, &parents, false, now);
         } else if !self.has_tx(&hash, is_wtxid) {
             self.want(id, &[hash], is_wtxid, now);
         }
+        Ok(())
     }
 
     fn want(&mut self, id: u64, hashes: &[Hash], is_wtxid: bool, now: i64) {
@@ -119,12 +120,16 @@ impl<D: Disk> Peers<D> {
     }
 
     /// The ids of the transactions whose outputs we don't know, without those that we have.
-    fn missing_parents(&self, tx: &Tx) -> Vec<Hash> {
-        let unknown = tx.inputs.iter().filter(|input| self.chain.coins().get(&input.from).is_none());
-        let mut ids: Vec<Hash> = unknown.map(|input| input.from.txid).filter(|id| !self.has_tx(id, false)).collect();
+    fn missing_parents(&self, tx: &Tx) -> Result<Vec<Hash>, LogError> {
+        let mut ids = Vec::new();
+        for input in &tx.inputs {
+            if self.chain.coins().get(&input.from)?.is_none() && !self.has_tx(&input.from.txid, false) {
+                ids.push(input.from.txid);
+            }
+        }
         ids.sort();
         ids.dedup();
-        ids
+        Ok(ids)
     }
 
     pub(crate) fn tx(&mut self, id: u64, input: &mut Reader, now: i64) -> Result<(), Trouble> {
@@ -139,23 +144,27 @@ impl<D: Disk> Peers<D> {
         self.relay.hints.answered(id, &txid, now);
         self.relay.hints.answered(id, &wtxid, now);
         if !self.has_tx(&wtxid, true) {
-            self.try_tx(tx, Some(id), now);
+            self.try_tx(tx, Some(id), now)?;
         }
         Ok(())
     }
 
     /// Gives the transaction to the pool. If it is new, `from` says who gave it.
-    fn try_tx(&mut self, tx: Tx, from: Option<u64>, now: i64) {
+    fn try_tx(&mut self, tx: Tx, from: Option<u64>, now: i64) -> Result<(), LogError> {
         let (txid, wtxid) = (tx.txid(), tx.wtxid());
         let why = match self.pool.admit(&self.chain, &tx, now / SECOND) {
-            Ok(_) => return self.accepted(txid, wtxid),
+            Ok(_) => {
+                self.accepted(txid, wtxid);
+                return Ok(());
+            }
             Err(refusal) => refusal.why,
         };
         match (why, from) {
-            (Why::Missing, None) => return,
+            (Why::Disk(error), _) => return Err(error),
+            (Why::Missing, None) => return Ok(()),
             (Why::Missing, Some(id)) => {
                 let is_hopeless = tx.inputs.iter().any(|input| self.relay.refused.has(&input.from.txid));
-                let parents = self.missing_parents(&tx);
+                let parents = self.missing_parents(&tx)?;
                 if is_hopeless {
                     self.relay.refused.add(&txid, MAX_RECENT);
                     self.relay.refused.add(&wtxid, MAX_RECENT);
@@ -163,14 +172,14 @@ impl<D: Disk> Peers<D> {
                     self.want(id, &parents, false, now);
                     self.keep_orphan(wtxid, tx, id);
                 } else {
-                    return;
+                    return Ok(());
                 }
                 self.relay.hints.forget(&txid);
             }
             // Others may have it with its witnesses.
             (Why::Stripped, _) => {
                 self.relay.orphans.remove(&wtxid);
-                return;
+                return Ok(());
             }
             // With other witnesses it would be as wrong.
             (Why::Inputs, _) => {
@@ -185,6 +194,7 @@ impl<D: Disk> Peers<D> {
             }
         }
         self.relay.hints.forget(&wtxid);
+        Ok(())
     }
 
     /// If there are too many, one leaves of the peer that gave the most.
@@ -212,12 +222,13 @@ impl<D: Disk> Peers<D> {
     }
 
     /// Tries one orphan again, so that many of them don't keep everybody waiting.
-    pub(crate) fn retry_orphan(&mut self, now: i64) {
+    pub(crate) fn retry_orphan(&mut self, now: i64) -> Result<(), LogError> {
         while let Some(wtxid) = self.relay.retry.pop() {
             if let Some((tx, _)) = self.relay.orphans.get(&wtxid) {
                 return self.try_tx(tx.clone(), None, now);
             }
         }
+        Ok(())
     }
 
     /// The owner of the node gives a transaction. One that is there already is told of again.
@@ -245,7 +256,7 @@ impl<D: Disk> Peers<D> {
         let is_checked = self.chain.find(&block.header.hash()).is_some_and(|at| self.chain.is_in_best(at));
         if self.chain.tip() != old {
             self.new_tip(old, now)?;
-            self.tick(now);
+            self.tick(now)?;
         }
         match result {
             Ok(false) => Ok(Some("duplicate".to_string())),
@@ -294,10 +305,10 @@ impl<D: Disk> Peers<D> {
         ((self.random() % average as u64) as i64) < passed
     }
 
-    pub(crate) fn relay_tick(&mut self, now: i64) {
+    pub(crate) fn relay_tick(&mut self, now: i64) -> Result<(), LogError> {
         let passed = (now - self.relay.last_tick).clamp(0, MINUTE);
         self.relay.last_tick = now;
-        self.retry_orphan(now);
+        self.retry_orphan(now)?;
         let mut questions: BTreeMap<u64, Vec<Item>> = BTreeMap::new();
         for (id, hash, is_wtxid) in self.relay.hints.questions(now) {
             questions.entry(id).or_default().push((if is_wtxid { MSG_WTX } else { MSG_TX | WITNESS }, hash));
@@ -314,6 +325,7 @@ impl<D: Disk> Peers<D> {
             }
             self.tell_least(id, least, passed);
         }
+        Ok(())
     }
 
     /// Gives the best of the news to all peers, but no more in a time than others can bear.

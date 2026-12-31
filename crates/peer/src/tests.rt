@@ -26,7 +26,7 @@ fn pay_any() -> Vec<u8> {
 }
 
 fn node(network: Network, seed: u8) -> Node {
-    Peers::new(Chain::open(FaultyDisk::new(1), network, 1 << 30).unwrap(), [seed; 32])
+    Peers::new(Chain::open([1, 2].map(FaultyDisk::new), network, 1 << 30).unwrap(), [seed; 32])
 }
 
 fn seal(mut header: Header) -> Header {
@@ -177,7 +177,7 @@ impl Played {
     }
 
     fn tick(&mut self, now: i64) -> Vec<(String, Vec<u8>)> {
-        self.node.tick(now);
+        self.node.tick(now).unwrap();
         self.answers()
     }
 
@@ -1471,7 +1471,7 @@ fn orphans_wait_for_their_parents() {
     node.received(1, "notfound", &write_items(&[(MSG_TX | WITNESS, parent.txid())]), now + DELAY).unwrap();
     assert_eq!(heard_items(&mut node, "getdata", now + DELAY), [(2, (MSG_TX | WITNESS, parent.txid()))]);
     give(&mut node, 2, &parent, now + DELAY);
-    (0..3).for_each(|_| node.tick(now + DELAY));
+    (0..3).for_each(|_| node.tick(now + DELAY).unwrap());
     assert!([&parent, &child, &last].iter().all(|tx| has(&node, tx)));
     assert!(node.relay.orphans.is_empty());
 

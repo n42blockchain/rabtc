@@ -480,12 +480,12 @@ fn tips<D: Disk>(chain: &Chain<D>) -> Json {
     Json::List(tips.into_iter().map(shape).collect())
 }
 
-fn output<D: Disk>(chain: &Chain<D>, pool: &Pool, given: &Arguments) -> Result<Json, Fault> {
+fn output<D: Disk>(chain: &Chain<D>, pool: &Pool, given: &Arguments) -> Result<Json, Trouble> {
     let from = OutPoint { txid: given.hash(0, "txid")?, index: given.integer(1, 0, u32::MAX as i64)? as u32 };
     let with_pool = given.bool(2, true);
     let waiting = pool.get(&from.txid).filter(|_| with_pool).and_then(|entry| entry.tx.outputs.get(from.index as usize));
-    let coin = chain.coins().get(&from);
-    let (output, depth, is_coinbase) = match (waiting, coin) {
+    let coin = chain.coins().get(&from)?;
+    let (output, depth, is_coinbase) = match (waiting, &coin) {
         _ if with_pool && pool.is_spent(&from) => return Ok(Json::Null),
         (Some(output), _) => (output, 0, false),
         (None, Some(coin)) => (&coin.output, chain.best().len() - coin.height as usize, coin.is_coinbase),
@@ -720,25 +720,29 @@ fn estimate<D: Disk>(peers: &mut Peers<D>, given: &Arguments, now: i64) -> Resul
     })
 }
 
-fn send<D: Disk>(peers: &mut Peers<D>, given: &Arguments, now: i64) -> Result<Json, Fault> {
+fn send<D: Disk>(peers: &mut Peers<D>, given: &Arguments, now: i64) -> Result<Json, Trouble> {
     let max_burnt = given.amount(2, 0)?;
     let Some(tx) = read_tx(given.text(0), None) else {
-        return fault(UNREADABLE, "TX decode failed. Make sure the tx has at least one input.");
+        return Ok(fault(UNREADABLE, "TX decode failed. Make sure the tx has at least one input.")?);
     };
     let is_burnt = |script: &Vec<u8>| script.first() == Some(&OP_RETURN) || script.len() > MAX_SCRIPT || !has_valid_ops(script);
     if tx.outputs.iter().any(|output| output.value > max_burnt && is_burnt(&output.script)) {
-        return fault(TX_FAILED, "Unspendable output exceeds maximum configured by user (maxburnamount)");
+        return Ok(fault(TX_FAILED, "Unspendable output exceeds maximum configured by user (maxburnamount)")?);
     }
     let max_fee = fee_at(given.max_rate(1)?, tx.weight().div_ceil(4));
     let txid = tx.txid();
-    if (0..tx.outputs.len()).any(|at| peers.chain.coins().get(&OutPoint { txid, index: at as u32 }).is_some()) {
-        return fault(TX_KNOWN, "Transaction outputs already in utxo set");
+    if peers.chain.coins().has_any(txid, tx.outputs.len())? {
+        return Ok(fault(TX_KNOWN, "Transaction outputs already in utxo set")?);
     }
-    let refused = |refusal: Refusal| Fault { code: if refusal.why == Why::Missing { TX_FAILED } else { TX_REFUSED }, text: refusal.reason };
+    let refused = |refusal: Refusal| match refusal.why {
+        Why::Disk(error) => Trouble::Disk(error),
+        Why::Missing => Trouble::Fault(Fault { code: TX_FAILED, text: refusal.reason }),
+        _ => Trouble::Fault(Fault { code: TX_REFUSED, text: refusal.reason }),
+    };
     if max_fee > 0 && peers.pool.get(&txid).is_none() {
         let plan = peers.pool.plan(&peers.chain, &tx, now / 1000).map_err(refused)?;
         if plan.entry.fee > max_fee {
-            return fault(TX_FAILED, "Fee exceeds maximum configured by user (e.g. -maxtxfee, maxfeerate)");
+            return Ok(fault(TX_FAILED, "Fee exceeds maximum configured by user (e.g. -maxtxfee, maxfeerate)")?);
         }
     }
     peers.submit_tx(&tx, now).map_err(refused)?;
@@ -746,14 +750,14 @@ fn send<D: Disk>(peers: &mut Peers<D>, given: &Arguments, now: i64) -> Result<Js
 }
 
 /// Only for one transaction, since the pool doesn't take several at once.
-fn test<D: Disk>(peers: &mut Peers<D>, given: &Arguments, now: i64) -> Result<Json, Fault> {
+fn test<D: Disk>(peers: &mut Peers<D>, given: &Arguments, now: i64) -> Result<Json, Trouble> {
     let max_rate = given.max_rate(1)?;
     let Some([written]) = given.0[0].list() else {
-        return fault(WRONG_VALUE, "Array must contain 1 transaction.");
+        return Ok(fault(WRONG_VALUE, "Array must contain 1 transaction.")?);
     };
-    let Some(written) = written.text() else { return wrong_type(written, "string") };
+    let Some(written) = written.text() else { return Ok(wrong_type(written, "string")?) };
     let Some(tx) = read_tx(written, None) else {
-        return fault(UNREADABLE, format!("TX decode failed: {written} Make sure the tx has at least one input."));
+        return Ok(fault(UNREADABLE, format!("TX decode failed: {written} Make sure the tx has at least one input."))?);
     };
     let wtxid = text(shown(&tx.wtxid()));
     let mut members = vec![("txid", text(shown(&tx.txid()))), ("wtxid", wtxid.clone())];
@@ -777,6 +781,7 @@ fn test<D: Disk>(peers: &mut Peers<D>, given: &Arguments, now: i64) -> Result<Js
                 ]);
             }
         }
+        Err(Refusal { why: Why::Disk(error), .. }) => return Err(error.into()),
         Err(refusal) => {
             let reason = if refusal.why == Why::Missing { "missing-inputs".to_string() } else { refusal.reason };
             members.extend([("allowed", Json::Bool(false)), ("reject-reason", text(reason))]);

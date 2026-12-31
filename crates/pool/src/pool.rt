@@ -62,7 +62,7 @@ impl Entry {
 }
 
 /// What a refusal means for others like it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Why {
     /// It spends what we don't know.
     Missing,
@@ -71,6 +71,8 @@ pub enum Why {
     /// It spends outputs that aren't standard, whatever its witnesses are.
     Inputs,
     Other,
+    /// The disk failed, so nobody knows, and the process has to end.
+    Disk(LogError),
 }
 
 /// Why a transaction isn't taken, with Core's reason.
@@ -78,6 +80,12 @@ pub enum Why {
 pub struct Refusal {
     pub reason: String,
     pub why: Why,
+}
+
+impl From<LogError> for Refusal {
+    fn from(error: LogError) -> Refusal {
+        Refusal { why: Why::Disk(error), ..refused("the disk failed") }
+    }
 }
 
 fn refused(reason: &str) -> Refusal {
@@ -217,14 +225,14 @@ impl Pool {
     }
 
     /// The coins that the transaction spends, where those of the pool look as if they came with the next block.
-    fn coins<D: Disk>(&self, chain: &Chain<D>, tx: &Tx) -> Option<Vec<Coin>> {
+    fn coins<D: Disk>(&self, chain: &Chain<D>, tx: &Tx) -> Result<Option<Vec<Coin>>, LogError> {
         let height = chain.best().len() as u32;
         let find = |from: &OutPoint| match self.entries.get(&from.txid) {
             Some(entry) => {
-                let output = entry.tx.outputs.get(from.index as usize)?.clone();
-                Some(Coin { output, height, is_coinbase: false })
+                let output = entry.tx.outputs.get(from.index as usize).cloned();
+                Ok(output.map(|output| Coin { output, height, is_coinbase: false }))
             }
-            None => chain.coins().get(from).cloned(),
+            None => chain.coins().get(from),
         };
         tx.inputs.iter().map(|input| find(&input.from)).collect()
     }
@@ -271,9 +279,8 @@ impl Pool {
             return Err(refused("txn-same-nonwitness-data-in-mempool"));
         }
         let mut conflicts: BTreeSet<Hash> = tx.inputs.iter().filter_map(|input| self.spenders.get(&input.from).copied()).collect();
-        let Some(coins) = self.coins(chain, tx) else {
-            let is_known = (0..tx.outputs.len() as u32).any(|index| chain.coins().get(&OutPoint { txid, index }).is_some());
-            return Err(if is_known {
+        let Some(coins) = self.coins(chain, tx)? else {
+            return Err(if chain.coins().has_any(txid, tx.outputs.len())? {
                 refused("txn-already-known")
             } else {
                 Refusal { why: Why::Missing, ..refused("bad-txns-inputs-missingorspent") }
@@ -540,8 +547,12 @@ impl Pool {
         while let Some(at) = path.pop().filter(|_| returned < MAX_RETURNED) {
             for tx in &chain.block(at)?.txs {
                 returned += tx.weight();
-                if let Ok(plan) = self.check(chain, tx, now, true, false) {
-                    self.apply(tx.txid(), plan);
+                match self.check(chain, tx, now, true, false) {
+                    Ok(plan) => {
+                        self.apply(tx.txid(), plan);
+                    }
+                    Err(Refusal { why: Why::Disk(error), .. }) => return Err(error),
+                    Err(_) => {}
                 }
             }
         }
@@ -552,6 +563,7 @@ impl Pool {
                     (plan.entry.time, plan.entry.height, plan.entry.turn) = (entry.time, entry.height, entry.turn);
                     self.apply(id, plan);
                 }
+                Err(Refusal { why: Why::Disk(error), .. }) => return Err(error),
                 Err(_) => {
                     self.fees.left(&id, false);
                 }

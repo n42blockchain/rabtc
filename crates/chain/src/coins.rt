@@ -1,10 +1,12 @@
 //! The coins: all outputs that nobody has spent.
 
+use crate::table::Table;
 use base::tx::{OutPoint, Tx, TxOut};
 use base::Hash;
 use prim::{DecodeError, Reader, Writer};
 use script::{MAX_SCRIPT, OP_RETURN};
-use std::collections::HashMap;
+use store::disk::Disk;
+use store::log::LogError;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Coin {
@@ -26,45 +28,83 @@ impl Coin {
     }
 }
 
-#[derive(Default)]
-pub struct Coins(HashMap<OutPoint, Coin>);
+/// By the id of the transaction, then the output's number.
+pub struct Coins<D>(Table<D, KEY>);
+
+const KEY: usize = 36;
+
+fn key_of(from: &OutPoint) -> [u8; KEY] {
+    let mut key = [0; KEY];
+    key[..32].copy_from_slice(&from.txid);
+    key[32..].copy_from_slice(&from.index.to_be_bytes());
+    key
+}
+
+fn read_coin(value: &[u8]) -> Result<Coin, LogError> {
+    Coin::read(&mut Reader::new(value)).map_err(|_| LogError::Corrupt("a coin can't be read".to_string()))
+}
 
 /// No script can spend such an output, so it never becomes a coin.
 fn is_unspendable(script: &[u8]) -> bool {
     script.first() == Some(&OP_RETURN) || script.len() > MAX_SCRIPT
 }
 
-impl Coins {
-    pub fn get(&self, from: &OutPoint) -> Option<&Coin> {
-        self.0.get(from)
+impl<D: Disk> Coins<D> {
+    /// `state` is what `write_state` gave. Without it, there are no coins.
+    pub(crate) fn open(disk: D, state: Option<&mut Reader>) -> Result<Coins<D>, LogError> {
+        Ok(Coins(Table::open(disk, state)?))
     }
 
-    /// In no order.
-    pub fn iter(&self) -> impl Iterator<Item = (&OutPoint, &Coin)> {
-        self.0.iter()
+    pub fn get(&self, from: &OutPoint) -> Result<Option<Coin>, LogError> {
+        self.0.get(&key_of(from))?.map(|value| read_coin(&value)).transpose()
     }
 
-    pub fn len(&self) -> usize {
-        self.0.len()
+    /// Whether the transaction with this id has any of so many first outputs left.
+    pub fn has_any(&self, txid: Hash, count: usize) -> Result<bool, LogError> {
+        for index in 0..count as u32 {
+            if self.get(&OutPoint { txid, index })?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Gives all of them, in the order of their ids.
+    pub fn for_each(&self, mut give: impl FnMut(OutPoint, Coin)) -> Result<(), LogError> {
+        let mut result = Ok(());
+        self.0.for_each(|key, value| {
+            let (txid, index) = (std::array::from_fn(|at| key[at]), u32::from_be_bytes(std::array::from_fn(|at| key[32 + at])));
+            match read_coin(&value) {
+                Ok(coin) => give(OutPoint { txid, index }, coin),
+                Err(error) => result = Err(error),
+            }
+        })?;
+        result
     }
 
     /// The coins that the transaction spends, in the order of its inputs. `None` if one is missing.
-    pub fn spent_by(&self, tx: &Tx) -> Option<Vec<Coin>> {
-        tx.inputs.iter().map(|input| self.get(&input.from).cloned()).collect()
+    pub fn spent_by(&self, tx: &Tx) -> Result<Option<Vec<Coin>>, LogError> {
+        tx.inputs.iter().map(|input| self.get(&input.from)).collect()
     }
 
-    /// Takes away the coins that the transaction spends, and adds its outputs.
-    pub(crate) fn apply(&mut self, tx: &Tx, txid: Hash, height: u32) {
+    /// Takes away the coins that the transaction spends, and adds its outputs. `is_new` says that none of these is here.
+    pub(crate) fn apply(&mut self, tx: &Tx, txid: Hash, height: u32, is_new: bool) {
         let is_coinbase = tx.is_coinbase();
-        for input in &tx.inputs {
-            self.0.remove(&input.from);
+        if !is_coinbase {
+            tx.inputs.iter().for_each(|input| self.0.remove(key_of(&input.from)));
         }
         for (index, output) in tx.outputs.iter().enumerate() {
             if !is_unspendable(&output.script) {
                 let coin = Coin { output: output.clone(), height, is_coinbase };
-                self.0.insert(OutPoint { txid, index: index as u32 }, coin);
+                self.insert(OutPoint { txid, index: index as u32 }, &coin, is_new);
             }
         }
+    }
+
+    fn insert(&mut self, from: OutPoint, coin: &Coin, is_new: bool) {
+        let mut out = Writer::new();
+        coin.write(&mut out);
+        self.0.insert(key_of(&from), out.finish(), is_new);
     }
 
     /// Takes back `apply` for the first transactions of a block, of which `spent` has the coins of each.
@@ -72,28 +112,25 @@ impl Coins {
         for (tx, spent) in txs.iter().zip(spent).rev() {
             let txid = tx.txid();
             for index in 0..tx.outputs.len() {
-                self.0.remove(&OutPoint { txid, index: index as u32 });
+                self.0.remove(key_of(&OutPoint { txid, index: index as u32 }));
             }
             for (input, coin) in tx.inputs.iter().zip(spent) {
-                self.0.insert(input.from, coin);
+                self.insert(input.from, &coin, true);
             }
         }
     }
 
-    pub(crate) fn write(&self, out: &mut Writer) {
-        out.u64(self.0.len() as u64);
-        for (from, coin) in &self.0 {
-            from.write(out);
-            coin.write(out);
-        }
+    /// Writes the changes to the disk. They count from the snapshot on that has what `write_state` gives then.
+    pub(crate) fn save(&mut self) -> Result<(), LogError> {
+        self.0.save()
     }
 
-    pub(crate) fn read(input: &mut Reader) -> Result<Coins, DecodeError> {
-        let mut coins = HashMap::new();
-        for _ in 0..input.u64()? {
-            let from = OutPoint { txid: input.array()?, index: input.u32()? };
-            coins.insert(from, Coin::read(input)?);
-        }
-        Ok(Coins(coins))
+    pub(crate) fn write_state(&self, out: &mut Writer) {
+        self.0.write_state(out);
+    }
+
+    /// The snapshot is durable.
+    pub(crate) fn saved(&mut self) -> Result<(), LogError> {
+        self.0.saved()
     }
 }

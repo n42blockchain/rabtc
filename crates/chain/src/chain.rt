@@ -1,7 +1,8 @@
 //! The tree of headers, the best chain in it, and the coins after its last block.
 //!
 //! All of it comes from a log, where each change is a record. Any first part of the log leads to a state that was once
-//! right, so a crash only takes the end away. Snapshots of the state spare reading the log from its start.
+//! right, so a crash only takes the end away. Snapshots of the state spare reading the log from its start. The coins at
+//! the last snapshot are in a table on a disk of its own.
 
 use crate::check::{check_block, check_inputs, check_witnesses, check_work, invalid, is_final, maybe};
 use crate::check::{sequence_locks_end, Reject, MAX_SIGOPS_COST};
@@ -9,7 +10,7 @@ use crate::coins::{Coin, Coins};
 use crate::network::{height_script, may_repeat, Network};
 use crate::work::{add, work_of_bits, Work};
 use base::block::{Block, Header};
-use base::tx::{OutPoint, TxOut};
+use base::tx::TxOut;
 use base::{shown, Hash};
 use prim::parts::in_parts;
 use prim::{DecodeError, Reader, Writer};
@@ -99,7 +100,7 @@ pub struct Chain<D> {
     best: Vec<usize>,
     /// The chain of the best header that didn't fail, by height. Its blocks may be missing.
     leading: Vec<usize>,
-    coins: Coins,
+    coins: Coins<D>,
     /// The blocks whose ancestors are all here and that didn't fail: the best is the last.
     candidates: BTreeSet<(Work, u64, usize)>,
     /// The blocks that came before an ancestor, by their parent.
@@ -112,9 +113,10 @@ fn corrupt(what: &str) -> LogError {
 }
 
 impl<D: Disk> Chain<D> {
-    /// Opens what is on this disk, or starts with the first block. A snapshot follows each `every` bytes of the log.
-    pub fn open(disk: D, network: Network, every: u64) -> Result<Chain<D>, LogError> {
+    /// Opens what is on these disks, or starts with the first block. The second is for the coins. A snapshot follows each `every` bytes of the log.
+    pub fn open([disk, coins]: [D; 2], network: Network, every: u64) -> Result<Chain<D>, LogError> {
         let (log, recovered) = Log::open(disk, every)?;
+        let mut state = recovered.snapshot.as_ref().map(|snapshot| Reader::new(&snapshot.state));
         let mut chain = Chain {
             network,
             log,
@@ -124,15 +126,15 @@ impl<D: Disk> Chain<D> {
             by_hash: HashMap::new(),
             best: Vec::new(),
             leading: Vec::new(),
-            coins: Coins::default(),
+            coins: Coins::open(coins, state.as_mut())?,
             candidates: BTreeSet::new(),
             waiting: HashMap::new(),
             turns: 0,
         };
         let genesis = network.genesis();
         let mut next = 1;
-        if let Some(snapshot) = recovered.snapshot {
-            chain.read_state(&snapshot.state).map_err(|_| corrupt("the snapshot can't be read"))?;
+        if let (Some(snapshot), Some(state)) = (&recovered.snapshot, state) {
+            chain.read_state(state).map_err(|_| corrupt("the snapshot can't be read"))?;
             next = snapshot.number + 1;
         } else {
             chain.insert_header(genesis.header, 0);
@@ -191,8 +193,10 @@ impl<D: Disk> Chain<D> {
                 if input.bool().map_err(unreadable)? {
                     parts.clear();
                     let block = self.block(at)?;
+                    let height = self.entries[at].height;
+                    let is_new = !may_repeat(&shown(&self.entries[at].hash), height);
                     for tx in &block.txs {
-                        self.coins.apply(tx, tx.txid(), self.entries[at].height);
+                        self.coins.apply(tx, tx.txid(), height, is_new);
                     }
                     self.best.push(at);
                 }
@@ -212,17 +216,16 @@ impl<D: Disk> Chain<D> {
         self.log.commit()?;
         if self.written >= self.every {
             self.written = 0;
-            // One that is too large isn't needed: opening then reads more of the log.
-            match self.log.snapshot(&self.write_state()) {
-                Ok(_) | Err(LogError::TooLarge) => {}
-                Err(error) => return Err(error),
-            }
+            self.coins.save()?;
+            self.log.snapshot(&self.write_state())?;
+            self.coins.saved()?;
         }
         Ok(())
     }
 
     fn write_state(&self) -> Vec<u8> {
         let mut out = Writer::new();
+        self.coins.write_state(&mut out);
         out.u64(self.entries.len() as u64);
         for entry in &self.entries {
             entry.header.write(&mut out);
@@ -232,12 +235,11 @@ impl<D: Disk> Chain<D> {
             out.bool(entry.is_failed);
         }
         out.u64(self.tip() as u64);
-        self.coins.write(&mut out);
         out.finish()
     }
 
-    fn read_state(&mut self, state: &[u8]) -> Result<(), DecodeError> {
-        let mut input = Reader::new(state);
+    /// Reads what follows the state of the coins.
+    fn read_state(&mut self, mut input: Reader) -> Result<(), DecodeError> {
         for _ in 0..input.u64()? {
             let header = Header::read(&mut input)?;
             let parent = if self.entries.is_empty() { Some(0) } else { self.find(&header.previous) };
@@ -263,7 +265,6 @@ impl<D: Disk> Chain<D> {
         self.best.push(0);
         self.best.reverse();
         self.lead_anew();
-        self.coins = Coins::read(&mut input)?;
         input.finish()
     }
 
@@ -276,7 +277,7 @@ impl<D: Disk> Chain<D> {
         self.entries.len()
     }
 
-    pub fn coins(&self) -> &Coins {
+    pub fn coins(&self) -> &Coins<D> {
         &self.coins
     }
 
@@ -614,11 +615,12 @@ impl<D: Disk> Chain<D> {
                 let block = self.block(at)?;
                 match self.connect(at, &block) {
                     Ok(spent) => self.write_spent(at, &spent)?,
-                    Err(reject) => {
+                    Err(Fail::Rejected(reject)) => {
                         self.fail(at)?;
                         failed = Some(reject);
                         break;
                     }
+                    Err(Fail::Disk(error)) => return Err(error),
                 }
                 self.best.push(at);
             }
@@ -677,24 +679,26 @@ impl<D: Disk> Chain<D> {
 
     /// Checks a child of the tip against the coins and changes them. It gives the coins that each transaction spent. If
     /// the block breaks a rule, the coins stay as they were.
-    fn connect(&mut self, at: usize, block: &Block) -> Result<Vec<Vec<Coin>>, Reject> {
+    fn connect(&mut self, at: usize, block: &Block) -> Result<Vec<Vec<Coin>>, Fail> {
         let mut spent = Vec::new();
         match self.connect_all(at, block, &mut spent) {
             Ok(()) => Ok(spent),
-            Err(reject) => {
+            Err(fail) => {
                 self.coins.undo(&block.txs, spent);
-                Err(reject)
+                Err(fail)
             }
         }
     }
 
-    fn connect_all(&mut self, at: usize, block: &Block, all_spent: &mut Vec<Vec<Coin>>) -> Result<(), Reject> {
+    fn connect_all(&mut self, at: usize, block: &Block, all_spent: &mut Vec<Vec<Coin>>) -> Result<(), Fail> {
         let (height, parent, name) = (self.entries[at].height, self.entries[at].parent, shown(&self.entries[at].hash));
         let ids: Vec<Hash> = block.txs.iter().map(|tx| tx.txid()).collect();
-        if !may_repeat(&name, height) {
-            let is_there = |txid: Hash, index: usize| self.coins.get(&OutPoint { txid, index: index as u32 }).is_some();
-            if block.txs.iter().zip(&ids).any(|(tx, id)| (0..tx.outputs.len()).any(|index| is_there(*id, index))) {
-                return Err(invalid("bad-txns-BIP30"));
+        let is_new = !may_repeat(&name, height);
+        if is_new {
+            for (tx, id) in block.txs.iter().zip(&ids) {
+                if self.coins.has_any(*id, tx.outputs.len())? {
+                    return Err(invalid("bad-txns-BIP30").into());
+                }
             }
         }
         let rules = self.network.rules(&name, height);
@@ -704,31 +708,31 @@ impl<D: Disk> Chain<D> {
         for (tx, id) in block.txs.iter().zip(&ids) {
             let mut spent = Vec::new();
             if !tx.is_coinbase() {
-                spent = self.coins.spent_by(tx).ok_or_else(|| invalid("bad-txns-inputs-missingorspent"))?;
+                spent = self.coins.spent_by(tx)?.ok_or_else(|| invalid("bad-txns-inputs-missingorspent"))?;
                 fees += check_inputs(tx, &spent, height).map_err(invalid)?;
                 if fees > MAX_MONEY {
-                    return Err(invalid("bad-txns-accumulated-fee-outofrange"));
+                    return Err(invalid("bad-txns-accumulated-fee-outofrange").into());
                 }
                 let time_before = |height: u32| self.median_time(self.best[height.saturating_sub(1) as usize]);
                 let (last_height, last_time) = sequence_locks_end(tx, &spent, time_before);
                 if height >= self.network.csv && (last_height >= height as i64 || last_time >= time) {
-                    return Err(invalid("bad-txns-nonfinal"));
+                    return Err(invalid("bad-txns-nonfinal").into());
                 }
             }
             let outputs: Vec<TxOut> = spent.iter().map(|coin| coin.output.clone()).collect();
             sigops += sigop_cost(tx, &outputs, rules);
             if sigops > MAX_SIGOPS_COST {
-                return Err(invalid("bad-blk-sigops"));
+                return Err(invalid("bad-blk-sigops").into());
             }
             if !tx.is_coinbase() {
                 spendings.push((tx, outputs));
             }
-            self.coins.apply(tx, *id, height);
+            self.coins.apply(tx, *id, height, is_new);
             all_spent.push(spent);
         }
         let made = block.txs[0].outputs.iter().map(|output| output.value).sum::<i64>();
         if made > fees + self.network.subsidy(height) {
-            return Err(invalid("bad-cb-amount"));
+            return Err(invalid("bad-cb-amount").into());
         }
         let spendings: Vec<Spending> = spendings.iter().filter_map(|(tx, spent)| Spending::new(tx, spent)).collect();
         let inputs: Vec<(&Spending, usize)> =
@@ -737,7 +741,7 @@ impl<D: Disk> Chain<D> {
             Input::new(spending, *index).and_then(|mut input| verify(&mut input, rules).err())
         };
         match in_parts(&inputs, 16, check).into_iter().flatten().next() {
-            Some(error) => Err(invalid(&format!("block-script-verify-flag-failed ({})", error.text()))),
+            Some(error) => Err(invalid(&format!("block-script-verify-flag-failed ({})", error.text())).into()),
             None => Ok(()),
         }
     }

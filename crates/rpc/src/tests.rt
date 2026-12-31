@@ -23,7 +23,7 @@ type Node = Peers<FaultyDisk>;
 const NOW: i64 = 1_800_000_000_000;
 
 fn node(network: chain::Network) -> Node {
-    Peers::new(Chain::open(FaultyDisk::new(1), network, 1 << 30).unwrap(), [1; 32])
+    Peers::new(Chain::open([1, 2].map(FaultyDisk::new), network, 1 << 30).unwrap(), [1; 32])
 }
 
 fn ask(node: &mut Node, text: &str) -> Reply {
@@ -407,7 +407,9 @@ fn which_estimate_was_taken() {
 fn mine_stranger(node: &mut Node, now: i64) {
     let height = node.chain.best().len() as u32;
     let is_free = |coin: &Coin| coin.output.script == [0x51] && (!coin.is_coinbase || coin.height + 100 <= height);
-    let from = *node.chain.coins().iter().find(|(_, coin)| is_free(coin)).unwrap().0;
+    let mut from = None;
+    node.chain.coins().for_each(|at, coin| from = from.or(is_free(&coin).then_some(at))).unwrap();
+    let from = from.unwrap();
     let script = [&[OP_RETURN], vec![0; 600_000].as_slice()].concat();
     let input = TxIn { from, script: Vec::new(), sequence: u32::MAX, witness: Vec::new() };
     let tx = Tx { version: 2, inputs: vec![input], outputs: vec![TxOut { value: 0, script }], lock_time: 0 };
