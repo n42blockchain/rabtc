@@ -20,6 +20,7 @@ use script::{sigop_cost, verify, Input, Spending, MAX_BLOCK_WEIGHT, MAX_MONEY};
 use std::collections::{BTreeSet, HashMap};
 use store::disk::Disk;
 use store::log::{Log, LogError};
+use wire::snappy::{compress, expand_start};
 
 /// The records: headers, a block, the coins that a block spent as it joined the best chain, the last block leaving it,
 /// and a block that broke a rule.
@@ -138,6 +139,11 @@ fn corrupt(what: &str) -> LogError {
     LogError::Corrupt(what.to_string())
 }
 
+/// The first `wanted` bytes of a block, which the log has compressed.
+fn unpacked(bytes: &[u8], wanted: usize) -> Result<Vec<u8>, LogError> {
+    expand_start(bytes, MAX_BLOCK_WEIGHT as usize, wanted).map_err(|_| corrupt("a block can't be read"))
+}
+
 impl<D: Disk> Chain<D> {
     /// Opens what is on these disks, or starts with the first block. The second is for the coins. A snapshot follows each `every` bytes of the log.
     pub fn open([disk, coins]: [D; 2], network: Network, every: u64) -> Result<Chain<D>, LogError> {
@@ -176,7 +182,7 @@ impl<D: Disk> Chain<D> {
             chain.insert_header(genesis.header, 0);
             chain.best.push(0);
             if chain.log.last() == 0 {
-                chain.write(BLOCK, &genesis.encode())?;
+                chain.write(BLOCK, &compress(&genesis.encode()))?;
             }
         }
         if chain.entries[0].header != genesis.header {
@@ -216,6 +222,9 @@ impl<D: Disk> Chain<D> {
                 }
             }
             BLOCK => {
+                // The header and the count of the transactions.
+                let start = unpacked(input.take(input.remaining()).map_err(unreadable)?, 80 + 9)?;
+                let mut input = Reader::new(&start);
                 let header = Header::read(&mut input).map_err(unreadable)?;
                 let at = self.find(&header.hash()).ok_or_else(|| corrupt("a block has no header"))?;
                 let count = read_size(&mut input).map_err(unreadable)? as u32;
@@ -516,7 +525,7 @@ impl<D: Disk> Chain<D> {
     /// The block of an entry that has one.
     pub fn block(&self, at: usize) -> Result<Block, LogError> {
         let record = self.log.read(self.entries[at].block)?;
-        Block::decode(record.get(1..).unwrap_or_default()).map_err(|_| corrupt("a block can't be read"))
+        Block::decode(&unpacked(record.get(1..).unwrap_or_default(), usize::MAX)?).map_err(|_| corrupt("a block can't be read"))
     }
 
     /// The median of the times of a block and the ten before it.
@@ -731,7 +740,7 @@ impl<D: Disk> Chain<D> {
             self.commit()?;
             return Err(reject.into());
         }
-        let record = self.write(BLOCK, &block.encode())?;
+        let record = self.write(BLOCK, &compress(&block.encode()))?;
         self.insert_block(at, record, block.txs.len() as u32);
         // One that joins right on the tip needn't be read back.
         let held = (self.entries[at].parent == self.tip()).then_some((at, block, ids));

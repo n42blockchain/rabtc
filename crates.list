@@ -3,10 +3,11 @@ prim lib
 crypto lib
 secp lib crypto
 store lib prim crypto
+wire lib crypto
 base lib prim crypto secp
 script lib prim crypto secp base
-chain lib prim crypto secp store base script
-pool lib prim crypto secp store base script chain
-peer lib prim crypto secp store base script chain pool
-rpc lib prim crypto secp store base script chain pool peer
-node bin prim crypto secp store base script chain pool peer rpc
+chain lib prim crypto secp store wire base script
+pool lib prim crypto secp store wire base script chain
+peer lib prim crypto secp store wire base script chain pool
+rpc lib prim crypto secp store wire base script chain pool peer
+node bin prim crypto secp store wire base script chain pool peer rpc
