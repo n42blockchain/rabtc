@@ -1,4 +1,6 @@
-//! The file with all coins after a block that Core's `dumptxoutset` writes. It is from a stranger until its hash is known.
+//! The file with all coins after a block that Core's `dumptxoutset` writes. It is from a stranger, so nothing counts
+//! before the hash of all is the published one. That covers what Core checks for each coin: its height, its amount and its
+//! place.
 
 use crate::check::maybe;
 use crate::chain::Fail;
@@ -6,7 +8,6 @@ use crate::coins::Coin;
 use base::codec::read_size;
 use base::Hash;
 use prim::{DecodeError, Reader};
-use script::MAX_MONEY;
 use std::io::Read;
 
 /// So much is read at a time. No coin is as long as `LONGEST`, as its script has 10,000 bytes at the most.
@@ -56,20 +57,14 @@ impl<R: Read> Dump<R> {
     }
 
     /// The coins of the next transaction, in the order of their numbers. Core has those from 16,512 on before 128.
-    pub fn next(&mut self, height: u32) -> Result<Option<(Hash, Vec<(u32, Coin)>)>, Fail> {
+    pub fn next(&mut self) -> Result<Option<(Hash, Vec<(u32, Coin)>)>, Fail> {
         if self.left == 0 {
             return if self.at == self.buffer.len() { Ok(None) } else { Err(maybe("Bad snapshot - coins left over").into()) };
         }
         let (txid, count) = self.read(|input| Ok((input.array()?, read_size(input)?)))?;
-        self.left = self.left.checked_sub(count as u64).ok_or_else(|| maybe("Mismatch in coins count in snapshot metadata and actual snapshot data"))?;
-        let mut coins = Vec::new();
-        for _ in 0..count {
-            let (index, coin) = self.read(|input| Ok((read_size(input)?, Coin::read(input)?)))?;
-            if coin.height > height || index >= u32::MAX as usize || !(0..=MAX_MONEY).contains(&coin.output.value) {
-                return Err(maybe("Bad snapshot data").into());
-            }
-            coins.push((index as u32, coin));
-        }
+        self.left = self.left.checked_sub(count as u64).ok_or_else(|| bad(DecodeError::Invalid))?;
+        let one = |_| self.read(|input| Ok((read_size(input)? as u32, Coin::read(input)?)));
+        let mut coins = (0..count).map(one).collect::<Result<Vec<(u32, Coin)>, Fail>>()?;
         coins.sort_by_key(|(index, _)| *index);
         Ok(Some((txid, coins)))
     }

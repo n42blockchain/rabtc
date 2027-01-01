@@ -65,6 +65,7 @@ const METHODS: &[Method] = &[
     ("getbestblockhash", 0, &[]),
     ("getblock", 1, &[("blockhash", Text), ("verbosity|verbose", Any)]),
     ("getblockchaininfo", 0, &[]),
+    ("getchainstates", 0, &[]),
     ("getblockcount", 0, &[]),
     ("getblockhash", 1, &[("height", Number)]),
     ("getblockheader", 1, &[("blockhash", Text), ("verbose", Bool)]),
@@ -309,6 +310,7 @@ pub fn call<D: Disk>(peers: &mut Peers<D>, since: i64, now: i64, method: &str, p
         "getbestblockhash" => text(shown(&chain.entry(chain.tip()).hash)),
         "getblock" => block(chain, &given)?,
         "getblockchaininfo" => chain_info(peers, now),
+        "getchainstates" => chain_states(peers, now),
         "getblockcount" => Json::number(chain.best().len() - 1),
         "getblockhash" => {
             let height = given.integer(0, i32::MIN as i64, i32::MAX as i64)?;
@@ -481,6 +483,16 @@ fn chain_info<D: Disk>(peers: &mut Peers<D>, now: i64) -> Json {
     Json::object(members)
 }
 
+/// Only the chain in use. If it began with coins from a file, another one checks all blocks behind it.
+fn chain_states<D: Disk>(peers: &mut Peers<D>, now: i64) -> Json {
+    let (info, base) = (chain_info(peers, now), peers.chain.base());
+    let names = ["blocks", "bestblockhash", "bits", "target", "difficulty", "verificationprogress"];
+    let mut state: Vec<(&str, Json)> = names.into_iter().filter_map(|name| Some((name, info.get(name)?.clone()))).collect();
+    state.extend(base.map(|at| ("snapshot_blockhash", text(shown(&peers.chain.entry(at).hash)))));
+    state.push(("validated", Json::Bool(base.is_none())));
+    Json::object(vec![("headers", Json::number(peers.chain.leading().len() - 1)), ("chainstates", Json::List(vec![Json::object(state)]))])
+}
+
 /// The ends of all branches, the highest first.
 fn tips<D: Disk>(chain: &Chain<D>) -> Json {
     let others = || (0..chain.count()).filter(|at| !chain.is_in_best(*at));
@@ -641,7 +653,8 @@ fn transaction<D: Disk>(chain: &Chain<D>, pool: &Pool, given: &Arguments) -> Res
         find(chain, &given.hash(2, "parameter 3")?, "Block hash not found")?
     } else if !chain.has_index() {
         let hint = "Use -txindex or provide a block hash to enable blockchain transaction queries";
-        return Err(wrong(&format!("No such mempool transaction. {hint}")).into());
+        let more = if chain.base().is_some() { ". There is no index before all blocks are checked" } else { "" };
+        return Err(wrong(&format!("No such mempool transaction. {hint}{more}")).into());
     } else {
         chain.block_with(&txid)?.ok_or_else(|| wrong("No such mempool or blockchain transaction"))?
     };

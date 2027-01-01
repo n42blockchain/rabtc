@@ -3,21 +3,27 @@
 //! The node: `node -datadir=FOLDER [-chain=NAME] [-port=NUMBER] [-rpcport=NUMBER] [-prune=MIB]
 //! [-txindex=0|1] [-assumevalid=HASH|0] [-connect=ADDRESS:PORT]...`, with the names of Core.
 //!
+//! With the method `loadtxoutset`, it begins with coins whose hash Core knows, from a file of Core's `dumptxoutset`. This
+//! chain is in the folder `quick`, and while it is in use, the full one checks all blocks behind it.
+//!
 //! It only calls the addresses that it is told, and takes callers from this computer only. Who may read `.cookie` in
 //! the folder may ask it questions.
 
-use base::{hex, random, unhex, Hash};
-use chain::{Chain, Network, MAIN, REGTEST, SIGNET, TESTNET4};
+use base::json::Json;
+use base::{hex, random, shown, unhex, Hash};
+use chain::{Chain, Fail, Network, MAIN, REGTEST, SIGNET, TESTNET4};
 use peer::net::{self, Event};
 use peer::Peers;
 use pool::Kept;
-use rpc::{answer, call, http, Trouble};
+use rpc::{answer, call, http, Fault, Trouble};
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::mpsc::{channel, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use store::disk::{DiskError, Folder};
+use store::log::LogError;
 
 /// A snapshot of the coins follows so many bytes of the log.
 const SNAPSHOT_EVERY: u64 = 256 << 20;
@@ -25,6 +31,8 @@ const SNAPSHOT_EVERY: u64 = 256 << 20;
 const STEP: Duration = Duration::from_millis(50);
 /// Core's least size for the blocks, in MiB.
 const LEAST_PRUNE: u32 = 550;
+/// How often the two chains are compared while there are two.
+const COMPARE_EVERY: Duration = Duration::from_secs(10);
 
 struct Settings {
     folder: String,
@@ -101,15 +109,17 @@ fn write_cookie(path: &str) -> std::io::Result<String> {
 }
 
 /// Answers questions in the loop of the node, one at a time.
-fn serve(listener: TcpListener, secret: &str, events: Sender<Event<Folder>>) {
+fn serve(listener: TcpListener, secret: &str, events: Sender<Event<Folder>>, settings: Arc<Settings>) {
     let since = net::now();
     http::listen(listener, http::authorization(secret), move |text| {
         let mut is_stopping = false;
         let reply = answer(text, &mut |method, params| {
             let (sender, result) = channel();
             let is_stop = method == "stop";
+            let (settings, events_too) = (settings.clone(), events.clone());
             let task = move |peers: &mut Peers<Folder>| {
-                let result = match call(peers, since, net::now(), &method, params) {
+                let result = if method == "loadtxoutset" { load(peers, &params, settings, events_too) } else { call(peers, since, net::now(), &method, params) };
+                let result = match result {
                     Ok(result) => Ok(result),
                     Err(Trouble::Fault(fault)) => Err(fault),
                     Err(Trouble::Disk(error)) => return Err(error),
@@ -171,28 +181,153 @@ fn open(path: &str) -> Result<Folder, String> {
     Folder::open(path).map_err(|error| format!("{path}: {error:?}"))
 }
 
-fn run() -> Result<(), String> {
-    let settings = settings(std::env::args().skip(1))?;
-    create(&settings.folder)?;
-    let disks = [open(&format!("{}/chain", settings.folder))?, open(&format!("{}/coins", settings.folder))?];
-    // Blocks go in steps of this, which has to be well below the size that they may take.
-    let every = settings.prune.map_or(SNAPSHOT_EVERY, |target| SNAPSHOT_EVERY.min(target / 8));
-    let mut chain = Chain::open(disks, settings.network, every).map_err(|error| format!("{error:?}"))?;
-    match settings.prune {
-        Some(target) => chain.prune_to(target),
-        None if chain.first_kept() > 0 => return Err("old blocks are gone, so -prune is needed".to_string()),
-        None => {}
+impl Settings {
+    fn place(&self, name: &str) -> String {
+        format!("{}/{name}", self.folder)
     }
+
+    fn disks(&self, name: &str) -> Result<[Folder; 2], String> {
+        create(&self.place(name))?;
+        Ok([open(&self.place(&format!("{name}/chain")))?, open(&self.place(&format!("{name}/coins")))?])
+    }
+
+    /// Blocks go in steps of this, which has to be well below the size that they may take. Two chains share the memory.
+    fn every(&self, is_alone: bool) -> u64 {
+        let most = if is_alone { SNAPSHOT_EVERY } else { SNAPSHOT_EVERY / 4 };
+        self.prune.map_or(most, |target| most.min(target / 8))
+    }
+
+    /// The chain in this folder, and whether another one is beside it.
+    fn chain(&self, name: &str, is_alone: bool) -> Result<Chain<Folder>, String> {
+        let mut chain = Chain::open(self.disks(name)?, self.network, self.every(is_alone)).map_err(|error| format!("{error:?}"))?;
+        match self.prune {
+            Some(target) => chain.prune_to(target),
+            None if chain.first_kept() > 0 && chain.base().is_none() => return Err("old blocks are gone, so -prune is needed".to_string()),
+            None => {}
+        }
+        Ok(chain)
+    }
+
+    /// Gives a folder another name, as one step that outlasts a crash, or removes it if there is no name.
+    fn rename(&self, from: &str, to: Option<&str>) -> std::io::Result<()> {
+        match to {
+            Some(to) => std::fs::rename(&self.place(from), &self.place(to))?,
+            None if std::fs::exists(&self.place(from))? => std::fs::remove_dir_all(&self.place(from))?,
+            None => {}
+        }
+        std::fs::File::open(&self.folder)?.sync_all()
+    }
+}
+
+/// Goes on with the coins of a file, and checks all blocks behind that.
+fn load(peers: &mut Peers<Folder>, params: &Json, settings: Arc<Settings>, events: Sender<Event<Folder>>) -> Result<Json, Trouble> {
+    let fault = |code, text: String| Err(Trouble::Fault(Fault { code, text }));
+    let path = if let Json::List(all) = params { all.first() } else { params.get("path") }.and_then(Json::text);
+    let Some(path) = path else { return fault(-1, "loadtxoutset \"path\"".to_string()) };
+    // As in Core, from the data folder on.
+    let path = &if path.starts_with('/') { path.to_string() } else { settings.place(path) };
+    let refused = |reason: &str| fault(-32603, format!("Unable to load UTXO snapshot: {reason}. ({path})"));
+    if peers.chain.base().is_some() {
+        return refused("Can't activate a snapshot-based chainstate more than once");
+    }
+    if peers.pool.len() > 0 {
+        return refused("Can't activate a snapshot when mempool not empty");
+    }
+    let Ok((file, length)) = std::fs::File::open(path).and_then(|file| { let length = file.metadata()?.len(); Ok((file, length)) }) else {
+        return fault(-8, format!("Couldn't open file {path} for reading."));
+    };
+    let lost = |error: String| Trouble::Disk(corrupt(&error));
+    settings.rename("quick.new", None).map_err(|error| lost(error.to_string()))?;
+    match peers.chain.with_coins(settings.disks("quick.new").map_err(lost)?, settings.every(false), file, length) {
+        Ok(_) => {}
+        Err(Fail::Rejected(reject)) => return refused(&reject.reason),
+        Err(Fail::Disk(error)) => return Err(Trouble::Disk(error)),
+    }
+    settings.rename("quick.new", Some("quick")).map_err(|error| lost(error.to_string()))?;
+    let quick = settings.chain("quick", false).map_err(lost)?;
+    let (tip, height) = (shown(&quick.entry(quick.tip()).hash), quick.entry(quick.tip()).height);
+    let full = peers.change_chain(quick, net::now())?;
+    check(full, settings, events);
+    Ok(Json::object(vec![("tip_hash", Json::Text(tip)), ("base_height", Json::number(height)), ("path", Json::Text(path.to_string()))]))
+}
+
+fn corrupt(what: &str) -> LogError {
+    LogError::Corrupt(what.to_string())
+}
+
+/// Asks in the loop of a node. There is no answer if that has ended.
+fn ask<T: Send + 'static>(events: &Sender<Event<Folder>>, question: impl FnOnce(&mut Peers<Folder>) -> Result<T, LogError> + Send + 'static) -> Option<T> {
+    let (sender, answer) = channel();
+    let task = move |peers: &mut Peers<Folder>| {
+        let _ = sender.send(question(peers)?);
+        Ok(())
+    };
+    events.send(Event::Task(Box::new(task))).ok()?;
+    answer.recv().ok()
+}
+
+fn takes_any(chain: &Chain<Folder>, blocks: &[Hash]) -> bool {
+    blocks.iter().filter_map(|hash| chain.find(hash)).any(|at| chain.is_in_best(at))
+}
+
+/// Lets the full chain load and check all blocks, with connections of its own. Once it has the same tip as the one in
+/// use and the same coins, it takes its place. If they differ, the node ends.
+fn check(full: Chain<Folder>, settings: Arc<Settings>, events: Sender<Event<Folder>>) {
+    println!("the coins come from a file, and the blocks before them aren't checked yet; until then there is no index of transactions");
+    std::thread::spawn(move || {
+        let (its_events, inbox) = channel();
+        let (its_settings, channel) = (settings.clone(), (its_events.clone(), inbox));
+        let worker = std::thread::spawn(move || net::run(Peers::new(full, random().unwrap_or_default()), None, &its_settings.targets, channel));
+        while !compare(&events, &its_events)? {
+            std::thread::sleep(COMPARE_EVERY);
+        }
+        its_events.send(Event::Stop).ok()?;
+        let full = worker.join().ok()?.ok()?.into_chain();
+        ask(&events, move |peers| {
+            drop(peers.change_chain(full, net::now())?);
+            println!("all blocks are checked, and the coins are those of the file");
+            settings.rename("quick", Some("quick.old")).and_then(|_| settings.rename("quick.old", None)).map_err(|error| corrupt(&error.to_string()))
+        })
+    });
+}
+
+/// Whether both chains have the same tip and coins. No block of one may be refused by the other.
+fn compare(events: &Sender<Event<Folder>>, its_events: &Sender<Event<Folder>>) -> Option<bool> {
+    let (tip, refused) = ask(events, |peers| Ok((peers.chain.entry(peers.chain.tip()).hash, peers.chain.refused())))?;
+    let coins_at = move |chain: &Chain<Folder>| if chain.entry(chain.tip()).hash == tip { chain.coins().hash().map(Some) } else { Ok(None) };
+    let its = ask(its_events, move |peers| Ok((takes_any(&peers.chain, &refused), peers.chain.refused(), coins_at(&peers.chain)?)));
+    ask(events, move |peers| {
+        let (is_other, refused, coins) = its.ok_or_else(|| corrupt("the full check has failed"))?;
+        let own = if coins.is_some() { coins_at(&peers.chain)? } else { None };
+        if is_other || takes_any(&peers.chain, &refused) || (own.is_some() && own != coins) {
+            return Err(corrupt("the coins of the file are wrong: remove the folder `quick`, and the node goes on with the full chain"));
+        }
+        Ok(own.is_some())
+    })
+}
+
+fn run() -> Result<(), String> {
+    let settings = Arc::new(settings(std::env::args().skip(1))?);
+    create(&settings.folder)?;
+    for name in ["quick.new", "quick.old"] {
+        settings.rename(name, None).map_err(|error| format!("{name}: {error}"))?;
+    }
+    let is_alone = !std::fs::exists(&settings.place("quick")).map_err(|error| error.to_string())?;
+    let mut chain = settings.chain(".", is_alone)?;
     if settings.has_index {
-        chain.index_txs(open(&format!("{}/txindex", settings.folder))?).map_err(|error| format!("{error:?}"))?;
+        chain.index_txs(open(&settings.place("txindex"))?).map_err(|error| format!("{error:?}"))?;
+    }
+    let (events, inbox) = channel();
+    if !is_alone {
+        let full = std::mem::replace(&mut chain, settings.chain("quick", false)?);
+        check(full, settings.clone(), events.clone());
     }
     let mut peers = Peers::new(chain, random().map_err(|error| error.to_string())?);
     let (listener, rpc_listener) = (listen(settings.port)?, listen(settings.rpc_port)?);
     let cookie = format!("{}/.cookie", settings.folder);
     let secret = write_cookie(&cookie).map_err(|error| format!("{cookie}: {error}"))?;
-    let (events, inbox) = channel();
-    let its_events = events.clone();
-    std::thread::spawn(move || serve(rpc_listener, &secret, its_events));
+    let (its_events, its_settings) = (events.clone(), settings.clone());
+    std::thread::spawn(move || serve(rpc_listener, &secret, its_events, its_settings));
     let kept = format!("{}/pool", settings.folder);
     let hash_of = |chain: &Chain<Folder>| chain.entry(chain.tip()).hash;
     let bytes = std::fs::read(&kept).map_err(|error| error.to_string());
@@ -205,7 +340,7 @@ fn run() -> Result<(), String> {
     }
     let result = net::run(peers, Some(listener), &settings.targets, (events, inbox));
     let _ = std::fs::remove_file(&cookie);
-    let mut peers = result.map_err(|error| format!("the disk failed: {error:?}"))?;
+    let mut peers = result.map_err(|error| format!("the node can't go on: {error:?}"))?;
     // If not all came back yet, the old file knows more.
     if peers.pool.is_loaded {
         let bytes = peers.pool.keep(&hash_of(&peers.chain), net::now() / 1000);

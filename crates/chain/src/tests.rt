@@ -1861,7 +1861,7 @@ fn a_chain_begins_with_the_coins_of_a_file() {
         assert_eq!(refusal(&full, &changed(at)), "Unable to parse metadata");
     }
     assert_eq!(refusal(&full, &changed(11)), "assumeutxo block hash in snapshot metadata not recognized");
-    assert!(refusal(&full, &changed(43)).starts_with("Mismatch in coins") || refusal(&full, &changed(43)).starts_with("Bad snapshot"));
+    assert!(refusal(&full, &changed(43)).starts_with("Bad snapshot"));
     assert_eq!(refusal(&full, &changed(50)), unreadable);
     assert_eq!(refusal(&full, &[file.as_slice(), &[0]].concat()), "Bad snapshot - coins left over");
     for length in (0..51).chain([file.len() / 2, file.len() - 1]) {
@@ -1870,7 +1870,7 @@ fn a_chain_begins_with_the_coins_of_a_file() {
     // Whatever else is changed, it isn't taken.
     for at in (51..file.len()).step_by(file.len() / 300) {
         let reason = refusal(&full, &changed(at));
-        assert!(reason.starts_with("Bad snapshot") || reason.starts_with("Mismatch"), "{at}: {reason}");
+        assert!(reason.starts_with("Bad snapshot"), "{at}: {reason}");
     }
     // The chain has to have the header, in its best chain, and less work than that.
     assert_eq!(refusal(&open(source.network), &file), "The base block header must appear in the headers chain");

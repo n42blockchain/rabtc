@@ -158,6 +158,25 @@ impl<D: Disk> Peers<D> {
         peers
     }
 
+    /// Goes on with another chain, and with the pool if the last tip is in its best one. All peers have to call anew.
+    pub fn change_chain(&mut self, chain: Chain<D>, now: i64) -> Result<Chain<D>, LogError> {
+        let ids: Vec<u64> = self.peers.keys().copied().collect();
+        ids.into_iter().for_each(|id| self.drop(id, "the chain is another", now));
+        let mut new = Peers::new(chain, self.secret());
+        new.orders = self.orders();
+        let old = new.chain.find(&self.chain.entry(self.chain.tip()).hash);
+        if let Some(old) = old.filter(|old| self.pool.len() > 0 && new.chain.is_in_best(*old)) {
+            new.pool = std::mem::replace(&mut self.pool, Pool::new());
+            new.pool.new_tip(&new.chain, old, now / SECOND)?;
+        }
+        new.pool.is_loaded = true;
+        Ok(std::mem::replace(self, new).chain)
+    }
+
+    pub fn into_chain(self) -> Chain<D> {
+        self.chain
+    }
+
     fn secret(&mut self) -> [u8; 32] {
         self.count += 1;
         sha256d(&[self.seed.as_slice(), &self.count.to_le_bytes()].concat())
@@ -316,7 +335,7 @@ impl<D: Disk> Peers<D> {
 
     /// What we offer.
     pub fn services(&self) -> u64 {
-        NODE_WITNESS | if self.chain.target().is_some() { NODE_NETWORK_LIMITED } else { NODE_NETWORK }
+        NODE_WITNESS | if self.chain.is_pruned() { NODE_NETWORK_LIMITED } else { NODE_NETWORK }
     }
 
     fn send_version(&mut self, id: u64, now: i64) {
@@ -484,7 +503,7 @@ impl<D: Disk> Peers<D> {
     /// Whether pruning may have taken a block that this asks for. Nobody has to learn how far back our blocks go.
     fn is_too_old(&self, (kind, hash): &Item) -> bool {
         let is_deep = |at: usize| self.chain.entry(at).height + MAX_LIMITED < self.chain.best().len() as u32 - 1;
-        let is_block = kind & !WITNESS == MSG_BLOCK && self.chain.target().is_some();
+        let is_block = kind & !WITNESS == MSG_BLOCK && self.chain.is_pruned();
         is_block && self.chain.find(hash).is_some_and(|at| self.may_give(at) && is_deep(at))
     }
 

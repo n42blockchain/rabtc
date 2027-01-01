@@ -1,7 +1,6 @@
 //! The coins: all outputs that nobody has spent.
 
 use crate::chain::Fail;
-use crate::check::maybe;
 use crate::dump::Dump;
 use crate::table::Table;
 use base::key::read_key;
@@ -122,21 +121,17 @@ impl<D: Disk> Coins<D> {
         Ok(Coins(Table::open(disk, state)?))
     }
 
-    /// Takes all coins of a file, if there are none yet, and gives their hash. None may be from above this height.
-    pub(crate) fn load<R: Read>(&mut self, dump: &mut Dump<R>, height: u32) -> Result<Hash, Fail> {
-        let (mut hash, mut last) = (Sha256::new(), None);
-        self.0.fill(dump.left, || {
-            let Some((txid, coins)) = dump.next(height)? else { return Ok(None) };
+    /// Takes all coins of a file, if there are none yet, and gives their hash.
+    pub(crate) fn load<R: Read>(&mut self, dump: &mut Dump<R>) -> Result<Hash, Fail> {
+        let mut hash = Sha256::new();
+        self.0.fill::<Fail>(dump.left, || {
+            let Some((txid, coins)) = dump.next()? else { return Ok(None) };
             let mut entries = Vec::new();
             for (index, coin) in coins {
                 let (from, mut out) = (OutPoint { txid, index }, Writer::new());
-                let key = key_of(&from);
-                if last.replace(key).is_some_and(|last| last >= key) {
-                    return Err(Fail::from(maybe("Bad snapshot data")));
-                }
                 add_to_hash(&mut hash, &from, &coin);
                 coin.write(&mut out);
-                entries.push((key, Some(out.finish())));
+                entries.push((key_of(&from), Some(out.finish())));
             }
             Ok(Some(entries))
         })?;
@@ -173,6 +168,13 @@ impl<D: Disk> Coins<D> {
             }
         })?;
         result
+    }
+
+    /// Core's hash of all of them.
+    pub fn hash(&self) -> Result<Hash, LogError> {
+        let mut hash = Sha256::new();
+        self.for_each(|from, coin| add_to_hash(&mut hash, &from, &coin))?;
+        Ok(sha256(&hash.finish()))
     }
 
     /// The coins that the transaction spends, in the order of its inputs. `None` if one is missing.

@@ -20,6 +20,8 @@ With `-prune=550` or more, old blocks go once all of them take more MiB than tha
 
 As in Core, scripts and signatures aren't checked up to a block that Core's release names, once the best headers have it with two weeks of work on top. All else is checked. `-assumevalid=0` checks them all, `-assumevalid=HASH` names another block, and regtest has none.
 
+With Core's method `loadtxoutset`, the node begins with the coins after a block whose hash is in Core's list, from a file of Core's `dumptxoutset`. It takes them once it has the headers up to there and nothing in its pool, and goes on at once, while the full chain checks all blocks behind it. Until that is through, `getchainstates` says `"validated": false`, and there is no index of transactions. Then the full chain takes over. If its coins are others, the node ends, and says what to do. While it loads the file, and while it compares the coins at the end, it answers nobody: on mainnet that takes some minutes each.
+
 The node takes questions from this computer only, by default on the port of Core's network. Its password is new at each start, in `FOLDER/.cookie`, so Core's own client works too:
 
 ```sh

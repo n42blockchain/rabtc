@@ -1296,6 +1296,32 @@ fn has(node: &Node, tx: &Tx) -> bool {
 }
 
 #[test]
+fn another_chain_takes_over() {
+    let open = |blocks: &[Block]| {
+        let mut other = node(REGTEST, 2);
+        load(&mut other, blocks);
+        other.into_chain()
+    };
+    let (_, all, now) = ripe(1);
+    let more = blocks(&all[119].header, 120, 2, 1);
+    // The pool stays if the other chain goes on from the last tip, and not if it lacks that.
+    for (count, next, stays) in [(120, &more[..0], true), (120, &more[..], true), (119, &more[..0], false)] {
+        let mut node = ripe(1).0;
+        meet(&mut node, 1, true, true, now);
+        let tx = spend(&all[0].txs[0], 1000, 0);
+        node.submit_tx(&tx, now).unwrap();
+        hear(&mut node, now);
+        let old = node.change_chain(open(&[&all[..count], next].concat()), now).unwrap();
+        assert_eq!((old.best().len(), height(&node)), (121, count + next.len()));
+        assert!(matches!(node.orders().as_slice(), [Order::Drop(1, _)]));
+        assert_eq!((has(&node, &tx), node.count(true), node.pool.is_loaded), (stays, 0, true));
+        // It works on.
+        meet(&mut node, 2, true, true, now);
+        assert_eq!(node.count(true), 1);
+    }
+}
+
+#[test]
 fn transactions_reach_all() {
     let (one, all, start) = ripe(1);
     let mut net = Net::new(vec![one, ripe(2).0, ripe(3).0, ripe(4).0]);

@@ -266,10 +266,7 @@ impl<D: Disk> Chain<D> {
         let known = self.network.known_coins.iter().find(|known| known.0 == shown(&dump.base));
         let (_, hash) = known.ok_or_else(|| maybe("assumeutxo block hash in snapshot metadata not recognized"))?;
         let base = self.find(&dump.base).ok_or_else(|| maybe("The base block header must appear in the headers chain"))?;
-        let Entry { height, work, is_failed, .. } = self.entries[base];
-        if is_failed {
-            return Err(maybe("The base block header is part of an invalid chain").into());
-        }
+        let Entry { height, work, .. } = self.entries[base];
         if self.leading.get(height as usize) != Some(&base) {
             return Err(maybe("A forked headers-chain with more work than the chain with the snapshot base block header exists").into());
         }
@@ -281,7 +278,7 @@ impl<D: Disk> Chain<D> {
         for (parent, at) in self.leading[1..].iter().enumerate() {
             chain.insert_header(self.entries[*at].header, parent);
         }
-        if shown(&chain.coins.load(&mut dump, height)?) != *hash {
+        if shown(&chain.coins.load(&mut dump)?) != *hash {
             return Err(maybe("Bad snapshot content hash").into());
         }
         for at in 1..=height as usize {
@@ -387,6 +384,21 @@ impl<D: Disk> Chain<D> {
     /// The height of the first block of the best chain that is here with all after it.
     pub fn first_kept(&self) -> u32 {
         self.best.iter().rposition(|at| !self.entries[*at].has_block()).map_or(0, |height| height as u32 + 1)
+    }
+
+    /// The block whose coins came from a file, so that it was never here itself.
+    pub fn base(&self) -> Option<usize> {
+        self.best.iter().rev().find(|at| self.entries[**at].tx_count == 0).copied()
+    }
+
+    /// Whether the first blocks may be missing.
+    pub fn is_pruned(&self) -> bool {
+        self.target.is_some() || self.base().is_some()
+    }
+
+    /// The blocks that broke a rule.
+    pub fn refused(&self) -> Vec<Hash> {
+        self.entries.iter().filter(|entry| entry.is_failed).map(|entry| entry.hash).collect()
     }
 
     /// The first record that has to stay by the target, and for the blocks that may still leave or join the best chain.
