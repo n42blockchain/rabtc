@@ -56,6 +56,7 @@ Not used: its JSON, which refuses negative numbers and brings the BLS crate alon
 - The coins have Core's hash at the heights 110, 600, 1200 and 1700, also with `-prune=550` and `-txindex=1`, after 20 kills with `kill -9` on the way, and after a change to another branch, 300 blocks off and 302 on. All 2.7 million coins of a snapshot are byte for byte those of Core's `dumptxoutset`. 3,000 random transactions are the same from both.
 - The longest wait for an answer was 1 s, at a snapshot. It grows with the coins changed since the last one, not with all.
 - With three peers, one slow, one that stops and one with a bad block, the chain comes from the others, and the last two are dropped.
+- With these three, ours takes up to 768 MiB, against 561 with one. Blocks that come before their turn wait in the log: with 1.3 GiB of them there, the process took 69 MiB. But once the slow peer fills a gap, some 900 blocks join at once. They are in the log already, so the next snapshot comes only after 3.4 million changed coins and not after 256 MiB of blocks, and until then those coins are in memory. The bound is the one named above, some 0.9 GB.
 
 ## What stays open
 
