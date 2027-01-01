@@ -6,6 +6,7 @@
 mod chain;
 mod check;
 mod coins;
+mod dump;
 mod network;
 mod signet;
 mod table;
@@ -13,7 +14,7 @@ mod work;
 
 pub use chain::{Chain, Entry, Fail, MAX_TIMEWARP};
 pub use check::{check_block, commitment, check_inputs, is_final, sequence_locks_end, Reject, MAX_SIGOPS_COST};
-pub use coins::{Coin, Coins};
+pub use coins::{add_to_hash, Coin, Coins};
 pub use network::{Network, MAIN, REGTEST, SIGNET, TESTNET4};
 pub use work::{add, bits_of, is_enough, target_of, work_of_bits, Work};
 

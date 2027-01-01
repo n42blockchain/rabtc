@@ -1,11 +1,16 @@
 //! The coins: all outputs that nobody has spent.
 
+use crate::chain::Fail;
+use crate::check::maybe;
+use crate::dump::Dump;
 use crate::table::Table;
 use base::key::read_key;
 use base::tx::{OutPoint, Tx, TxOut};
 use base::Hash;
+use crypto::{sha256, Sha256};
 use prim::{DecodeError, Reader, Writer};
 use script::{MAX_SCRIPT, OP_RETURN};
+use std::io::Read;
 use store::disk::Disk;
 use store::log::LogError;
 
@@ -81,6 +86,15 @@ impl Coin {
     }
 }
 
+/// Adds a coin to Core's hash of all, which takes them in the order of their ids.
+pub fn add_to_hash(hash: &mut Sha256, from: &OutPoint, coin: &Coin) {
+    let mut out = Writer::new();
+    from.write(&mut out);
+    out.u32(coin.height << 1 | coin.is_coinbase as u32);
+    coin.output.write(&mut out);
+    hash.update(&out.finish());
+}
+
 /// By the id of the transaction, then the output's number.
 pub struct Coins<D>(Table<D, KEY>);
 
@@ -106,6 +120,27 @@ impl<D: Disk> Coins<D> {
     /// `state` is what `write_state` gave. Without it, there are no coins.
     pub(crate) fn open(disk: D, state: Option<&mut Reader>) -> Result<Coins<D>, LogError> {
         Ok(Coins(Table::open(disk, state)?))
+    }
+
+    /// Takes all coins of a file, if there are none yet, and gives their hash. None may be from above this height.
+    pub(crate) fn load<R: Read>(&mut self, dump: &mut Dump<R>, height: u32) -> Result<Hash, Fail> {
+        let (mut hash, mut last) = (Sha256::new(), None);
+        self.0.fill(dump.left, || {
+            let Some((txid, coins)) = dump.next(height)? else { return Ok(None) };
+            let mut entries = Vec::new();
+            for (index, coin) in coins {
+                let (from, mut out) = (OutPoint { txid, index }, Writer::new());
+                let key = key_of(&from);
+                if last.replace(key).is_some_and(|last| last >= key) {
+                    return Err(Fail::from(maybe("Bad snapshot data")));
+                }
+                add_to_hash(&mut hash, &from, &coin);
+                coin.write(&mut out);
+                entries.push((key, Some(out.finish())));
+            }
+            Ok(Some(entries))
+        })?;
+        Ok(sha256(&hash.finish()))
     }
 
     pub fn get(&self, from: &OutPoint) -> Result<Option<Coin>, LogError> {

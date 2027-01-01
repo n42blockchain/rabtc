@@ -83,7 +83,7 @@ pub(crate) struct Join<const K: usize> {
     synced: u64,
 }
 
-type Found<const K: usize> = ([u8; K], Option<Vec<u8>>);
+pub(crate) type Found<const K: usize> = ([u8; K], Option<Vec<u8>>);
 
 fn name_of(number: u64) -> String {
     format!("table-{number:016x}")
@@ -347,6 +347,19 @@ impl<D: Disk, const K: usize> Table<D, K> {
             let places = MOST_FILES.saturating_sub(self.files.len()).max(1) as u64;
             join.pace = LEAST_PACE.max((2 * join.left).div_ceil(count * places));
         }
+        Ok(())
+    }
+
+    /// Fills an empty table with so many entries at the most, which come in parts and in the order of their keys.
+    pub fn fill<E: From<LogError>>(&mut self, count: u64, mut next: impl FnMut() -> Result<Option<Vec<Found<K>>>, E>) -> Result<(), E> {
+        let mut all = self.begin(VecDeque::new(), 0..0, count)?;
+        while let Some(part) = next()? {
+            let size = part.len() as u64;
+            all.walks = walks(part.into(), 0..0);
+            self.go_on(&mut all, size)?;
+        }
+        self.go_on(&mut all, u64::MAX)?;
+        self.files.push(all.file);
         Ok(())
     }
 

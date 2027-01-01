@@ -7,7 +7,7 @@ use base::block::Block;
 use base::json::{parse, Json};
 use base::tx::{OutPoint, Tx};
 use base::{hex, shown, unhex, Hash};
-use chain::{Chain, Coin, MAIN, MAX_SIGOPS_COST, SIGNET};
+use chain::{add_to_hash, Chain, Coin, MAIN, MAX_SIGOPS_COST, SIGNET};
 use crypto::{sha256, Sha256};
 use peer::wire::{AGENT, VERSION};
 use peer::{service_names, Peers};
@@ -522,11 +522,7 @@ fn coins_info<D: Disk>(chain: &Chain<D>, given: &Arguments) -> Result<Json, Trou
     let (mut hash, mut last) = (Sha256::new(), None);
     let (mut txs, mut count, mut size, mut sum) = (0u64, 0u64, 0u64, 0i64);
     chain.coins().for_each(|from, coin| {
-        let mut out = Writer::new();
-        from.write(&mut out);
-        out.u32(coin.height << 1 | coin.is_coinbase as u32);
-        coin.output.write(&mut out);
-        hash.update(&out.finish());
+        add_to_hash(&mut hash, &from, &coin);
         txs += (last != Some(from.txid)) as u64;
         last = Some(from.txid);
         count += 1;

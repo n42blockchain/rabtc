@@ -7,6 +7,7 @@
 use crate::check::{check_block, check_inputs, check_witnesses, check_work, invalid, is_final, maybe};
 use crate::check::{sequence_locks_end, Reject, MAX_SIGOPS_COST};
 use crate::coins::{Coin, Coins};
+use crate::dump::Dump;
 use crate::network::{height_script, may_repeat, Network};
 use crate::table::Table;
 use crate::work::{add, takes_longer, work_of_bits, Work};
@@ -18,6 +19,7 @@ use prim::parts::in_parts;
 use prim::{DecodeError, Reader, Writer};
 use script::{sigop_cost, verify, Input, Spending, MAX_BLOCK_WEIGHT, MAX_MONEY};
 use std::collections::{BTreeSet, HashMap};
+use std::io::Read;
 use store::disk::Disk;
 use store::log::{Log, LogError};
 use wire::snappy::{compress, expand, expand_start};
@@ -104,7 +106,7 @@ impl Entry {
 }
 
 pub struct Chain<D> {
-    network: Network,
+    pub(crate) network: Network,
     pub(crate) log: Log<D>,
     /// A snapshot follows so many bytes of the log, or earlier if there are many changes.
     every: u64,
@@ -255,6 +257,41 @@ impl<D: Disk> Chain<D> {
             _ => return Err(corrupt(&format!("record {number} is of no kind, or from an older version"))),
         }
         Ok(())
+    }
+
+    /// Another chain on these empty disks that begins after a block whose coins Core knows, with those from its file. It
+    /// has the headers of this one, and looks as if the blocks up to there had been pruned.
+    pub fn with_coins<R: Read>(&self, disks: [D; 2], every: u64, file: R, length: u64) -> Result<Chain<D>, Fail> {
+        let mut dump = Dump::open(file, length, self.network.magic)?;
+        let known = self.network.known_coins.iter().find(|known| known.0 == shown(&dump.base));
+        let (_, hash) = known.ok_or_else(|| maybe("assumeutxo block hash in snapshot metadata not recognized"))?;
+        let base = self.find(&dump.base).ok_or_else(|| maybe("The base block header must appear in the headers chain"))?;
+        let Entry { height, work, is_failed, .. } = self.entries[base];
+        if is_failed {
+            return Err(maybe("The base block header is part of an invalid chain").into());
+        }
+        if self.leading.get(height as usize) != Some(&base) {
+            return Err(maybe("A forked headers-chain with more work than the chain with the snapshot base block header exists").into());
+        }
+        if work <= self.entries[self.tip()].work {
+            return Err(maybe("Work does not exceed active chainstate").into());
+        }
+        let mut chain = Chain::open(disks, self.network, every)?;
+        // So each header's number is its height.
+        for (parent, at) in self.leading[1..].iter().enumerate() {
+            chain.insert_header(self.entries[*at].header, parent);
+        }
+        if shown(&chain.coins.load(&mut dump, height)?) != *hash {
+            return Err(maybe("Bad snapshot content hash").into());
+        }
+        for at in 1..=height as usize {
+            chain.turns += 1;
+            chain.entries[at].turn = chain.turns;
+        }
+        chain.candidates.insert((work, u64::MAX - chain.turns, height as usize));
+        chain.best = chain.leading[..=height as usize].to_vec();
+        chain.snapshot()?;
+        Ok(chain)
     }
 
     /// Makes all changes so far durable.

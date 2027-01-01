@@ -1,0 +1,76 @@
+//! The file with all coins after a block that Core's `dumptxoutset` writes. It is from a stranger until its hash is known.
+
+use crate::check::maybe;
+use crate::chain::Fail;
+use crate::coins::Coin;
+use base::codec::read_size;
+use base::Hash;
+use prim::{DecodeError, Reader};
+use script::MAX_MONEY;
+use std::io::Read;
+
+/// So much is read at a time. No coin is as long as `LONGEST`, as its script has 10,000 bytes at the most.
+const PIECE: usize = 1 << 20;
+const LONGEST: usize = 1 << 14;
+
+pub(crate) struct Dump<R> {
+    from: R,
+    buffer: Vec<u8>,
+    at: usize,
+    /// The block after which these were all coins, and how many are still to come.
+    pub base: Hash,
+    pub left: u64,
+}
+
+fn bad(_: DecodeError) -> Fail {
+    maybe("Bad snapshot format or truncated snapshot").into()
+}
+
+impl<R: Read> Dump<R> {
+    /// `length` is that of the file.
+    pub fn open(from: R, length: u64, magic: [u8; 4]) -> Result<Dump<R>, Fail> {
+        let mut dump = Dump { from, buffer: Vec::new(), at: 0, base: [0; 32], left: 0 };
+        let (start, base, count) = dump.read(|input| Ok((input.array::<11>()?, input.array()?, input.u64()?)))?;
+        if start[..7] != *b"utxo\xff\x02\x00" || start[7..] != magic {
+            return Err(maybe("Unable to parse metadata").into());
+        }
+        // Room is made for all of them at once, and none has less than 4 bytes.
+        if count > length / 4 {
+            return Err(bad(DecodeError::TooLong));
+        }
+        (dump.base, dump.left) = (base, count);
+        Ok(dump)
+    }
+
+    fn read<T>(&mut self, read: impl FnOnce(&mut Reader) -> Result<T, DecodeError>) -> Result<T, Fail> {
+        if self.buffer.len() - self.at < LONGEST {
+            self.buffer.drain(..self.at);
+            self.at = 0;
+            let more = (&mut self.from).take(PIECE as u64).read_to_end(&mut self.buffer);
+            more.map_err(|error| Fail::from(maybe(&format!("Couldn't read the file: {error}"))))?;
+        }
+        let mut input = Reader::new(&self.buffer[self.at..]);
+        let result = read(&mut input).map_err(bad)?;
+        self.at = self.buffer.len() - input.remaining();
+        Ok(result)
+    }
+
+    /// The coins of the next transaction, in the order of their numbers. Core has those from 16,512 on before 128.
+    pub fn next(&mut self, height: u32) -> Result<Option<(Hash, Vec<(u32, Coin)>)>, Fail> {
+        if self.left == 0 {
+            return if self.at == self.buffer.len() { Ok(None) } else { Err(maybe("Bad snapshot - coins left over").into()) };
+        }
+        let (txid, count) = self.read(|input| Ok((input.array()?, read_size(input)?)))?;
+        self.left = self.left.checked_sub(count as u64).ok_or_else(|| maybe("Mismatch in coins count in snapshot metadata and actual snapshot data"))?;
+        let mut coins = Vec::new();
+        for _ in 0..count {
+            let (index, coin) = self.read(|input| Ok((read_size(input)?, Coin::read(input)?)))?;
+            if coin.height > height || index >= u32::MAX as usize || !(0..=MAX_MONEY).contains(&coin.output.value) {
+                return Err(maybe("Bad snapshot data").into());
+            }
+            coins.push((index as u32, coin));
+        }
+        coins.sort_by_key(|(index, _)| *index);
+        Ok(Some((txid, coins)))
+    }
+}

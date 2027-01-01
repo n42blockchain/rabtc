@@ -10,10 +10,12 @@ use crate::*;
 use base::block::{Block, Header};
 use base::tx::{OutPoint, Tx, TxIn, TxOut, NOWHERE};
 use base::{hex, sha256d, shown, unhex};
-use crypto::sha256;
+use base::codec::write_size;
+use crypto::{sha256, Sha256};
 use prim::{DecodeError, Reader, Writer};
 use script::{push, push_number, MAX_BLOCK_WEIGHT, OP_RETURN};
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 use store::disk::{Disk, DiskError};
 use store::faulty::{FaultyDisk, Random};
 use store::log::LogError;
@@ -1754,6 +1756,132 @@ fn blocks_are_kept_compressed() {
         chain = Chain::open(sides(&disk), REGTEST, 1 << 30).unwrap();
         assert_eq!(chain.entry(chain.tip()).tx_count, 1);
     }
+}
+
+/// A file as Core's `dumptxoutset` writes it, of all coins of this chain.
+fn dump(chain: &Chain<Side>) -> Vec<u8> {
+    let mut all: BTreeMap<[u8; 32], Vec<(u32, Coin)>> = BTreeMap::new();
+    chain.coins().for_each(|from, coin| all.entry(from.txid).or_default().push((from.index, coin))).unwrap();
+    let mut out = Writer::new();
+    out.fixed(b"utxo\xff\x02\x00");
+    out.fixed(&chain.network().magic);
+    out.fixed(&chain.entry(chain.tip()).hash);
+    out.u64(all.values().map(|coins| coins.len() as u64).sum());
+    for (txid, mut coins) in all {
+        // The order of Core's `VARINT`.
+        coins.sort_by_key(|(index, _)| ((128..16_512).contains(index), *index));
+        out.fixed(&txid);
+        write_size(&mut out, coins.len());
+        for (index, coin) in coins {
+            write_size(&mut out, index as usize);
+            coin.write(&mut out);
+        }
+    }
+    out.finish()
+}
+
+fn hash_of_coins(chain: &Chain<Side>) -> String {
+    let mut hash = Sha256::new();
+    chain.coins().for_each(|from, coin| add_to_hash(&mut hash, &from, &coin)).unwrap();
+    shown(&sha256(&hash.finish()))
+}
+
+/// This chain with its tip as a block whose coins are known.
+fn with_known(chain: &mut Chain<Side>) {
+    static TEXTS: OnceLock<(String, String)> = OnceLock::new();
+    static KNOWN: OnceLock<[(&'static str, &'static str); 1]> = OnceLock::new();
+    let (hash, coins) = TEXTS.get_or_init(|| (shown(&chain.entry(chain.tip()).hash), hash_of_coins(chain)));
+    chain.network.known_coins = KNOWN.get_or_init(|| [(hash, coins)]);
+}
+
+#[test]
+fn a_chain_begins_with_the_coins_of_a_file() {
+    let (mut source, coinbases) = grown(REGTEST, 110);
+    // One transaction has so many outputs that Core's order isn't that of their numbers.
+    let mut many = pay(vec![spend(&coinbases[1], 0)], 0);
+    many.outputs = vec![TxOut { value: 1, script: vec![TRUE] }; 17_000];
+    let block = child(&source, source.tip(), &[many.clone()]);
+    assert_eq!(give(&mut source, &block), GOOD);
+    with_known(&mut source);
+    let file = dump(&source);
+    let (base, known) = (source.tip(), hash_of_coins(&source));
+    // The same chain, of which only the headers and the first blocks are here.
+    let mut full = open(source.network);
+    let headers: Vec<Header> = source.best()[1..].iter().map(|at| source.entry(*at).header).collect();
+    full.accept_headers(&headers, DUMPED).unwrap();
+    for at in &source.best()[1..6] {
+        assert_eq!(give(&mut full, &source.block(*at).unwrap()), GOOD);
+    }
+    let disk = FaultyDisk::new(1);
+    let mut quick = full.with_coins(sides(&disk), 1 << 20, file.as_slice(), file.len() as u64).unwrap();
+    assert_eq!((quick.tip(), quick.first_kept(), hash_of_coins(&quick)), (111, 112, known));
+    // It goes on from there as the other does, also after a start.
+    let spending = pay((0..17_000).step_by(500).map(|index| TxIn { from: OutPoint { txid: many.txid(), index }, ..spend(&many, 0) }).collect(), 1);
+    let blocks = [child(&source, base, &[spending])];
+    for block in &blocks {
+        assert_eq!(give(&mut source, block), GOOD);
+        assert_eq!(give(&mut quick, block), GOOD);
+    }
+    for _ in 0..2 {
+        assert!(hash_of_coins(&quick) == hash_of_coins(&source) && quick.entry(quick.tip()).hash == source.entry(source.tip()).hash);
+        drop(quick);
+        quick = Chain::open(sides(&disk), source.network, 1 << 20).unwrap();
+    }
+    for _ in 0..3 {
+        let block = child(&source, source.tip(), &[]);
+        assert_eq!((give(&mut source, &block), give(&mut quick, &block)), (GOOD.to_string(), GOOD.to_string()));
+    }
+    // A branch from above the base can still win.
+    let mut parent = quick.ancestor(quick.tip(), 112);
+    for _ in 0..5 {
+        let mut block = child(&quick, parent, &[]);
+        block.header.time += 1;
+        let block = seal(block);
+        give(&mut quick, &block);
+        parent = quick.find(&block.header.hash()).unwrap();
+    }
+    assert_eq!(quick.tip(), parent);
+
+    let refusal = |full: &Chain<Side>, file: &[u8]| {
+        let length = file.len() as u64;
+        match full.with_coins(sides(&FaultyDisk::new(1)), 1 << 20, file, length) {
+            Err(Fail::Rejected(reject)) => reject.reason,
+            Err(Fail::Disk(error)) => format!("{error:?}"),
+            Ok(_) => GOOD.to_string(),
+        }
+    };
+    assert_eq!(refusal(&full, &file), GOOD);
+    let changed = |at: usize| {
+        let mut other = file.clone();
+        other[at] ^= 1;
+        other
+    };
+    let unreadable = "Bad snapshot format or truncated snapshot";
+    for at in [0, 4, 5, 6, 7, 10] {
+        assert_eq!(refusal(&full, &changed(at)), "Unable to parse metadata");
+    }
+    assert_eq!(refusal(&full, &changed(11)), "assumeutxo block hash in snapshot metadata not recognized");
+    assert!(refusal(&full, &changed(43)).starts_with("Mismatch in coins") || refusal(&full, &changed(43)).starts_with("Bad snapshot"));
+    assert_eq!(refusal(&full, &changed(50)), unreadable);
+    assert_eq!(refusal(&full, &[file.as_slice(), &[0]].concat()), "Bad snapshot - coins left over");
+    for length in (0..51).chain([file.len() / 2, file.len() - 1]) {
+        assert_eq!(refusal(&full, &file[..length]), unreadable, "{length}");
+    }
+    // Whatever else is changed, it isn't taken.
+    for at in (51..file.len()).step_by(file.len() / 300) {
+        let reason = refusal(&full, &changed(at));
+        assert!(reason.starts_with("Bad snapshot") || reason.starts_with("Mismatch"), "{at}: {reason}");
+    }
+    // The chain has to have the header, in its best chain, and less work than that.
+    assert_eq!(refusal(&open(source.network), &file), "The base block header must appear in the headers chain");
+    assert_eq!(refusal(&source, &file), "Work does not exceed active chainstate");
+    let mut parent = full.find(&source.entry(base).header.previous).unwrap();
+    for _ in 0..3 {
+        let mut block = child(&full, parent, &[]);
+        block.header.time += 1;
+        parent = full.accept_headers(&[seal(block).header], DUMPED).unwrap()[0];
+    }
+    assert!(refusal(&full, &file).starts_with("A forked headers-chain"));
 }
 
 #[test]
