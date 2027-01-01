@@ -13,6 +13,7 @@ The aim is the behaviour of Bitcoin Core's node in as little Rattle as possible.
 | 7a | `chain` | The coins in a table on the disk, with only the latest changes in memory | 350, done | The table against a map, with random changes, restarts and steps back; the crashes of stage 3; and `kill -9` some 900 times |
 | 7b | `chain`, `peer`, `rpc` | Pruning: `-prune` with a size, as in Core, and never the last 288 blocks | 100, done | Which blocks are left after each block, to the block; the size of the log; a reorg of 288 blocks; restarts |
 | 7c | `chain`, `rpc` | The index of transactions, `-txindex`, with `getindexinfo` | 110, done | Every transaction of a chain with a reorg, asked of Core and of ours; restarts, with and without the index |
+| 7f | `chain`, `peer`, `rpc`, `node` | `loadtxoutset`: a chain that begins with the coins of Core's file, and the check of all blocks behind it | 300, done | Core's three files for regtest, each through the whole way with Core's coins in the end; the file cut short or changed in some 300 places; a `kill -9` at 53 steps from the load to the stop after the change-over; wrong coins that the check behind has to find; the file of mainnet at 935,000, without a connection |
 | 7d | `wallet`, `rpc` | Wallet | open | Beside Core's wallet on regtest |
 | 7e | | Mainnet sync, pruned, as the disk here has no room for the whole chain | | The coins' hash at a height beside Core's own; the owner's word comes before the first connection |
 
@@ -32,14 +33,21 @@ Not used: its JSON, which refuses negative numbers and brings the BLS crate alon
 
 ## The coins on the disk
 
-- **Format:** files that never change after they are written, in a folder of their own. A file has the coins in the order of their ids, in pages of some 4 KiB with a checksum, then the first id of each page and a filter of 10 bits for each coin. An entry is a coin in the form of Core's database, or says that one is gone. A later file counts before an earlier one.
+- **Format:** files that never change after they are written, in a folder of their own. A file has the coins in the order of their ids, in pages of some 4 KiB with a checksum, then the first id of each page and a filter of 10 bits for each coin. An entry is a coin in the form of Core's database, or says that one is gone. Of its key it has only what differs from the one before in the page. A later file counts before an earlier one.
 - **Memory:** the changes since the last snapshot, and of each file the first ids and the filter. A snapshot comes after 256 MiB of blocks or 3.4 million changes, whichever is first, also while many blocks join or leave at once. So the changes in memory are bounded: reckoned, some 0.9 GB with the copy that is sorted to save them, and as much again for the index with `-txindex`. Measured: when 1,024 usual blocks, of 7,000 coins spent and 8,000 made, join at once, the process takes 0.93 GB at the most, blocks and filters included, and 0.16 s for each. With `-txindex` and 3,500 transactions in each it is 1.26 GB. There is no cache of our own for reading, as the kernel has one.
 - **Snapshot:** the changes go to a new file. Then the log's snapshot names the files, and those go that neither it nor the one before needs. It replaces the one with all coins in it.
 - **Joining:** the latest files are joined to one as long as each has less than twice what those after it have. So there are few files, and an entry is written again only a few times. This goes on beside the work, some entries after each block, at least 8 for each change and more if files would pile up. The old files don't change meanwhile, and no snapshot names the new one before it is whole. With 24 files all else would wait, which only happens if the node is started anew again and again before a join is done.
 - **Reorg:** the block and the coins that it spent are in the log. Undoing it changes the memory only.
 - **Restart, also after a crash:** the files of the last snapshot, and the log's records after it once more. A file that no snapshot names is removed.
 - **Cost, measured with 20 million coins on this computer, all in the kernel's memory:** 0.25 s for a block that spends 7,000 coins of the files and makes 8,000, one after the other, with its part of the joining. 3 s for a snapshot of 3.4 million changes, which is the longest that all else waits. No part of the joining took more than 0.24 s. 0.95 GB of memory at the most.
-- **Mainnet, reckoned for 170 million coins, a number still to be checked:** 12.5 GB at 74 bytes a coin, of which 3 are for checksums, ids and filter. Files of the snapshot before and a join under way come on top: by a model of the rule for joining, 1.4 times that in the middle and 2.7 times at the most. About 350 MB of memory for the ids and filters.
+- **Mainnet, measured with Core's file of height 935,000:** its 164,241,311 coins take 9.59 GB, which is 58.4 bytes a coin. It took 252 s to read the file and write them, with 0.8 GB of memory, and 146 s to read them back. Both times they had the hash that Core names. Files of the snapshot before and a join under way come on top: by a model of the rule for joining, 1.4 times that in the middle and 2.7 times at the most.
+
+## Beginning with known coins
+
+- **Two chains:** the one in use is in the folder `quick` and begins with the coins of the file. The full one stays where it was and goes on from there, with its own connections and its own thread. Every 10 s they are compared.
+- **The end:** once both have the same tip and the same coins, the full one takes over and `quick` goes. If the coins differ, or one chain has a block that the other refused, the node ends, and `quick` stays until somebody removes it.
+- **The folders:** a file is read into `quick.new`, which gets the name `quick` once it is whole and durable. At the change-over `quick` becomes `quick.old` and is then removed. So each of the two is one step, and a start removes `quick.new` and `quick.old`.
+- **What it takes:** each chain may have the whole size of `-prune`, and there is no index of transactions before the change-over. While the file is read and while the coins are compared, the node answers nobody.
 
 ## A long sync beside Core
 
