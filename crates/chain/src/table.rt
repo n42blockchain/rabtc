@@ -24,6 +24,8 @@ const LEAST_PACE: u64 = 8;
 /// table is opened anew so often that no join gets to its end.
 pub(crate) const MOST_FILES: usize = 24;
 const CHECKSUM: usize = 4;
+/// Says that the three bytes before the last of a key are 0 and left out, as in the number of nearly each output.
+const ZEROS: u8 = 0x80;
 /// For each entry in a file, so many bits of its filter, of which each entry sets some.
 const BITS: u64 = 10;
 const PROBES: u64 = 6;
@@ -73,6 +75,8 @@ pub(crate) struct Join<const K: usize> {
     /// How many of them for each change.
     pace: u64,
     page: Writer,
+    /// The last key in the page. Of the next one, only what comes after the same start is written, after its length.
+    last: [u8; K],
     size: usize,
     ready: Vec<u8>,
     written: u64,
@@ -110,9 +114,14 @@ impl<const K: usize> File<K> {
         }
         let mut input = Reader::new(body);
         let mut read = || {
-            let mut found = Vec::new();
+            let (mut found, mut key) = (Vec::new(), [0; K]);
             while input.remaining() > 0 {
-                let key = input.array()?;
+                let form = input.u8()?;
+                let end = if form & ZEROS == 0 { K - 1 } else { K - 4 };
+                let middle = key.get_mut((form & !ZEROS) as usize..end).ok_or(DecodeError::Invalid)?;
+                middle.copy_from_slice(input.take(middle.len())?);
+                key[end..].fill(0);
+                key[K - 1] = input.u8()?;
                 let size = read_size(&mut input)?;
                 found.push((key, if size == 0 { None } else { Some(input.take(size - 1)?.to_vec()) }));
             }
@@ -378,7 +387,7 @@ impl<D: Disk, const K: usize> Table<D, K> {
         self.next += 1;
         self.disk.create(&name_of(file.number)).map_err(LogError::Disk)?;
         let walks = walks(changes, places.clone());
-        Ok(Join { file, places, walks, left: count, pace: LEAST_PACE, page: Writer::new(), size: 0, ready: Vec::new(), written: 0, synced: 0 })
+        Ok(Join { file, places, walks, left: count, pace: LEAST_PACE, page: Writer::new(), last: [0; K], size: 0, ready: Vec::new(), written: 0, synced: 0 })
     }
 
     /// Writes so many entries more, and says whether the file is whole and durable.
@@ -398,10 +407,15 @@ impl<D: Disk, const K: usize> Table<D, K> {
                 if join.size == 0 {
                     file.pages.push((key, file.end));
                 }
-                join.page.fixed(&key);
+                let same = key[..K - 1].iter().zip(&join.last).take_while(|(one, other)| one == other).count();
+                let (form, end) = if same + 4 <= K && key[K - 4..K - 1] == [0; 3] { (ZEROS, K - 4) } else { (0, K - 1) };
+                join.page.u8(same as u8 | form);
+                join.page.fixed(&key[same..end]);
+                join.page.u8(key[K - 1]);
+                join.last = key;
                 write_size(&mut join.page, value.as_ref().map_or(0, |value| value.len() + 1));
                 join.page.fixed(value.as_deref().unwrap_or_default());
-                join.size += K + value.map_or(0, |value| value.len()) + 1;
+                join.size += end - same + value.map_or(0, |value| value.len()) + 3;
                 file.count += 1;
                 places(&key, bits).for_each(|at| file.filter[(at / 8) as usize] |= 1 << (at % 8));
             }
@@ -410,7 +424,7 @@ impl<D: Disk, const K: usize> Table<D, K> {
                 join.ready.extend_from_slice(&body);
                 join.ready.extend_from_slice(&sha256(&body)[..CHECKSUM]);
                 file.end = join.written + join.ready.len() as u64;
-                join.size = 0;
+                (join.size, join.last) = (0, [0; K]);
             }
             if is_last {
                 let tail = file.write_tail();
