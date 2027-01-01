@@ -20,7 +20,7 @@ use script::{sigop_cost, verify, Input, Spending, MAX_BLOCK_WEIGHT, MAX_MONEY};
 use std::collections::{BTreeSet, HashMap};
 use store::disk::Disk;
 use store::log::{Log, LogError};
-use wire::snappy::{compress, expand_start};
+use wire::snappy::{compress, expand, expand_start};
 
 /// The records: headers, a block, the coins that a block spent as it joined the best chain, the last block leaving it,
 /// and a block that broke a rule.
@@ -817,8 +817,8 @@ impl<D: Disk> Chain<D> {
         let hash = self.entries[at].hash;
         let count = bytes.len().div_ceil(PART).max(1);
         for part in 0..count {
-            let piece = &bytes[part * PART..bytes.len().min((part + 1) * PART)];
-            let record = self.write(CONNECT, &[hash.as_slice(), &[(part + 1 == count) as u8], piece].concat())?;
+            let piece = compress(&bytes[part * PART..bytes.len().min((part + 1) * PART)]);
+            let record = self.write(CONNECT, &[hash.as_slice(), &[(part + 1 == count) as u8], &piece].concat())?;
             if part == 0 {
                 self.entries[at].spent = record;
             }
@@ -842,7 +842,7 @@ impl<D: Disk> Chain<D> {
         loop {
             let record = self.log.read(number)?;
             let (head, piece) = record.split_at_checked(34).ok_or_else(|| corrupt("spent coins can't be read"))?;
-            bytes.extend_from_slice(piece);
+            bytes.extend(expand(piece, PART).map_err(|_| corrupt("spent coins can't be read"))?);
             number += 1;
             if head[33] == 1 {
                 break;

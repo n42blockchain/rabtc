@@ -1141,6 +1141,10 @@ fn many_spent_coins() {
     let block = child(&chain, chain.tip(), &[pay(inputs, 0)]);
     assert_eq!(give(&mut chain, &block), GOOD);
     assert_eq!(all_coins(&chain).len(), before - 500 + 2);
+    // The log has neither the blocks nor the spent coins in full.
+    let [log, _] = sides(&disk);
+    let size: u64 = log.list().unwrap().iter().map(|name| log.length(name).unwrap()).sum();
+    assert!(size < 1_000_000, "{size}");
     // A better chain on the side brings them back, also after a start.
     drop(chain);
     let mut chain = Chain::open(sides(&disk), REGTEST, 1 << 30).unwrap();
