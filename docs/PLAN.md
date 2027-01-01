@@ -34,11 +34,11 @@ Not used: its JSON, which refuses negative numbers and brings the BLS crate alon
 ## The coins on the disk
 
 - **Format:** files that never change after they are written, in a folder of their own. A file has the coins in the order of their ids, in pages of some 4 KiB with a checksum, then the first id of each page and a filter of 10 bits for each coin. An entry is a coin in the form of Core's database, or says that one is gone. Of its key it has only what differs from the one before in the page. A later file counts before an earlier one.
-- **Memory:** the changes since the last snapshot, and of each file the first ids and the filter. A snapshot comes after 256 MiB of blocks or 3.4 million changes, whichever is first, also while many blocks join or leave at once. So the changes in memory are bounded: reckoned, some 0.9 GB with the copy that is sorted to save them, and as much again for the index with `-txindex`. Measured: when 1,024 usual blocks, of 7,000 coins spent and 8,000 made, join at once, the process takes 0.93 GB at the most, blocks and filters included, and 0.16 s for each. With `-txindex` and 3,500 transactions in each it is 1.26 GB. There is no cache of our own for reading, as the kernel has one.
+- **Memory:** the changes since the last snapshot, and of each file the first ids and the filter. A snapshot comes after 256 MiB of the log or 3.4 million changes, whichever is first, also while many blocks join or leave at once. So the changes in memory are bounded: reckoned, some 0.9 GB with the copy that is sorted to save them, and as much again for the index with `-txindex`. Measured: when 1,024 usual blocks, of 7,000 coins spent and 8,000 made, join at once, the process takes 0.93 GB at the most, blocks and filters included, and 0.16 s for each. With `-txindex` and 3,500 transactions in each it is 1.26 GB. There is no cache of our own for reading, as the kernel has one.
 - **Snapshot:** the changes go to a new file. Then the log's snapshot names the files, and those go that neither it nor the one before needs. It replaces the one with all coins in it.
 - **Joining:** the latest files are joined to one as long as each has less than twice what those after it have. So there are few files, and an entry is written again only a few times. This goes on beside the work, some entries after each block, at least 8 for each change and more if files would pile up. The old files don't change meanwhile, and no snapshot names the new one before it is whole. With 24 files all else would wait, which only happens if the node is started anew again and again before a join is done.
-- **Reorg:** the block and the coins that it spent are in the log. Undoing it changes the memory only.
-- **Restart, also after a crash:** the files of the last snapshot, and the log's records after it once more. A file that no snapshot names is removed.
+- **Reorg:** the block and the coins that it spent are in the log, both compressed with Snappy. Undoing it changes the memory only.
+- **Restart, also after a crash:** the files of the last snapshot, and the log's records after it once more. A file that no snapshot names is removed. In the long sync below, up to some 240 full blocks come between two snapshots, against 170 before the log was compressed, and so many may have to be gone through again.
 - **Cost, measured with 20 million coins on this computer, all in the kernel's memory:** 0.25 s for a block that spends 7,000 coins of the files and makes 8,000, one after the other, with its part of the joining. 3 s for a snapshot of 3.4 million changes, which is the longest that all else waits. No part of the joining took more than 0.24 s. 0.95 GB of memory at the most.
 - **Mainnet, measured with Core's file of height 935,000:** its 164,241,311 coins take 9.59 GB, which is 58.4 bytes a coin. It took 252 s to read the file and write them, with 0.8 GB of memory, and 146 s to read them back. Both times they had the hash that Core names. Files of the snapshot before and a join under way come on top: by a model of the rule for joining, 1.4 times that in the middle and 2.7 times at the most.
 
@@ -57,21 +57,22 @@ Not used: its JSON, which refuses negative numbers and brings the BLS crate alon
 |---|---|---|
 | Time | 150 s | 93 s |
 | Processor | 808 s | 526 s |
-| Memory at the most | 561 MiB | 442 MiB |
-| Disk after the stop | 3,121 MiB | 2,618 MiB |
+| Memory at the most | 780 MiB | 442 MiB |
+| Disk after the stop | 2,256 MiB | 2,618 MiB |
 | Open files at the most | 16 | 19 |
 
+- Time and processor are from before the log was compressed. Since then, six runs each of the build before and the one after, by turns on 16 CPUs of their own, took 136 s both, and 764 s and 762 s of processor. The log went from 2,526 MB to 1,796 MB. A snapshot comes after as many bytes of it as before, so after more blocks, and up to 200 MiB more of changed coins wait in memory.
 - The coins have Core's hash at the heights 110, 600, 1200 and 1700, also with `-prune=550` and `-txindex=1`, after 20 kills with `kill -9` on the way, and after a change to another branch, 300 blocks off and 302 on. All 2.7 million coins of a snapshot are byte for byte those of Core's `dumptxoutset`. 3,000 random transactions are the same from both.
 - The longest wait for an answer was 1 s, at a snapshot. It grows with the coins changed since the last one, not with all.
 - With three peers, one slow, one that stops and one with a bad block, the chain comes from the others, and the last two are dropped.
-- With these three, ours takes up to 768 MiB, against 561 with one. Blocks that come before their turn wait in the log: with 1.3 GiB of them there, the process took 69 MiB. But once the slow peer fills a gap, some 900 blocks join at once. They are in the log already, so the next snapshot comes only after 3.4 million changed coins and not after 256 MiB of blocks, and until then those coins are in memory. The bound is the one named above, some 0.9 GB.
+- With these three, ours took up to 768 MiB, against 561 with one, both before the log was compressed. Blocks that come before their turn wait in the log: with 1.3 GiB of them there, the process took 69 MiB. But once the slow peer fills a gap, some 900 blocks join at once. They are in the log already, so the next snapshot comes only after 3.4 million changed coins and not after 256 MiB of blocks, and until then those coins are in memory. The bound is the one named above, some 0.9 GB.
 
 ## What stays open
 
 - Only a part is proved, which [PROOFS.md](PROOFS.md) names. In all else, an index or an overflow is checked while running, and an error there ends the process. So no input from outside may reach one.
-- Testnet4 and signet need the owner's word before the first connection, as mainnet does. Until then their rules are tested with recorded headers.
+- Testnet4 and mainnet need the owner's word before the first connection, which signet has. Until then their rules are tested with recorded headers.
 - Without `-prune` the log keeps every block. With it, blocks go by themselves; Core can also be told when, with `pruneblockchain`. The size counts blocks and spent coins, and up to 5% more is taken by what frames them.
-- While a snapshot is written, the node does nothing else, for some 3 s at the most. That comes after each 256 MiB of blocks. Nor does it answer while a reorg goes on: 36 s for the 300 blocks above.
+- While a snapshot is written, the node does nothing else, for some 3 s at the most. That comes after each 256 MiB of the log. Nor does it answer while a reorg goes on: 36 s for the 300 blocks above.
 - What Core's node does and ours doesn't: finding peers by itself (it calls only those of `-connect`), the encrypted transport of BIP 324, compact blocks, `getblocks`, choosing whom to drop when all places for callers are taken, and remembering the addresses of peers that misbehaved. Core speaks to ours without all of these.
 - What Core's pool does and ours doesn't: changed priorities. Core also has one limit for news to peers that called and a higher one for the others, where ours has one for all.
 - After a kill, the index of transactions may have lost what is only in blocks that left the best chain since the last snapshot: such a transaction isn't found, or an earlier of its blocks is named, where Core names the last one. What is in the best chain is always found.
