@@ -18,10 +18,13 @@ no use after free and no data race. That is what Rattle's Rust dialect proves wi
   bit of the sign, for 0 and for more than 256 bits. It never panics, and it ends.
 - `write_size` and `read_size`: what is written is the form of Core's `WriteCompactSize`. What is read is that form of the size
   that comes out, so a longer form is refused, and each size up to Core's limit is read back.
+- `read_place`: a place in a block that is told as a distance (BIP 152) is not before the one that it is counted from, and below
+  2^16. What is read is the form of exactly that distance.
 - `bits_of`: it gives what Core's `GetCompact` makes of the number. It never panics, and it ends.
 
 **Proved** for whatever bytes come in: these never panic and always end. In `base` the readers of sizes, lists, transactions,
-headers and blocks, in `peer` those of the version message, of items and of locators, and in `script` those of one operation
+headers and blocks, in `peer` those of the version message, of items, of locators and of the
+question for single transactions of a block, and in `script` those of one operation
 (`next_op`) and of the strict form of a signature. `last_push` never panics.
 
 **Not proved**: that anything is correct, but for the contracts above, and that the rest of the code doesn't panic and ends. The

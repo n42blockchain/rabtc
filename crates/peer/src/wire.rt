@@ -18,6 +18,8 @@ pub const NODE_NETWORK_LIMITED: u64 = 1 << 10;
 
 pub const MSG_TX: u32 = 1;
 pub const MSG_BLOCK: u32 = 2;
+/// A block with short ids in place of its transactions.
+pub const MSG_SHORT: u32 = 4;
 pub const MSG_WTX: u32 = 5;
 pub const WITNESS: u32 = 1 << 30;
 

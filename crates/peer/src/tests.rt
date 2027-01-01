@@ -1,6 +1,7 @@
 use crate::headers::LowWork;
 use crate::hints::{Hints, Question, ANSWER, DELAY, MAX_HINTS};
 use crate::peers::{Order, Peers};
+use crate::short::{put, shorten, sip};
 use crate::wire::*;
 use base::block::{Block, Header};
 use base::codec::write_size;
@@ -8,7 +9,7 @@ use base::tx::{OutPoint, Tx, TxIn, TxOut, NOWHERE};
 use base::Hash;
 use chain::{add, is_enough, work_of_bits, Chain, Network, Work, REGTEST};
 use prim::{Reader, Writer};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use store::faulty::FaultyDisk;
 
 type Node = Peers<FaultyDisk>;
@@ -307,7 +308,7 @@ fn handshake() {
     assert_eq!(played.say("ping", &[0; 8], now), []);
     // A second one is ignored.
     assert_eq!(played.say("version", &version(1).encode(), now), []);
-    assert_eq!(names(&played.say("verack", &[], now)), ["ping", "getheaders"]);
+    assert_eq!(names(&played.say("verack", &[], now)), ["sendcmpct", "ping", "getheaders"]);
     assert_eq!(played.say("ping", &[3; 8], now), [("pong".to_string(), vec![3; 8])]);
     assert_eq!(played.say("ping", &[3; 7], now), []);
 
@@ -1980,8 +1981,273 @@ fn a_node_that_prunes() {
     assert_eq!(played.say("getdata", &ask(110), now).len(), is_there as usize);
     assert_eq!(played.say("getdata", &ask(113), now), [("block".to_string(), all[112].encode())]);
     assert_eq!(names(&played.say("getdata", &ask(109), now)), ["DROP"]);
+    // With short ids it is no other, nor for single transactions, where a block as deep comes whole.
+    let hash = |height: usize| all[height - 1].header.hash();
+    let question = |height: usize| ("getblocktxn", [hash(height).as_slice(), &[1, 0]].concat());
+    let mut played = Played::new(played.node, true, now);
+    assert_eq!(played.say("getblocktxn", &question(113).1, now), [("block".to_string(), all[112].encode())]);
+    for (command, payload) in [question(109), ("getdata", write_items(&[(MSG_SHORT, hash(109))]))] {
+        assert_eq!(names(&played.say(command, &payload, now)), ["DROP"]);
+        played = Played::new(played.node, true, now);
+    }
     // It neither asks for what it dropped nor takes it.
     let mut played = Played::new(played.node, false, now);
     let answers = played.say("headers", &headers_of(&all[..400]), now);
     assert!(items(&answers, "getdata").is_empty());
+}
+
+/// A block on top of the last, with these transactions and a commitment to their witnesses.
+fn block_with(last: &Block, height: u32, txs: &[Tx]) -> Block {
+    let mut block = blocks(&last.header, height, 1, 9).remove(0);
+    block.txs.extend_from_slice(txs);
+    block.txs[0].inputs[0].witness = vec![vec![0; 32]];
+    let root = base::sha256d(&[block.witness_root(), [0; 32]].concat());
+    block.txs[0].outputs.push(TxOut { value: 0, script: [&[0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed], root.as_slice()].concat() });
+    block.header.merkle_root = block.merkle_root().0;
+    seal_block(block)
+}
+
+/// The start of a message with short ids: how many there are, and then each.
+fn start_of(block: &Block, ids: &[u64]) -> Vec<u8> {
+    let mut out = Writer::new();
+    block.header.write(&mut out);
+    out.u64(7);
+    write_size(&mut out, ids.len());
+    ids.iter().for_each(|id| out.fixed(&id.to_le_bytes()[..6]));
+    out.finish()
+}
+
+fn singles(block: &Block, txs: &[Tx]) -> Vec<u8> {
+    let txs: Vec<Vec<u8>> = txs.iter().map(Tx::encode).collect();
+    [block.header.hash().as_slice(), &[txs.len() as u8], &txs.concat()].concat()
+}
+
+/// A node with the first three of four transactions in its pool, and a peer that gives blocks with short ids and has
+/// told of the one with all four. The node has asked for it.
+fn before_short(is_inbound: bool) -> (Played, Block, Vec<Tx>, i64) {
+    let (mut node, all, now) = ripe(1);
+    let txs: Vec<Tx> = (0..4).map(|at| spend(&all[at].txs[0], 1000, 0)).collect();
+    node.tick(now);
+    txs[..3].iter().for_each(|tx| node.submit_tx(tx, now).unwrap());
+    let block = block_with(&all[119], 120, &txs);
+    let mut played = Played::new(node, is_inbound, now);
+    played.say("sendcmpct", &[0, 2, 0, 0, 0, 0, 0, 0, 0], now);
+    let answers = played.say("headers", &headers_of(&[block.clone()]), now);
+    assert_eq!(items(&answers, "getdata"), [(MSG_SHORT, block.header.hash())]);
+    (played, block, txs, now)
+}
+
+fn asks_whole(answers: &[(String, Vec<u8>)], block: &Block) -> bool {
+    names(answers) == ["getdata"] && items(answers, "getdata") == [(MSG_BLOCK | WITNESS, block.header.hash())]
+}
+
+#[test]
+fn short_ids() {
+    // The 33rd vector of `hash_tests.cpp` in Bitcoin Core v32.2.
+    assert_eq!(sip([0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908], &std::array::from_fn(|at| at as u8)), 0x7127_512f_72f2_7cce);
+    let txs: Vec<Tx> = (0..4).map(|mark| spend(&first_blocks(1)[0].txs[0], 0, mark)).collect();
+    let places: HashMap<u64, usize> = [(5, 0), (6, 1), (7, 3)].into_iter().collect();
+    let mut open = [None, None, Some(txs[3].clone()), None];
+    put(&mut open, &places, [(5, &txs[0]), (6, &txs[1]), (5, &txs[2]), (9, &txs[2]), (5, &txs[3])].into_iter());
+    assert!(open == [None, Some(txs[1].clone()), Some(txs[3].clone()), None]);
+}
+
+#[test]
+fn a_block_from_the_pool() {
+    let (mut played, block, txs, now) = before_short(true);
+    let hash = block.header.hash();
+    let short = shorten(&block, 7);
+    assert!(short.len() < 400);
+    // Another block isn't meant. The coinbase is at 0, so the one that the pool lacks is at 4.
+    assert_eq!(played.say("cmpctblock", &shorten(&first_blocks(1)[0], 7), now), []);
+    assert_eq!(played.say("cmpctblock", &short, now), [("getblocktxn".to_string(), [hash.as_slice(), &[1, 4]].concat())]);
+    // It counts once, and so does the answer. One for another block isn't meant.
+    assert_eq!(played.say("cmpctblock", &short, now), []);
+    assert_eq!(played.say("blocktxn", &[&[5; 32], [0].as_slice()].concat(), now), []);
+    played.say("blocktxn", &singles(&block, &txs[3..]), now);
+    assert_eq!((played.node.chain.entry(played.node.chain.tip()).hash, played.node.pool.len()), (hash, 0));
+    assert_eq!(played.say("blocktxn", &singles(&block, &txs[3..]), now), []);
+
+    // Nothing is missing, and nothing is asked. The next block is the peer's only one again, so it comes the same way.
+    let next = block_with(&block, 121, &[spend(&txs[0], 1000, 0)]);
+    played.node.submit_tx(&next.txs[1], now).unwrap();
+    let asked = played.say("headers", &headers_of(&[next.clone()]), now);
+    assert_eq!(items(&asked, "getdata"), [(MSG_SHORT, next.header.hash())]);
+    assert!(!names(&played.say("cmpctblock", &shorten(&next, 1), now)).contains(&"getblocktxn"));
+    assert_eq!(height(&played.node), 122);
+    // Two at once, or one for a peer that never offered it, come whole.
+    let more = blocks(&next.header, 122, 3, 1);
+    let asked = items(&played.say("headers", &headers_of(&more[..2]), now), "getdata");
+    assert_eq!(asked, [0, 1].map(|at| (MSG_BLOCK | WITNESS, more[at].header.hash())));
+    more[..2].iter().for_each(|block| drop(played.say("block", &block.encode(), now)));
+    join(&mut played.node, 1, true, &more[2..], now);
+    assert_eq!(heard_items(&mut played.node, "getdata", now), [(1, (MSG_BLOCK | WITNESS, more[2].header.hash()))]);
+}
+
+#[test]
+fn a_wrong_short_id_is_nobodys_fault() {
+    let ends = |mut played: Played, block: &Block, answers: &[(String, Vec<u8>)], now: i64| {
+        assert!(asks_whole(answers, block), "{:?}", names(answers));
+        // The block isn't marked as bad, and is taken when it comes whole. Short ids for it count no more.
+        assert_eq!(played.say("cmpctblock", &shorten(block, 7), now), []);
+        played.say("block", &block.encode(), now);
+        assert_eq!(height(&played.node), 121);
+        assert!(played.is_there());
+    };
+    // Two with the same short id.
+    let (mut played, block, _, now) = before_short(true);
+    let answers = played.say("cmpctblock", &[start_of(&block, &[5, 6, 5, 8]), vec![1, 0], block.txs[0].encode()].concat(), now);
+    ends(played, &block, &answers, now);
+    // The pool has another with this short id, here by putting the first one twice, so that the root is another.
+    let (mut played, block, txs, now) = before_short(true);
+    played.say("cmpctblock", &shorten(&block, 7), now);
+    let answers = played.say("blocktxn", &singles(&block, &txs[..1]), now);
+    ends(played, &block, &answers, now);
+    // It has the same id, but another witness.
+    let (mut played, block, txs, now) = before_short(true);
+    played.say("cmpctblock", &shorten(&block, 7), now);
+    let mut other = txs[3].clone();
+    other.inputs[0].witness.push(vec![1]);
+    assert_eq!(other.txid(), txs[3].txid());
+    let answers = played.say("blocktxn", &singles(&block, &[other]), now);
+    ends(played, &block, &answers, now);
+}
+
+#[test]
+fn bad_blocks_with_short_ids() {
+    let whole = |block: &Block| block.txs[0].encode();
+    let wrong: [&dyn Fn(&Block) -> Vec<u8>; 7] = [
+        // Cut off, without any transaction, and with one at a place that nothing leads to.
+        &|block| start_of(block, &[1, 2, 3]),
+        &|block| [start_of(block, &[]), vec![0]].concat(),
+        &|block| [start_of(block, &[1, 2]), vec![1, 3], whole(block)].concat(),
+        // Differences that lead beyond 16 bits, one alone and two together, and too many short ids.
+        &|block| [start_of(block, &[1, 2]), vec![1, 254, 0, 0, 1, 0], whole(block)].concat(),
+        &|block| [start_of(block, &[1; 65_535]), vec![2, 0], whole(block), vec![253, 0xff, 0xff], whole(block)].concat(),
+        &|block| [start_of(block, &(0..65_535).collect::<Vec<u64>>()), vec![1, 0], whole(block)].concat(),
+        &|block| start_of(block, &(0..65_536).collect::<Vec<u64>>()),
+    ];
+    for (at, make) in wrong.iter().enumerate() {
+        let (mut played, block, _, now) = before_short(true);
+        assert_eq!(names(&played.say("cmpctblock", &make(&block), now)), ["DROP"], "{at}");
+        // Who was chosen stays, and is asked for the whole.
+        let (mut played, block, _, now) = before_short(false);
+        assert!(asks_whole(&played.say("cmpctblock", &make(&block), now), &block), "{at}");
+    }
+    // As many as there may be.
+    let (mut played, block, _, now) = before_short(true);
+    let most = [start_of(&block, &(0..65_534).collect::<Vec<u64>>()), vec![1, 0], whole(&block)].concat();
+    assert_eq!(names(&played.say("cmpctblock", &most, now)), ["getblocktxn"]);
+    // Too few, too many, and none that can be read.
+    for make in [|_: &[Tx]| Vec::new(), |txs: &[Tx]| txs[2..].to_vec()] {
+        let (mut played, block, txs, now) = before_short(true);
+        played.say("cmpctblock", &shorten(&block, 7), now);
+        assert_eq!(names(&played.say("blocktxn", &singles(&block, &make(&txs)), now)), ["DROP"]);
+    }
+    let (mut played, block, _, now) = before_short(true);
+    played.say("cmpctblock", &shorten(&block, 7), now);
+    assert_eq!(names(&played.say("blocktxn", &[block.header.hash().as_slice(), &[1, 1]].concat(), now)), ["DROP"]);
+    assert_eq!(names(&played.say("sendcmpct", &[], now)), [""; 0]);
+
+    // Once the block came whole, what belongs to the short ids counts no more.
+    for has_short in [false, true] {
+        let (mut played, block, _, now) = before_short(true);
+        if has_short {
+            played.say("cmpctblock", &shorten(&block, 7), now);
+        }
+        played.say("block", &block.encode(), now);
+        assert_eq!(played.say("cmpctblock", &[start_of(&block, &[]), vec![0]].concat(), now), []);
+        assert_eq!(played.say("blocktxn", &singles(&block, &[]), now), []);
+    }
+
+    // A block that breaks a rule is marked, but who gave its short ids may not have checked it. That also holds if it
+    // is only found with the block after it, as one beside the tip isn't checked before.
+    for is_beside in [false, true] {
+        let (mut node, all, now) = ripe(1);
+        let mut rich = block_with(&all[119], 120, &[]);
+        rich.txs[0].outputs[0].value += 1;
+        rich.header.merkle_root = rich.merkle_root().0;
+        let rich = seal_block(rich);
+        if is_beside {
+            load(&mut node, &blocks(&all[119].header, 120, 1, 1));
+        }
+        node.tick(now);
+        let mut played = Played::new(node, true, now);
+        played.say("sendcmpct", &[0, 2, 0, 0, 0, 0, 0, 0, 0], now);
+        played.say("headers", &headers_of(&[rich.clone()]), now);
+        assert!(!names(&played.say("cmpctblock", &shorten(&rich, 7), now)).contains(&"getdata"));
+        let at = played.node.chain.find(&rich.header.hash()).unwrap();
+        assert_eq!(played.node.chain.entry(at).is_failed, !is_beside);
+        if is_beside {
+            let next = blocks(&rich.header, 121, 1, 1).remove(0);
+            played.node.chain.accept_headers(&[next.header], now / 1000).unwrap();
+            played.node.submit_block(next, now).unwrap();
+            played.say("block", &all[0].encode(), now);
+        }
+        assert!(played.node.chain.entry(at).is_failed && played.is_there());
+    }
+}
+
+#[test]
+fn a_half_filled_block_has_to_come_in_time() {
+    let (mut played, block, _, now) = before_short(true);
+    played.say("cmpctblock", &shorten(&block, 7), now);
+    join(&mut played.node, 1, true, &[block.clone()], now);
+    hear(&mut played.node, now);
+    assert_eq!(heard_items(&mut played.node, "getdata", now + 10 * MINUTE), []);
+    // Now the other one is asked.
+    played.node.tick(now + 10 * MINUTE + 1);
+    played.node.tick(now + 10 * MINUTE + 1);
+    let heard = hear(&mut played.node, now);
+    assert_eq!(who_got(&heard, "DROP"), [ID]);
+    assert_eq!(asked(&heard), [(1, vec![block.header.hash()])].into_iter().collect::<BTreeMap<u64, Vec<Hash>>>());
+}
+
+#[test]
+fn short_ids_are_given() {
+    let (node, all, now) = ripe(1);
+    let mut played = Played::new(node, true, now);
+    let mut ask = |command: &str, payload: &[u8]| played.say(command, payload, now);
+    let item = |height: usize| write_items(&[(MSG_SHORT, all[height - 1].header.hash())]);
+    let short = ask("getdata", &item(115));
+    assert_eq!(names(&short), ["cmpctblock"]);
+    let nonce = u64::from_le_bytes(short[0].1[80..88].try_into().unwrap());
+    assert_eq!(short[0].1, shorten(&all[114], nonce));
+    assert_eq!(ask("getdata", &item(114)), [("block".to_string(), all[113].encode())]);
+
+    let question = |height: usize, places: &[u8]| [all[height - 1].header.hash().as_slice(), places].concat();
+    assert_eq!(ask("getblocktxn", &question(110, &[1, 0])), [("blocktxn".to_string(), singles(&all[109], &all[109].txs))]);
+    assert_eq!(ask("getblocktxn", &question(109, &[1, 0])), [("block".to_string(), all[108].encode())]);
+    assert_eq!(ask("getblocktxn", &[[5; 32].as_slice(), &[1, 0]].concat()), []);
+    // Two places, where the second is beyond 16 bits.
+    assert_eq!(ask("getblocktxn", &question(110, &[2, 0, 253, 0xff, 0xff])), []);
+    for (command, payload) in [("getblocktxn", question(110, &[0])), ("getblocktxn", question(110, &[2, 0, 0])), ("sendcmpct", vec![2, 2, 0, 0, 0, 0, 0, 0, 0])] {
+        assert_eq!(names(&Played::new(ripe(1).0, true, now).say(command, &payload, now)), ["DROP"]);
+    }
+}
+
+#[test]
+fn new_blocks_with_short_ids() {
+    for (mark, version, expected) in [(1, 2, "cmpctblock"), (0, 2, "inv"), (1, 1, "inv")] {
+        let (mut node, all, now) = ripe(1);
+        for id in [1, 2] {
+            join(&mut node, id, true, &all, now);
+            node.received(id, "sendcmpct", &[mark, version, 0, 0, 0, 0, 0, 0, 0], now).unwrap();
+        }
+        hear(&mut node, now);
+        let block = blocks(&all[119].header, 120, 1, 1).remove(0);
+        assert_eq!(node.submit_block(block.clone(), now).unwrap(), None);
+        let heard = hear(&mut node, now);
+        assert_eq!(who_got(&heard, expected), [1, 2]);
+        // Two at once are told otherwise.
+        let two = blocks(&block.header, 121, 2, 1);
+        node.chain.accept_headers(&[two[0].header, two[1].header], now / 1000).unwrap();
+        two.iter().rev().for_each(|block| drop(node.submit_block(block.clone(), now).unwrap()));
+        assert_eq!(height(&node), 123);
+        assert_eq!(who_got(&hear(&mut node, now), "inv"), [1, 2]);
+        if expected == "cmpctblock" {
+            let (_, _, short) = heard.iter().find(|(_, name, _)| name == "cmpctblock").unwrap();
+            assert_eq!(*short, shorten(&block, u64::from_le_bytes(short[80..88].try_into().unwrap())));
+        }
+    }
 }

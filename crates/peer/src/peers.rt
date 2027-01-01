@@ -2,10 +2,12 @@
 
 use crate::headers::LowWork;
 use crate::relay::{Relay, Side};
+use crate::short::{read_question, shorten, Partial};
 use crate::wire::{message, read_item, read_locator, write_items, write_locator, Item, Version};
-use crate::wire::{AGENT, MSG_BLOCK, MSG_TX, MSG_WTX, NODE_NETWORK, NODE_NETWORK_LIMITED, NODE_WITNESS, VERSION, WITNESS};
+use crate::wire::{AGENT, MSG_BLOCK, MSG_SHORT, MSG_TX, MSG_WTX, NODE_NETWORK, NODE_NETWORK_LIMITED, NODE_WITNESS, VERSION, WITNESS};
 use base::block::{Block, Header};
 use base::codec::{read_list, read_size, write_size};
+use base::tx::Tx;
 use base::{sha256d, Hash};
 use chain::{add, is_enough, work_of_bits, Chain, Fail, Work};
 use pool::Pool;
@@ -24,6 +26,9 @@ const WINDOW: u32 = 1024;
 const MAX_LIMITED: u32 = 290;
 /// From which depth on we don't ask for a block of a peer that prunes, as it may be gone there.
 const MIN_LIMITED: u32 = 286;
+/// Of deeper blocks than these, a peer gets neither short ids nor single transactions, but the whole.
+const MAX_SHORT: u32 = 5;
+const MAX_SINGLE: u32 = 10;
 /// A peer with more new blocks than this to hear of has to ask by itself.
 const MAX_NEWS: usize = 8;
 /// A peer that hasn't taken so many bytes of ours gets no answers for now.
@@ -95,6 +100,13 @@ pub(crate) struct Peer {
     was_asked_for_news: bool,
     wants_headers: bool,
     knows_we_want_headers: bool,
+    /// Whether it gives blocks with short ids, and wants new ones so without asking.
+    gives_short: bool,
+    wants_short: bool,
+    /// The block that it was asked for with short ids, and then that block as long as transactions are missing. As this
+    /// is only for a block that is the only one on its way from anyone, there is one such block at the most.
+    asked_short: Option<usize>,
+    partial: Option<(usize, Partial)>,
     pub(crate) in_flight: Vec<usize>,
     /// Since when the first of those is due.
     due_since: i64,
@@ -287,7 +299,19 @@ impl<D: Disk> Peers<D> {
             return Ok(());
         }
         match command {
-            "verack" => peer.is_ready = true,
+            "verack" if peer.is_ready => {}
+            "verack" => {
+                peer.is_ready = true;
+                if peer.version.as_ref().is_some_and(|version| version.version >= 70_014) {
+                    // We give blocks with short ids, and want none before we ask.
+                    self.send(id, "sendcmpct", &[0, 2, 0, 0, 0, 0, 0, 0, 0]);
+                }
+            }
+            "sendcmpct" => match (input.u8()?, input.u64()?) {
+                (wants @ (0 | 1), 2) => (peer.gives_short, peer.wants_short) = (true, wants == 1),
+                (0 | 1, _) => {}
+                _ => self.punish(id, "a wrong sendcmpct", now),
+            },
             "wtxidrelay" if peer.is_ready => self.drop(id, "wtxidrelay after the handshake", now),
             "wtxidrelay" => peer.side.uses_wtxid = true,
             "feefilter" => {
@@ -320,7 +344,13 @@ impl<D: Disk> Peers<D> {
             }
             "getheaders" => self.give_headers(id, input, now)?,
             "headers" => self.headers(id, input, now)?,
-            "block" => self.block(id, input, now)?,
+            "block" => {
+                let block = Block::read(input)?;
+                self.block(id, block, false, now)?;
+            }
+            "cmpctblock" => self.short_block(id, input, now)?,
+            "getblocktxn" => self.give_single(id, input, now)?,
+            "blocktxn" => self.single(id, input, now)?,
             "tx" => self.tx(id, input, now)?,
             "notfound" => {
                 let items = read_list(input, read_item)?;
@@ -502,9 +532,17 @@ impl<D: Disk> Peers<D> {
 
     /// Whether pruning may have taken a block that this asks for. Nobody has to learn how far back our blocks go.
     fn is_too_old(&self, (kind, hash): &Item) -> bool {
-        let is_deep = |at: usize| self.chain.entry(at).height + MAX_LIMITED < self.chain.best().len() as u32 - 1;
-        let is_block = kind & !WITNESS == MSG_BLOCK && self.chain.is_pruned();
-        is_block && self.chain.find(hash).is_some_and(|at| self.may_give(at) && is_deep(at))
+        let is_block = matches!(kind & !WITNESS, MSG_BLOCK | MSG_SHORT) && self.chain.is_pruned();
+        is_block && self.chain.find(hash).is_some_and(|at| self.may_give(at) && self.is_deep(at, MAX_LIMITED))
+    }
+
+    fn is_deep(&self, at: usize, depth: u32) -> bool {
+        self.chain.entry(at).height + depth < self.chain.best().len() as u32 - 1
+    }
+
+    /// The block with this hash, if it is here and may be given.
+    fn given(&self, hash: &Hash) -> Option<usize> {
+        self.chain.find(hash).filter(|at| self.may_give(*at) && self.chain.entry(*at).has_block())
     }
 
     /// Answers what the peer wants, as long as it takes the answers.
@@ -513,10 +551,14 @@ impl<D: Disk> Peers<D> {
         while let Some(peer) = self.peers.get_mut(&id).filter(|peer| peer.queued < MAX_QUEUED) {
             let Some((kind, hash)) = peer.wanted.pop_front() else { break };
             match kind & !WITNESS {
-                MSG_BLOCK => {
-                    if let Some(at) = self.chain.find(&hash).filter(|at| self.may_give(*at) && self.chain.entry(*at).has_block()) {
-                        let block = self.chain.block(at)?;
-                        let has_witness = kind & WITNESS != 0;
+                wanted @ (MSG_BLOCK | MSG_SHORT) => {
+                    let Some(at) = self.given(&hash) else { continue };
+                    let block = self.chain.block(at)?;
+                    if wanted == MSG_SHORT && !self.is_deep(at, MAX_SHORT) {
+                        let nonce = self.random();
+                        self.send(id, "cmpctblock", &shorten(&block, nonce));
+                    } else {
+                        let has_witness = wanted == MSG_SHORT || kind & WITNESS != 0;
                         let bytes = if has_witness { block.encode() } else { block.encode_without_witness() };
                         self.send(id, "block", &bytes);
                     }
@@ -640,8 +682,82 @@ impl<D: Disk> Peers<D> {
         }
     }
 
-    fn block(&mut self, id: u64, input: &mut Reader, now: i64) -> Result<(), Trouble> {
-        let block = Block::read(input)?;
+    /// The block that we asked for with short ids. Its header is known, so its work was checked.
+    fn short_block(&mut self, id: u64, input: &mut Reader, now: i64) -> Result<(), Trouble> {
+        let header = Header::read(input)?;
+        let known = self.chain.find(&header.hash());
+        let Some(peer) = self.peers.get_mut(&id) else { return Ok(()) };
+        let Some(at) = peer.asked_short.take_if(|asked| known == Some(*asked)) else { return Ok(()) };
+        match Partial::read(header, input, &self.pool) {
+            Ok(Some(partial)) => match partial.question() {
+                Some(question) => {
+                    peer.partial = Some((at, partial));
+                    self.send(id, "getblocktxn", &question);
+                }
+                None => self.filled(id, at, partial.fill(Vec::new()), now)?,
+            },
+            Ok(None) => self.ask_whole(id, at, now),
+            Err(_) => self.filled(id, at, None, now)?,
+        }
+        Ok(())
+    }
+
+    /// The transactions that were missing in a block.
+    fn single(&mut self, id: u64, input: &mut Reader, now: i64) -> Result<(), Trouble> {
+        let known = self.chain.find(&input.array()?);
+        let Some(peer) = self.peers.get_mut(&id) else { return Ok(()) };
+        let Some((at, partial)) = peer.partial.take_if(|(at, _)| known == Some(*at)) else { return Ok(()) };
+        let block = read_list(input, Tx::read).ok().and_then(|txs| partial.fill(txs));
+        self.filled(id, at, block, now)
+    }
+
+    /// A block that came with short ids is whole now, or it can't be.
+    fn filled(&mut self, id: u64, at: usize, block: Option<Block>, now: i64) -> Result<(), Trouble> {
+        match block {
+            Some(block) => self.block(id, block, true, now)?,
+            None => {
+                self.arrived(id, at, now);
+                if let Some(peer) = self.peers.get_mut(&id) {
+                    peer.gives_short = false;
+                }
+                self.punish(id, "an invalid block with short ids", now);
+            }
+        }
+        Ok(())
+    }
+
+    fn give_single(&mut self, id: u64, input: &mut Reader, now: i64) -> Result<(), Trouble> {
+        let (hash, places) = read_question(input)?;
+        if places.is_empty() {
+            self.drop(id, "asks for no transaction of a block", now);
+            return Ok(());
+        }
+        let Some(at) = self.given(&hash) else { return Ok(()) };
+        if self.is_deep(at, MAX_SINGLE) {
+            let item = (MSG_BLOCK | WITNESS, hash);
+            if self.is_too_old(&item) {
+                self.drop(id, "asks for a block that pruning may have taken", now);
+            } else if let Some(peer) = self.peers.get_mut(&id) {
+                peer.wanted.push_back(item);
+            }
+            return Ok(());
+        }
+        let block = self.chain.block(at)?;
+        let Some(txs) = places.iter().map(|place| block.txs.get(*place)).collect::<Option<Vec<&Tx>>>() else {
+            self.punish(id, "asks for a transaction that the block doesn't have", now);
+            return Ok(());
+        };
+        let mut out = Writer::new();
+        out.fixed(&hash);
+        write_size(&mut out, txs.len());
+        txs.iter().for_each(|tx| out.fixed(&tx.encode()));
+        self.send(id, "blocktxn", &out.finish());
+        Ok(())
+    }
+
+    /// A block has come, `is_short` if we put it together from short ids. As those may be sent before the block is
+    /// checked, nobody goes for a bad one.
+    fn block(&mut self, id: u64, block: Block, is_short: bool, now: i64) -> Result<(), Trouble> {
         let hash = block.header.hash();
         let known = self.chain.find(&hash);
         let is_wanted = known.is_some_and(|at| self.in_flight.contains_key(&at));
@@ -656,7 +772,13 @@ impl<D: Disk> Peers<D> {
         match self.chain.accept_block(&block, is_wanted, now / SECOND) {
             Ok(is_new) => {
                 self.has(id, Some(hash));
-                self.givers.extend(self.chain.find(&hash).filter(|_| is_new).map(|at| (at, id)));
+                self.givers.extend(self.chain.find(&hash).filter(|_| is_new && !is_short).map(|at| (at, id)));
+            }
+            Err(Fail::Rejected(_)) if is_short => {
+                // If the block itself isn't bad, this is another transaction with the same short id, which is nobody's fault.
+                if let Some(at) = known.filter(|at| !self.chain.entry(*at).is_failed) {
+                    self.ask_whole(id, at, now);
+                }
             }
             // If it only follows a bad one, that one's giver goes.
             Err(Fail::Rejected(_)) if self.chain.find(&hash).is_some_and(|at| self.chain.entry(self.chain.entry(at).parent).is_failed) => {}
@@ -679,7 +801,26 @@ impl<D: Disk> Peers<D> {
             }
             peer.in_flight.retain(|other| *other != at);
             peer.stalling = None;
+            peer.asked_short.take_if(|asked| *asked == at);
+            peer.partial.take_if(|(of, _)| *of == at);
         }
+    }
+
+    /// What was sent of this block with short ids is of no use.
+    fn ask_whole(&mut self, id: u64, at: usize, now: i64) {
+        self.arrived(id, at, now);
+        self.ask(id, &[at], MSG_BLOCK | WITNESS, now);
+    }
+
+    fn ask(&mut self, id: u64, wanted: &[usize], kind: u32, now: i64) {
+        let Some(peer) = self.peers.get_mut(&id) else { return };
+        if peer.in_flight.is_empty() {
+            peer.due_since = now;
+        }
+        peer.in_flight.extend(wanted);
+        self.in_flight.extend(wanted.iter().map(|at| (*at, id)));
+        let items: Vec<Item> = wanted.iter().map(|at| (kind, self.chain.entry(*at).hash)).collect();
+        self.send(id, "getdata", &write_items(&items));
     }
 
     /// Tells all of the blocks that weren't in the best chain with the tip `old`.
@@ -697,8 +838,8 @@ impl<D: Disk> Peers<D> {
         news.reverse();
         self.relay_new_tip(&news, !self.chain.is_in_best(old))?;
         let ready: Vec<u64> = self.peers.iter().filter(|(_, peer)| peer.is_ready).map(|(id, _)| *id).collect();
-        ready.into_iter().for_each(|id| self.tell_news(id, &news));
-        Ok(())
+        let mut short = None;
+        ready.into_iter().try_for_each(|id| self.tell_news(id, &news, &mut short))
     }
 
     /// Does for this peer what is due, apart from answers.
@@ -768,14 +909,24 @@ impl<D: Disk> Peers<D> {
         [peer.best, peer.told].into_iter().flatten().any(|end| self.chain.ancestor(end, height) == at)
     }
 
-    /// Tells of new blocks, one after the other, with their headers if the peer wants those and knows the one before.
-    fn tell_news(&mut self, id: u64, news: &[usize]) {
+    /// Tells of new blocks, one after the other, with their headers if the peer wants those and knows the one before. One
+    /// block goes with short ids to who wants that, and `short` keeps it for the next peer.
+    fn tell_news(&mut self, id: u64, news: &[usize], short: &mut Option<Vec<u8>>) -> Result<(), LogError> {
         self.has(id, None);
-        let Some(peer) = self.peers.get(&id) else { return };
+        let Some(peer) = self.peers.get(&id) else { return Ok(()) };
         let new: Vec<usize> = news.iter().copied().skip_while(|at| self.has_header(peer, *at)).collect();
-        let (Some(first), Some(last)) = (new.first(), new.last()) else { return };
-        if peer.wants_headers && self.has_header(peer, self.chain.entry(*first).parent) {
-            self.send_headers(id, &new);
+        let (Some(first), Some(last)) = (new.first(), new.last()) else { return Ok(()) };
+        let wants_short = peer.wants_short && new.len() == 1;
+        if (peer.wants_headers || wants_short) && self.has_header(peer, self.chain.entry(*first).parent) {
+            if !wants_short {
+                self.send_headers(id, &new);
+            } else {
+                if short.is_none() {
+                    let block = self.chain.block(*last)?;
+                    *short = Some(shorten(&block, self.random()));
+                }
+                short.iter().for_each(|block| self.send(id, "cmpctblock", block));
+            }
             if let Some(peer) = self.peers.get_mut(&id) {
                 peer.told = Some(*last);
             }
@@ -783,6 +934,7 @@ impl<D: Disk> Peers<D> {
             let hash = self.chain.entry(*last).hash;
             self.send(id, "inv", &write_items(&[(MSG_BLOCK, hash)]));
         }
+        Ok(())
     }
 
     fn is_too_slow(&mut self, id: u64, now: i64) -> Option<&'static str> {
@@ -816,6 +968,7 @@ impl<D: Disk> Peers<D> {
         }
         let Some(peer) = self.peers.get_mut(&id) else { return };
         let (chain, tip) = (&self.chain, self.chain.tip());
+        let gives_short = peer.gives_short;
         let Some(best) = peer.best.filter(|_| peer.has_blocks() && peer.in_flight.len() < MAX_IN_FLIGHT) else { return };
         let work = chain.entry(best).work;
         if work < chain.entry(tip).work || work < chain.network().min_work {
@@ -866,13 +1019,17 @@ impl<D: Disk> Peers<D> {
                 }
             }
         }
-        let Some(peer) = self.peers.get_mut(&id).filter(|_| !wanted.is_empty()) else { return };
-        if peer.in_flight.is_empty() {
-            peer.due_since = now;
+        // The pool only helps with a new block, which comes alone.
+        let is_new = |at: usize| !is_syncing && self.in_flight.is_empty() && chain.entry(chain.entry(at).parent).is_ready();
+        match wanted.as_slice() {
+            [] => {}
+            [at] if gives_short && is_new(*at) => {
+                if let Some(peer) = self.peers.get_mut(&id) {
+                    peer.asked_short = Some(*at);
+                }
+                self.ask(id, &wanted, MSG_SHORT, now);
+            }
+            _ => self.ask(id, &wanted, MSG_BLOCK | WITNESS, now),
         }
-        peer.in_flight.extend(&wanted);
-        self.in_flight.extend(wanted.iter().map(|at| (*at, id)));
-        let items: Vec<Item> = wanted.iter().map(|at| (MSG_BLOCK | WITNESS, self.chain.entry(*at).hash)).collect();
-        self.send(id, "getdata", &write_items(&items));
     }
 }

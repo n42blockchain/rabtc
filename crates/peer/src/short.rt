@@ -1,0 +1,149 @@
+//! Blocks with short ids in place of their transactions, version 2 of BIP 152. Who gets one has most of them in the pool.
+
+use base::block::{Block, Header};
+use base::codec::{read_list, read_place, read_size, write_size};
+use base::tx::Tx;
+use base::Hash;
+use pool::Pool;
+use prim::{DecodeError, Reader, Writer};
+use std::collections::HashMap;
+
+/// SipHash-2-4 of a hash.
+pub(crate) fn sip([k0, k1]: [u64; 2], hash: &Hash) -> u64 {
+    let mut v = [k0 ^ 0x736f_6d65_7073_6575, k1 ^ 0x646f_7261_6e64_6f6d, k0 ^ 0x6c79_6765_6e65_7261, k1 ^ 0x7465_6462_7974_6573];
+    let round = |v: &mut [u64; 4]| {
+        v[0] = v[0].wrapping_add(v[1]);
+        v[1] = v[1].rotate_left(13) ^ v[0];
+        v[0] = v[0].rotate_left(32);
+        v[2] = v[2].wrapping_add(v[3]);
+        v[3] = v[3].rotate_left(16) ^ v[2];
+        v[0] = v[0].wrapping_add(v[3]);
+        v[3] = v[3].rotate_left(21) ^ v[0];
+        v[2] = v[2].wrapping_add(v[1]);
+        v[1] = v[1].rotate_left(17) ^ v[2];
+        v[2] = v[2].rotate_left(32);
+    };
+    // The last word has the length, 32 bytes.
+    for next in (0..4).map(|at| word(hash, at)).chain([32 << 56]) {
+        v[3] ^= next;
+        round(&mut v);
+        round(&mut v);
+        v[0] ^= next;
+    }
+    v[2] ^= 0xff;
+    for _ in 0..4 {
+        round(&mut v);
+    }
+    v[0] ^ v[1] ^ v[2] ^ v[3]
+}
+
+fn word(hash: &Hash, at: usize) -> u64 {
+    u64::from_le_bytes(std::array::from_fn(|byte| hash[8 * at + byte]))
+}
+
+/// The short ids under the header and a number that the sender chose.
+fn shortener(header: &Header, nonce: u64) -> impl Fn(&Hash) -> u64 {
+    let mut out = Writer::new();
+    header.write(&mut out);
+    out.u64(nonce);
+    let key = crypto::sha256(&out.finish());
+    move |wtxid| sip([word(&key, 0), word(&key, 1)], wtxid) & 0xffff_ffff_ffff
+}
+
+/// The block with short ids. Only the coinbase is whole, as no pool has it.
+pub(crate) fn shorten(block: &Block, nonce: u64) -> Vec<u8> {
+    let mut out = Writer::new();
+    block.header.write(&mut out);
+    out.u64(nonce);
+    let short = shortener(&block.header, nonce);
+    write_size(&mut out, block.txs.len() - 1);
+    for tx in &block.txs[1..] {
+        out.fixed(&short(&tx.wtxid()).to_le_bytes()[..6]);
+    }
+    out.fixed(&[1, 0]);
+    out.fixed(&block.txs[0].encode());
+    out.finish()
+}
+
+/// A block of which some transactions may still be missing.
+pub(crate) struct Partial {
+    pub(crate) header: Header,
+    txs: Vec<Option<Tx>>,
+}
+
+impl Partial {
+    /// What follows the header. What the pool has is filled in. It is `None` if two of the short ids are the same.
+    pub(crate) fn read(header: Header, input: &mut Reader, pool: &Pool) -> Result<Option<Partial>, DecodeError> {
+        let short = shortener(&header, input.u64()?);
+        let ids = read_list(input, |input| Ok(input.u32()? as u64 | (input.u16()? as u64) << 32))?;
+        let mut txs: Vec<Option<Tx>> = Vec::new();
+        let mut missing = ids.iter();
+        // Each whole one tells how many of the others stand before it.
+        for _ in 0..read_size(input)? {
+            let place = read_place(input, txs.len())?;
+            while txs.len() < place {
+                missing.next().ok_or(DecodeError::Invalid)?;
+                txs.push(None);
+            }
+            txs.push(Some(Tx::read(input)?));
+        }
+        if !(1..=0xffff).contains(&(txs.len() + missing.len())) {
+            return Err(DecodeError::Invalid);
+        }
+        txs.extend(missing.map(|_| None));
+        let open = (0..txs.len()).filter(|at| txs[*at].is_none());
+        let places: HashMap<u64, usize> = ids.iter().copied().zip(open).collect();
+        if places.len() < ids.len() {
+            return Ok(None);
+        }
+        put(&mut txs, &places, pool.with_wtxids().map(|(wtxid, tx)| (short(wtxid), tx)));
+        Ok(Some(Partial { header, txs }))
+    }
+
+    /// The question for what is missing, if anything is.
+    pub(crate) fn question(&self) -> Option<Vec<u8>> {
+        let missing: Vec<usize> = (0..self.txs.len()).filter(|at| self.txs[*at].is_none()).collect();
+        let mut out = Writer::new();
+        out.fixed(&self.header.hash());
+        write_size(&mut out, missing.len());
+        let mut next = 0;
+        for at in &missing {
+            write_size(&mut out, at - next);
+            next = at + 1;
+        }
+        (!missing.is_empty()).then(|| out.finish())
+    }
+
+    /// The block with these in the open places, or `None` if they are too few or too many.
+    pub(crate) fn fill(self, missing: Vec<Tx>) -> Option<Block> {
+        let mut missing = missing.into_iter();
+        let txs = self.txs.into_iter().map(|tx| tx.or_else(|| missing.next())).collect::<Option<Vec<Tx>>>()?;
+        missing.next().is_none().then_some(Block { header: self.header, txs })
+    }
+}
+
+/// Puts each transaction in the place of its short id. Which of two is meant, only the peer knows, so then it stays open.
+pub(crate) fn put<'a>(txs: &mut [Option<Tx>], places: &HashMap<u64, usize>, found: impl Iterator<Item = (u64, &'a Tx)>) {
+    let mut twice = Vec::new();
+    for (id, tx) in found {
+        if let Some(at) = places.get(&id) {
+            if txs[*at].replace(tx.clone()).is_some() {
+                twice.push(*at);
+            }
+        }
+    }
+    twice.into_iter().for_each(|at| txs[at] = None);
+}
+
+/// The block and the places in it that a peer asks for, each after the last.
+#[total]
+pub(crate) fn read_question(input: &mut Reader) -> Result<(Hash, Vec<usize>), DecodeError> {
+    let hash = input.array()?;
+    let (mut places, mut next) = (Vec::new(), 0);
+    for _ in 0..read_size(input)? {
+        let place = read_place(input, next)?;
+        places.push(place);
+        next = place + 1;
+    }
+    Ok((hash, places))
+}

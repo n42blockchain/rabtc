@@ -9,6 +9,7 @@ mod info;
 pub mod net;
 mod peers;
 mod relay;
+mod short;
 pub mod wire;
 
 pub use info::service_names;

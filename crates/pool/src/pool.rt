@@ -269,6 +269,11 @@ impl Pool {
         self.by_wtxid.get(wtxid)
     }
 
+    /// All transactions with their ids with witnesses, in no order.
+    pub fn with_wtxids(&self) -> impl Iterator<Item = (&Hash, &Tx)> {
+        self.by_wtxid.iter().map(|(wtxid, txid)| (wtxid, &self.entries[txid].tx))
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }

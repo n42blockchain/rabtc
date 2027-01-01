@@ -39,6 +39,15 @@ pub fn write_size(out: &mut Writer, size: usize)
     }
 }
 
+/// A place in a block that is told as its distance from `next`, the one after the last (BIP 152). Places have 16 bits.
+#[total]
+pub fn read_place(input: &mut Reader, next: usize) -> Result<usize, DecodeError>
+    ensures good { (place : ℕ) → result ≡ Ok place → (next ≤ place) × (place ≤ 0xffff) × (input.old.rest.now ≡ specs.compact_size (place - next) ++ input.new.rest.now) }
+{
+    let distance = read_size(input)?;
+    if next > 0xffff || distance > 0xffff - next { Err(DecodeError::TooLong) } else { Ok(next + distance) }
+}
+
 #[total]
 pub fn read_bytes(input: &mut Reader) -> Result<Vec<u8>, DecodeError> {
     let size = read_size(input)?;
