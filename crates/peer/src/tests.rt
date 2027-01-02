@@ -10,7 +10,7 @@ use base::tx::{OutPoint, Tx, TxIn, TxOut, NOWHERE};
 use base::Hash;
 use chain::{add, is_enough, work_of_bits, Chain, Network, Work, REGTEST};
 use prim::{Reader, Writer};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use store::faulty::FaultyDisk;
 
@@ -1312,13 +1312,14 @@ fn another_chain_takes_over() {
         let mut node = ripe(1).0;
         meet(&mut node, 1, true, true, now);
         node.addresses.add(seen("80.1.1.1:5", NOW), ip("81.1.1.1"), NOW);
+        node.finds = true;
         let tx = spend(&all[0].txs[0], 1000, 0);
         node.submit_tx(&tx, now).unwrap();
         hear(&mut node, now);
         let old = node.change_chain(open(&[&all[..count], next].concat()), now).unwrap();
         assert_eq!((old.best().len(), height(&node)), (121, count + next.len()));
         assert!(matches!(node.orders().as_slice(), [Order::Drop(1, _)]));
-        assert_eq!((has(&node, &tx), node.count(true), node.pool.is_loaded, node.addresses.len()), (stays, 0, true, 1));
+        assert_eq!((has(&node, &tx), node.count(true), node.pool.is_loaded, node.addresses.len(), node.finds), (stays, 0, true, 1, true));
         // It works on.
         meet(&mut node, 2, true, true, now);
         assert_eq!(node.count(true), 1);
@@ -2627,4 +2628,333 @@ fn addresses_from_peers() {
     let mut played = Played::new(node(REGTEST, 0), false, now);
     played.say("addr", &addr(5, 20, 1, time), now);
     assert_eq!(played.node.addresses.len(), 0);
+}
+
+/// A node that looks for others and has some blocks, and has heard of so many, each in a network of its own.
+fn finder(blocks: &[Block], count: u8, now: i64) -> Node {
+    let mut node = node(REGTEST, 0);
+    load(&mut node, blocks);
+    node.finds = true;
+    for at in 1..=count {
+        let about = Address { services: 9, ..seen(&format!("80.{at}.1.1:38333"), now / 1000) };
+        node.addresses.add(about, ip(&format!("81.{at}.1.1")), now / 1000);
+    }
+    node
+}
+
+/// Calls whom the node wants to call, and lets them answer.
+fn call_one(node: &mut Node, id: u64, now: i64) -> Option<SocketAddr> {
+    let address = node.whom_to_call(&HashSet::new(), now)?;
+    node.connected(id, false, now);
+    node.set_address(id, address.to_string());
+    node.received(id, "version", &version(id + 10).encode(), now).unwrap();
+    node.received(id, "verack", &[], now).unwrap();
+    Some(address)
+}
+
+fn drops(heard: &[(u64, String, Vec<u8>)]) -> Vec<(u64, String)> {
+    heard.iter().filter(|(_, name, _)| name == "DROP").map(|(id, _, reason)| (*id, String::from_utf8_lossy(reason).to_string())).collect()
+}
+
+#[test]
+fn eight_of_different_networks_are_called() {
+    let now = time_of(&first_blocks(1)[0]);
+    let mut node = finder(&[], 20, now);
+    // Two more in each network.
+    for at in 1..=20 {
+        for end in [2, 3] {
+            let about = Address { services: 9, ..seen(&format!("80.{at}.1.{end}:38333"), now / 1000) };
+            node.addresses.add(about, ip(&format!("82.{at}.{end}.1")), now / 1000);
+        }
+    }
+    let called: BTreeSet<[u8; 2]> = (1..=8).map(|id| {
+        let IpAddr::V4(ip) = call_one(&mut node, id, now).unwrap().ip() else { panic!() };
+        ip.octets()[..2].try_into().unwrap()
+    }).collect();
+    assert_eq!(called.len(), 8);
+    assert!(call_one(&mut node, 9, now).is_none());
+    // Once one has gone there is room, and also those count that haven't answered.
+    node.gone(3, now);
+    let calling = |count: usize| (0..count).map(|at| format!("90.{at}.1.1:5").parse().unwrap()).collect::<HashSet<SocketAddr>>();
+    assert!(node.whom_to_call(&calling(1), now).is_none());
+    assert!(node.whom_to_call(&calling(0), now).is_some());
+    // Callers don't count.
+    node.connected(30, true, now);
+    assert!(node.whom_to_call(&calling(0), now).is_some());
+    node.finds = false;
+    assert!(node.whom_to_call(&calling(0), now).is_none());
+    // Whoever has the same network as one that is being called has to wait.
+    let mut node = finder(&[], 1, now);
+    assert!(node.whom_to_call(&["80.1.7.7:5".parse().unwrap()].into_iter().collect(), now).is_none());
+    assert!(node.whom_to_call(&["80.2.7.7:5".parse().unwrap()].into_iter().collect(), now).is_some());
+}
+
+#[test]
+fn whom_not_to_call() {
+    let now = time_of(&first_blocks(1)[0]);
+    let time = now / 1000;
+    // How often the first is chosen of two that differ.
+    let share = |one: &str, services: [u64; 2], has_synced: bool| {
+        let times = (0..40u8).filter(|seed| {
+            let mut node = node(REGTEST, *seed);
+            (node.finds, node.has_synced) = (true, has_synced);
+            for (address, services) in [(one, services[0]), ("70.1.1.1:38333", services[1])] {
+                node.addresses.add(Address { time, services, address: address.parse().unwrap() }, ip("81.1.1.1"), time);
+            }
+            node.whom_to_call(&HashSet::new(), now).is_some_and(|address| address.to_string() == one)
+        });
+        times.count()
+    };
+    assert!((8..=32).contains(&share("80.1.1.1:38333", [9, 9], false)));
+    for other in ["80.1.1.1:0", "80.1.1.1:22", "80.1.1.1:27017"] {
+        assert_eq!(share(other, [9, 9], false), 0);
+    }
+    for (services, has_synced, is_useful) in [(1, true, false), (8, true, false), (1024 | 8, false, false), (1024 | 8, true, true), (9, false, true)] {
+        assert_eq!(share("80.1.1.1:38333", [services, 9], has_synced) > 0, is_useful, "{services}");
+    }
+    // If there is nothing else, another service's port will do, but never the port 0.
+    for (port, is_called) in [(22, true), (0, false)] {
+        let mut node = node(REGTEST, 0);
+        node.finds = true;
+        node.addresses.add(Address { time, services: 9, address: SocketAddr::new(ip("80.1.1.1"), port) }, ip("81.1.1.1"), time);
+        assert_eq!(node.whom_to_call(&HashSet::new(), now).is_some(), is_called);
+    }
+    // One that was just called comes after the others.
+    for seed in 0..40 {
+        let mut node = node(REGTEST, seed);
+        node.finds = true;
+        for address in ["80.1.1.1:38333", "70.1.1.1:38333"] {
+            node.addresses.add(Address { time, services: 9, address: address.parse().unwrap() }, ip("81.1.1.1"), time);
+        }
+        let first = node.whom_to_call(&HashSet::new(), now).unwrap();
+        assert_ne!(node.whom_to_call(&HashSet::new(), now + 599_000), Some(first));
+    }
+}
+
+#[test]
+fn those_that_we_found_have_to_be_of_use() {
+    let now = time_of(&first_blocks(1)[0]);
+    for (services, finds, stays) in [(9, true, true), (1, true, false), (8, true, false), (1032, true, false), (1, false, true)] {
+        let mut node = finder(&[], 1, now);
+        node.finds = finds;
+        node.connected(ID, false, now);
+        let mut played = Played { node };
+        played.say("version", &Version { services, ..version(5) }.encode(), now);
+        assert_eq!(played.is_there(), stays, "{services}");
+        // Whoever breaks a rule goes as well, unless the owner named it.
+        if stays {
+            played.say("verack", &[], now);
+            played.say("inv", &write_items(&vec![(MSG_BLOCK, [9; 32]); 50_001]), now);
+            assert_eq!(played.is_there(), !finds);
+        }
+    }
+}
+
+#[test]
+fn a_chain_that_falls_behind() {
+    let all = first_blocks(12);
+    let now = time_of(&all[11]);
+    // The peer has the first five of our ten, in the place of one that the owner named or that we found.
+    let begin = |finds: bool| {
+        let mut node = finder(&all[..10], 1, now);
+        node.finds = finds;
+        node.connected(ID, false, now);
+        let mut played = Played { node };
+        played.say("version", &version(5).encode(), now);
+        let answers = played.say("verack", &[], now);
+        played.say("pong", &answers.iter().find(|(name, _)| name == "ping").unwrap().1, now);
+        played.say("headers", &headers_of(&all[..5]), now);
+        played
+    };
+    // Answers the pings, and gives the rest.
+    let wait = |played: &mut Played, time: i64| {
+        let mut answers = played.tick(time);
+        for (_, nonce) in answers.extract_if(.., |(name, _)| name == "ping") {
+            played.say("pong", &nonce, time);
+        }
+        names(&answers).into_iter().map(str::to_string).collect::<Vec<String>>()
+    };
+    let end = now + 20 * MINUTE;
+    let pings = |played: &mut Played| (1..10).for_each(|step| assert_eq!(wait(played, now + step * 2 * MINUTE + step), [""; 0]));
+    let mut played = begin(true);
+    pings(&mut played);
+    assert_eq!(wait(&mut played, end), [""; 0]);
+    assert_eq!(wait(&mut played, end + 1), ["getheaders"]);
+    assert_eq!(wait(&mut played, end + 1 + 2 * MINUTE), [""; 0]);
+    assert_eq!(wait(&mut played, end + 2 + 2 * MINUTE), ["DROP"]);
+    // It stays if it comes up to our tip in time.
+    let mut played = begin(true);
+    pings(&mut played);
+    wait(&mut played, end + 1);
+    played.say("headers", &headers_of(&all[5..10]), end + 2);
+    for step in 1..30 {
+        wait(&mut played, end + step * 2 * MINUTE + step);
+    }
+    assert!(played.is_there());
+    // If ours has grown meanwhile, it has 20 minutes more from when it reached the tip of that time.
+    let mut played = begin(true);
+    load(&mut played.node, &all[10..11]);
+    pings(&mut played);
+    wait(&mut played, end + 1);
+    played.say("headers", &headers_of(&all[5..10]), end + 2);
+    wait(&mut played, end + 3);
+    wait(&mut played, end + 2 * MINUTE + 4);
+    assert!(played.is_there());
+    // One that once had our tip is protected, and may stay behind, as one that the owner named.
+    let mut played = begin(true);
+    played.say("headers", &headers_of(&all[5..10]), now);
+    load(&mut played.node, &all[10..11]);
+    for step in 1..40 {
+        wait(&mut played, now + step * 2 * MINUTE + step);
+    }
+    assert!(played.is_there());
+    let mut played = begin(false);
+    for step in 1..40 {
+        wait(&mut played, now + step * 2 * MINUTE + step);
+    }
+    assert!(played.is_there());
+}
+
+#[test]
+fn a_found_peer_needs_enough_work() {
+    let all = first_blocks(2);
+    let now = time_of(&all[1]);
+    for (finds, min_work, stays) in [(true, 100, false), (true, 0, true), (false, 100, true)] {
+        let mut network = REGTEST;
+        network.min_work[31] = min_work;
+        let mut node = node(network, 0);
+        load(&mut node, &all);
+        node.finds = finds;
+        join(&mut node, ID, false, &all[..1], now);
+        assert_eq!(node.count(false) == 1, stays, "{finds} {min_work}");
+    }
+}
+
+#[test]
+fn four_that_have_our_tip_are_protected() {
+    let all = first_blocks(3);
+    let now = time_of(&all[2]);
+    let mut node = finder(&all[..2], 20, now);
+    for id in 1..=8 {
+        call_one(&mut node, id, now);
+        let has = if id == 1 { &all[..1] } else { &all[..2] };
+        node.received(id, "headers", &headers_of(has), now).unwrap();
+    }
+    let protected = |node: &Node| node.peers.iter().filter(|(_, peer)| peer.is_protected).map(|(id, _)| *id).collect::<Vec<u64>>();
+    assert_eq!(protected(&node), [2, 3, 4, 5]);
+    // Another may follow once one has gone.
+    node.gone(3, now);
+    node.received(7, "headers", &headers_of(&all[..2]), now).unwrap();
+    assert_eq!(protected(&node), [2, 4, 5, 7]);
+}
+
+#[test]
+fn one_more_if_no_block_comes() {
+    let all = first_blocks(3);
+    let now = time_of(&all[1]);
+    let mut node = finder(&all[..2], 30, now);
+    node.tick(now).unwrap();
+    for id in 1..=8 {
+        call_one(&mut node, id, now).unwrap();
+        node.received(id, "headers", &headers_of(&all[..2]), now).unwrap();
+    }
+    hear(&mut node, now);
+    let step = |node: &mut Node, time: i64| {
+        node.tick(time).unwrap();
+        drops(&hear(node, time))
+    };
+    // More than half an hour after the last one, at the next look.
+    for minute in 1..=39 {
+        assert_eq!(step(&mut node, now + minute * MINUTE), []);
+        assert!(node.whom_to_call(&HashSet::new(), now + minute * MINUTE).is_none(), "{minute}");
+    }
+    let late = now + 40 * MINUTE;
+    assert_eq!(step(&mut node, late), []);
+    call_one(&mut node, 9, late).unwrap();
+    node.received(9, "headers", &headers_of(&all[..2]), late).unwrap();
+    hear(&mut node, late);
+    assert!(node.whom_to_call(&HashSet::new(), late).is_none());
+    // The newest is the worst of those that told of nothing, but gets half a minute.
+    assert_eq!(step(&mut node, late + 30_000), []);
+    // It tells of a new block, so another has to go: not one of the four, and not it.
+    node.received(9, "headers", &headers_of(&all[2..3]), late + 31_000).unwrap();
+    hear(&mut node, late + 31_000);
+    node.received(9, "block", &all[2].encode(), late + 31_000).unwrap();
+    assert_eq!(height(&node), 3);
+    assert_eq!(step(&mut node, late + 2 * MINUTE), [(8, "one more than needed".to_string())]);
+    // No other is called now, and none goes.
+    assert!(node.whom_to_call(&HashSet::new(), late + 2 * MINUTE).is_none());
+    assert_eq!(step(&mut node, late + 3 * MINUTE), []);
+    assert_eq!(node.count(false), 8);
+    for id in 1..=7 {
+        node.received(id, "headers", &headers_of(&all[2..3]), late + 3 * MINUTE).unwrap();
+    }
+    // At the next looks the new block is young enough.
+    for minute in 4..=30 {
+        assert_eq!(step(&mut node, late + minute * MINUTE), []);
+        assert!(node.whom_to_call(&HashSet::new(), late + minute * MINUTE).is_none(), "{minute}");
+    }
+}
+
+#[test]
+fn a_newcomer_that_tells_nothing_goes() {
+    let all = first_blocks(2);
+    let now = time_of(&all[1]);
+    let mut node = finder(&all, 30, now);
+    for id in 1..=9 {
+        // The ninth as if it had been called for a tip that is old.
+        if id == 9 {
+            node.connected(9, false, now);
+            node.received(9, "version", &version(19).encode(), now).unwrap();
+            node.received(9, "verack", &[], now).unwrap();
+        } else {
+            call_one(&mut node, id, now).unwrap();
+        }
+    }
+    node.tick(now).unwrap();
+    assert_eq!(drops(&hear(&mut node, now)), []);
+    node.tick(now + 45_000).unwrap();
+    assert_eq!(drops(&hear(&mut node, now + 45_000)), [(9, "one more than needed".to_string())]);
+    // The protected ones stay, also if all others told of new blocks.
+    join(&mut node, 10, false, &[], now + 45_000);
+    for (id, peer) in node.peers.iter_mut() {
+        (peer.is_protected, peer.news_time) = (*id <= 4, if *id <= 4 { 0 } else { *id as i64 });
+    }
+    hear(&mut node, now + 45_000);
+    node.tick(now + 90_000).unwrap();
+    assert_eq!(drops(&hear(&mut node, now + 90_000)), [(5, "one more than needed".to_string())]);
+    // And nobody goes from whom a block is on its way.
+    join(&mut node, 11, false, &[], now + 90_000);
+    let peer = node.peers.get_mut(&11).unwrap();
+    (peer.in_flight, peer.due_since) = (vec![0], now + 90_000);
+    hear(&mut node, now + 90_000);
+    node.tick(now + 135_000).unwrap();
+    assert_eq!(drops(&hear(&mut node, now + 135_000)), []);
+}
+
+#[test]
+fn names_are_asked_when_nobody_is_there() {
+    let now = time_of(&first_blocks(1)[0]);
+    // At once without an address, and else after 11 seconds, then each ten minutes as long as there are fewer than two.
+    let mut empty = finder(&[], 0, now);
+    assert!(empty.is_lost(now) && !empty.is_lost(now + 10 * MINUTE - 1) && empty.is_lost(now + 10 * MINUTE));
+    let mut node = finder(&[], 5, now);
+    assert!(!node.is_lost(now) && !node.is_lost(now + 10_999) && node.is_lost(now + 11_000));
+    let mut node = finder(&[], 5, now);
+    assert!(!node.is_lost(now));
+    call_one(&mut node, 1, now);
+    call_one(&mut node, 2, now);
+    assert!(!node.is_lost(now + MINUTE));
+    node.gone(2, now);
+    assert!(node.is_lost(now + MINUTE));
+    empty.finds = false;
+    assert!(!empty.is_lost(now + DAY));
+    // What a name has is kept as seen some days ago, and not more than 32 of it.
+    let all: Vec<SocketAddr> = (1..=40).map(|at| format!("80.{at}.1.1:38333").parse().unwrap()).collect();
+    empty.found("a name", &all, now);
+    assert!((25..=32).contains(&empty.addresses.len()), "{}", empty.addresses.len());
+    let about = empty.addresses.choose(&mut numbers(), now / 1000).unwrap();
+    let age = now / 1000 - about.time - 7200;
+    assert!(about.services == 9 && (3 * 86_400..7 * 86_400).contains(&age), "{age}");
+    assert_eq!(REGTEST.seeds.len(), 0);
 }

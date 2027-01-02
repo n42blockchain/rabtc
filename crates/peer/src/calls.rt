@@ -1,0 +1,170 @@
+//! Whom to call if the owner has named nobody, and whom of those to give up, as Core's `net.cpp` and `net_processing.cpp`
+//! do it: eight nodes of different networks, and one more for a while if no new block comes.
+
+use crate::addresses::{group, Address};
+use crate::peers::{Peers, HEADERS_ANSWER, MINUTE, SECOND};
+use crate::wire::{NODE_NETWORK, NODE_NETWORK_LIMITED, NODE_WITNESS};
+use crypto::sha256;
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashSet};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use store::disk::Disk;
+
+const MAX_CALLED: usize = 8;
+/// So many of them stay although their chain falls behind, in case ours is the wrong one.
+const MAX_PROTECTED: usize = 4;
+/// How long a chain with less work than ours may stay so.
+const BEHIND: i64 = 20 * MINUTE;
+/// Without a new block for so long, there is something wrong, which is looked at every so often.
+const STALE: i64 = 30 * MINUTE;
+const STALE_EVERY: i64 = 10 * MINUTE;
+const EXTRA_EVERY: i64 = 45 * SECOND;
+const EXTRA_TIME: i64 = 30 * SECOND;
+/// The names of Core's are asked once this time has passed with fewer than two nodes, or at once if we know no address.
+const SEEDS_AFTER: i64 = 11 * SECOND;
+const SEEDS_EVERY: i64 = 10 * MINUTE;
+const MAX_FROM_SEED: usize = 32;
+const DAY: i64 = 24 * 60 * 60;
+
+/// Ports of other services, which somebody may want us to trouble: `IsBadPort` of Core.
+const OTHER_PORTS: [u16; 85] = [
+    1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117,
+    119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636,
+    989, 990, 993, 995, 1719, 1720, 1723, 2049, 3306, 3389, 3659, 4045, 5060, 5061, 5432, 5900, 6000, 6566, 6665, 6666, 6667, 6668, 6669,
+    6697, 10080, 27017,
+];
+
+#[derive(Default)]
+pub(crate) struct Calls {
+    tip_time: i64,
+    /// Whether there may be one more than usual.
+    has_extra: bool,
+    next_look: i64,
+    next_drop: i64,
+    next_seeds: Option<i64>,
+}
+
+/// Whether we can load from a node that offers this. The latest blocks are enough once we have the others.
+pub(crate) fn is_useful(services: u64, has_synced: bool) -> bool {
+    services & NODE_WITNESS != 0 && (services & NODE_NETWORK != 0 || (has_synced && services & NODE_NETWORK_LIMITED != 0))
+}
+
+impl<D: Disk> Peers<D> {
+    /// The next to call, which then counts as called. `calling` are those that haven't answered yet.
+    pub fn whom_to_call(&mut self, calling: &HashSet<SocketAddr>, now: i64) -> Option<SocketAddr> {
+        let connected = self.peers.values().filter(|peer| !peer.is_inbound).map(|peer| peer.address.parse::<SocketAddr>().ok());
+        let called: Vec<Option<SocketAddr>> = connected.chain(calling.iter().map(|address| Some(*address))).collect();
+        if !self.finds || called.len() >= MAX_CALLED + self.calls.has_extra as usize {
+            return None;
+        }
+        let groups: BTreeSet<Vec<u8>> = called.into_iter().flatten().map(|address| group(address.ip())).collect();
+        // Many numbers from one secret one (SplitMix64), as a table with few entries takes many.
+        let mut state = self.random();
+        let mut random = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mixed = (state ^ state >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let mixed = (mixed ^ mixed >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+            mixed ^ mixed >> 31
+        };
+        let now = now / SECOND;
+        for tries in 0..100 {
+            let Address { address, services, .. } = self.addresses.choose(&mut random, now)?;
+            let is_recent = tries < 30 && self.addresses.last_try(&address) > now - 600;
+            let is_other = tries < 50 && OTHER_PORTS.contains(&address.port());
+            if address.port() != 0 && !is_recent && !is_other && is_useful(services, self.has_synced) && !groups.contains(&group(address.ip())) {
+                self.addresses.called(&address, now);
+                return Some(address);
+            }
+        }
+        None
+    }
+
+    /// Whether to ask the names that Core knows for the addresses of nodes.
+    pub fn is_lost(&mut self, now: i64) -> bool {
+        let next = *self.calls.next_seeds.get_or_insert(if self.addresses.len() == 0 { now } else { now + SEEDS_AFTER });
+        if !self.finds || now < next || self.peers.values().filter(|peer| !peer.is_inbound && peer.is_ready).count() >= 2 {
+            return false;
+        }
+        self.calls.next_seeds = Some(now + SEEDS_EVERY);
+        true
+    }
+
+    /// Takes the addresses that belong to such a name.
+    pub fn found(&mut self, name: &str, addresses: &[SocketAddr], now: i64) {
+        let hash = sha256(name.as_bytes());
+        let source = IpAddr::V6(Ipv6Addr::from_octets(std::array::from_fn(|at| hash[at])));
+        for address in addresses.iter().take(MAX_FROM_SEED) {
+            // Nobody has said when it was seen.
+            let time = now / SECOND - 3 * DAY - (self.random() % (4 * DAY) as u64) as i64;
+            self.addresses.add(Address { time, services: NODE_NETWORK | NODE_WITNESS, address: *address }, source, now / SECOND);
+        }
+    }
+
+    /// The peer has told of a block with this work, and maybe as the first.
+    pub(crate) fn judge_chain(&mut self, id: u64, at: usize, is_new: bool, is_all: bool, now: i64) {
+        let tip_work = self.chain.entry(self.chain.tip()).work;
+        let has_low_work = is_all && self.is_syncing(now);
+        let count = self.peers.values().filter(|peer| peer.is_protected).count();
+        let Some(peer) = self.peers.get_mut(&id).filter(|peer| self.finds && !peer.is_inbound) else { return };
+        if is_new && self.chain.entry(at).work > tip_work {
+            peer.news_time = now;
+        }
+        let Some(best) = peer.best.map(|best| self.chain.entry(best).work) else { return };
+        if has_low_work && best < self.chain.network().min_work {
+            self.drop(id, "its chain has too little work", now);
+        } else if count < MAX_PROTECTED && best >= tip_work {
+            peer.is_protected = true;
+        }
+    }
+
+    /// Whether a peer that we found had its time to come up to our tip, or to where that was when it fell behind.
+    pub(crate) fn is_behind(&mut self, id: u64, now: i64) -> bool {
+        let (chain, tip) = (&self.chain, self.chain.tip());
+        let is_judged = self.peers.get(&id).is_some_and(|peer| self.finds && !peer.is_inbound && !peer.is_protected && peer.syncing.is_some());
+        let Some(peer) = self.peers.get_mut(&id).filter(|_| is_judged) else { return false };
+        let has = |at: usize| peer.best.is_some_and(|best| chain.entry(best).work >= chain.entry(at).work);
+        if has(tip) {
+            return false;
+        }
+        match peer.patience {
+            Some((until, of, was_asked)) if !has(of) => {
+                if now <= until || was_asked {
+                    return now > until;
+                }
+                peer.patience = Some((now + HEADERS_ANSWER, of, true));
+                let locator = chain.locator(chain.entry(of).parent);
+                self.ask_headers(id, &locator, now);
+            }
+            _ => peer.patience = Some((now + BEHIND, tip, false)),
+        }
+        false
+    }
+
+    pub(crate) fn has_new_tip(&mut self, now: i64) {
+        self.calls.tip_time = now;
+    }
+
+    /// Lets one more be called if no block comes, and drops the one that told of a new block the longest ago.
+    pub(crate) fn watch_calls(&mut self, now: i64) {
+        if !self.finds {
+            return;
+        }
+        if self.calls.tip_time == 0 {
+            self.calls.tip_time = now;
+        }
+        if now >= self.calls.next_drop {
+            self.calls.next_drop = now + EXTRA_EVERY;
+            let called = self.peers.iter().filter(|(_, peer)| !peer.is_inbound);
+            let worst = called.clone().filter(|(_, peer)| !peer.is_protected).min_by_key(|(id, peer)| (peer.news_time, Reverse(**id)));
+            let worst = worst.filter(|(_, peer)| now - peer.since > EXTRA_TIME && peer.in_flight.is_empty()).map(|(id, _)| *id);
+            if let Some(id) = worst.filter(|_| called.count() > MAX_CALLED) {
+                self.drop(id, "one more than needed", now);
+                self.calls.has_extra = false;
+            }
+        }
+        if now >= self.calls.next_look {
+            self.calls.next_look = now + STALE_EVERY;
+            self.calls.has_extra = now - self.calls.tip_time > STALE && self.in_flight.is_empty();
+        }
+    }
+}

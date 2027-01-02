@@ -1,0 +1,21 @@
+use crate::settings;
+
+/// Whether it finds nodes by itself with these arguments, and how many it was told to call.
+fn calls(arguments: &[&str]) -> (bool, usize) {
+    let all = ["-datadir=x"].iter().chain(arguments).map(|argument| argument.to_string()).collect::<Vec<String>>();
+    let settings = settings(all.into_iter()).ok().unwrap();
+    (settings.finds, settings.targets.len())
+}
+
+#[test]
+fn strangers_are_called_on_regtest_only() {
+    assert_eq!(calls(&[]), (true, 0));
+    for (name, finds) in [("main", false), ("testnet4", false), ("signet", false), ("regtest", true)] {
+        let chain = format!("-chain={name}");
+        assert_eq!(calls(&[&chain]), (finds, 0), "{name}");
+        for (target, count) in [("-connect=0", 0), ("-connect=127.0.0.1:5", 1)] {
+            assert_eq!(calls(&[&chain, target]), (false, count), "{name}");
+            assert_eq!(calls(&[target, &chain]), (false, count), "{name}");
+        }
+    }
+}

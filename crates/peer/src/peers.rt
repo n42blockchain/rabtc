@@ -1,6 +1,7 @@
 //! What to say to each peer, and what to make of what it says.
 
 use crate::addresses::Addresses;
+use crate::calls::{is_useful, Calls};
 use crate::headers::LowWork;
 use crate::relay::{Relay, Side};
 use crate::short::{read_question, shorten, Partial};
@@ -44,7 +45,7 @@ const DAY: i64 = 24 * 60 * MINUTE;
 const HANDSHAKE: i64 = MINUTE;
 const PING_EVERY: i64 = 2 * MINUTE;
 const PING_ANSWER: i64 = 20 * MINUTE;
-const HEADERS_ANSWER: i64 = 2 * MINUTE;
+pub(crate) const HEADERS_ANSWER: i64 = 2 * MINUTE;
 const HEADERS_ALL: i64 = 15 * MINUTE;
 const BLOCK_TIME: i64 = 10 * MINUTE;
 const STALLING: (i64, i64) = (2 * SECOND, 64 * SECOND);
@@ -101,7 +102,7 @@ pub(crate) struct Peer {
     /// Up to here, its chain is here too.
     pub(crate) common: usize,
     /// Until when the headers up to now have to be here, if it is asked for all.
-    syncing: Option<i64>,
+    pub(crate) syncing: Option<i64>,
     low_work: Option<LowWork>,
     was_asked_for_news: bool,
     wants_headers: bool,
@@ -115,7 +116,7 @@ pub(crate) struct Peer {
     partial: Option<(usize, Partial)>,
     pub(crate) in_flight: Vec<usize>,
     /// Since when the first of those is due.
-    due_since: i64,
+    pub(crate) due_since: i64,
     /// Since when it alone holds up the others.
     stalling: Option<i64>,
     wanted: VecDeque<Item>,
@@ -123,6 +124,11 @@ pub(crate) struct Peer {
     /// The time left for addresses, and since when more has to be added.
     address_time: i64,
     address_since: i64,
+    /// Of one that we found: whether it stays although it falls behind, when it told of a new block, and until when it has to
+    /// have as much work as this block, and whether it was asked since.
+    pub(crate) is_protected: bool,
+    pub(crate) news_time: i64,
+    pub(crate) patience: Option<(i64, usize, bool)>,
     pub(crate) side: Side,
 }
 
@@ -140,13 +146,16 @@ pub struct Peers<D> {
     pub chain: Chain<D>,
     pub pool: Pool,
     pub addresses: Addresses,
+    /// Whether we look for nodes to call, as the owner has named none.
+    pub finds: bool,
+    pub(crate) calls: Calls,
     pub(crate) relay: Relay,
     pub(crate) peers: BTreeMap<u64, Peer>,
-    in_flight: HashMap<usize, u64>,
+    pub(crate) in_flight: HashMap<usize, u64>,
     /// Who gave the blocks that wait to be checked against the coins.
     pub(crate) givers: HashMap<usize, u64>,
     /// Once the chain has caught up with the clock, this stays.
-    has_synced: bool,
+    pub(crate) has_synced: bool,
     /// How long a peer may hold up the others.
     pub(crate) stalling: i64,
     /// The last block whose news made us ask a peer that we don't sync from.
@@ -165,6 +174,8 @@ impl<D: Disk> Peers<D> {
             chain,
             pool: Pool::new(),
             addresses: Addresses::new([0; 32]),
+            finds: false,
+            calls: Calls::default(),
             relay: Relay::default(),
             peers: BTreeMap::new(),
             in_flight: HashMap::new(),
@@ -189,6 +200,7 @@ impl<D: Disk> Peers<D> {
         let mut new = Peers::new(chain, self.secret());
         new.orders = self.orders();
         std::mem::swap(&mut new.addresses, &mut self.addresses);
+        new.finds = self.finds;
         let old = new.chain.find(&self.chain.entry(self.chain.tip()).hash);
         if let Some(old) = old.filter(|old| self.pool.len() > 0 && new.chain.is_in_best(*old)) {
             new.pool = std::mem::replace(&mut self.pool, Pool::new());
@@ -229,7 +241,7 @@ impl<D: Disk> Peers<D> {
         }
     }
 
-    fn drop(&mut self, id: u64, reason: &str, now: i64) {
+    pub(crate) fn drop(&mut self, id: u64, reason: &str, now: i64) {
         if self.gone(id, now) {
             self.orders.push(Order::Drop(id, reason.to_string()));
         }
@@ -237,7 +249,7 @@ impl<D: Disk> Peers<D> {
 
     /// As in Core, a peer that the owner chose stays whatever it does.
     fn punish(&mut self, id: u64, reason: &str, now: i64) {
-        if self.peers.get(&id).is_some_and(|peer| peer.is_inbound) {
+        if self.peers.get(&id).is_some_and(|peer| peer.is_inbound || self.finds) {
             self.drop(id, reason, now);
         }
     }
@@ -281,6 +293,7 @@ impl<D: Disk> Peers<D> {
     pub fn tick(&mut self, now: i64) -> Result<(), LogError> {
         let ids: Vec<u64> = self.peers.keys().copied().collect();
         ids.into_iter().for_each(|id| self.act(id, now));
+        self.watch_calls(now);
         self.relay_tick(now)
     }
 
@@ -453,6 +466,10 @@ impl<D: Disk> Peers<D> {
             self.drop(id, "connected to ourselves", now);
             return Ok(());
         }
+        if self.finds && !peer.is_inbound && !is_useful(version.services, self.has_synced) {
+            self.drop(id, "doesn't offer what we need", now);
+            return Ok(());
+        }
         let is_new = version.version >= VERSION;
         peer.version = Some(version);
         if peer.is_inbound {
@@ -473,7 +490,7 @@ impl<D: Disk> Peers<D> {
         !self.has_synced
     }
 
-    fn ask_headers(&mut self, id: u64, locator: &[Hash], now: i64) -> bool {
+    pub(crate) fn ask_headers(&mut self, id: u64, locator: &[Hash], now: i64) -> bool {
         let Some(peer) = self.peers.get_mut(&id) else { return false };
         if peer.asked.is_some_and(|since| now - since <= HEADERS_ANSWER) {
             return false;
@@ -706,6 +723,7 @@ impl<D: Disk> Peers<D> {
             return Ok(());
         }
 
+        let is_new = self.chain.find(&last).is_none();
         let at = match self.chain.accept_headers(&headers, now / SECOND) {
             Ok(numbers) => numbers[numbers.len() - 1],
             Err(Fail::Rejected(reject)) => {
@@ -715,6 +733,7 @@ impl<D: Disk> Peers<D> {
             Err(Fail::Disk(error)) => return Err(error.into()),
         };
         self.has(id, Some(self.chain.entry(at).hash));
+        self.judge_chain(id, at, is_new, !is_full, now);
         if is_full && self.peers.get(&id).is_some_and(|peer| peer.low_work.is_none()) {
             let locator = self.chain.locator(at);
             self.ask_headers(id, &locator, now);
@@ -882,6 +901,7 @@ impl<D: Disk> Peers<D> {
 
     /// Tells all of the blocks that weren't in the best chain with the tip `old`.
     pub(crate) fn new_tip(&mut self, old: usize, now: i64) -> Result<(), LogError> {
+        self.has_new_tip(now);
         self.stalling = (self.stalling * 85 / 100).max(STALLING.0);
         self.pool.new_tip(&self.chain, old, now / SECOND)?;
         if self.is_syncing(now) {
@@ -924,6 +944,10 @@ impl<D: Disk> Peers<D> {
         self.start_headers(id, now);
         if let Some(reason) = self.is_too_slow(id, now) {
             self.drop(id, reason, now);
+            return;
+        }
+        if self.is_behind(id, now) {
+            self.drop(id, "its chain is behind", now);
             return;
         }
         self.ask_blocks(id, now);

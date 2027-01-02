@@ -41,7 +41,7 @@ impl<D: Disk> Peers<D> {
                 ("synced_blocks", height(&peer.common)),
                 ("inflight", Json::List(peer.in_flight.iter().map(height).collect())),
                 ("minfeefilter", Json::amount(peer.side.least)),
-                ("connection_type", Json::Text((if peer.is_inbound { "inbound" } else { "manual" }).to_string())),
+                ("connection_type", Json::Text((if peer.is_inbound { "inbound" } else if self.finds { "outbound-full-relay" } else { "manual" }).to_string())),
             ])
         });
         Json::List(peers.collect())

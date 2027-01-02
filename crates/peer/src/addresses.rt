@@ -5,7 +5,8 @@
 //! Core gives an address up to eight slots, and tries the old one again if two that we were connected to fall on the
 //! same slot. Here there is one, and the old one stays while there is hope for it.
 
-use crate::wire::{read_address, write_address, Address};
+pub(crate) use crate::wire::Address;
+use crate::wire::{read_address, write_address};
 use crypto::sha256;
 use prim::{DecodeError, Reader, Writer};
 use std::collections::BTreeMap;
@@ -62,7 +63,7 @@ pub struct Addresses {
 }
 
 /// What one owner is likely to have all of.
-fn group(ip: IpAddr) -> Vec<u8> {
+pub(crate) fn group(ip: IpAddr) -> Vec<u8> {
     match ip {
         IpAddr::V4(ip) => [&[4], &ip.octets()[..2]].concat(),
         IpAddr::V6(ip) => [&[6], &ip.octets()[..4]].concat(),
@@ -158,6 +159,10 @@ impl Addresses {
             entry.failures += (entry.last_try < self.last_success) as u32;
             entry.last_try = now;
         }
+    }
+
+    pub fn last_try(&self, address: &SocketAddr) -> i64 {
+        self.places.get(address).and_then(|place| self.entries.get(place)).map_or(0, |entry| entry.last_try)
     }
 
     /// It was a node, and has said what it offers.

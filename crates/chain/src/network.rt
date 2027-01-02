@@ -18,6 +18,8 @@ pub struct Network {
     /// How its messages between nodes begin, and the port of a node.
     pub magic: [u8; 4],
     pub port: u16,
+    /// Names that have the addresses of nodes. Only those of a network that we may call.
+    pub seeds: &'static [&'static str],
     /// A chain with less work than this isn't the real one.
     pub min_work: Work,
     /// Signatures and scripts aren't checked up to this block, once enough work is on top. From Core 32.2.
@@ -90,6 +92,7 @@ pub const MAIN: Network = Network {
     prefixes: address::MAIN,
     magic: [0xf9, 0xbe, 0xb4, 0xd9],
     port: 8333,
+    seeds: &[],
     min_work: work(0x0001_45ec_036a_cc5b_a740_052a_f1a0),
     // 966,143.
     assumed_valid: hash("00000000000000000000748969ec33043c0e52a763c6dd5193861f559f2c72e3"),
@@ -125,6 +128,7 @@ pub const TESTNET4: Network = Network {
     prefixes: address::TEST,
     magic: [0x1c, 0x16, 0x3f, 0x28],
     port: 48_333,
+    seeds: &[],
     min_work: work(0x0e34_6a55_8455_ade8_eca9),
     // 151,604.
     assumed_valid: hash("0000000021df65b91665a342e26ceb05e54826ad7d8fcd40316230058fa3b865"),
@@ -148,6 +152,7 @@ pub const SIGNET: Network = Network {
     prefixes: address::TEST,
     magic: [0x0a, 0x03, 0xcf, 0x40],
     port: 38_333,
+    seeds: &["seed.signet.bitcoin.sprovoost.nl", "seed.signet.achownodes.org"],
     min_work: work(0x1090_e9dc_1520),
     // 321,295.
     assumed_valid: hash("00000002a5e0ba0498f1e9f4591af0b66b63c654665efe65206fd0ae7bbaf923"),
@@ -170,6 +175,7 @@ pub const REGTEST: Network = Network {
     prefixes: address::REGTEST,
     magic: [0xfa, 0xbf, 0xb5, 0xda],
     port: 18_444,
+    seeds: &[],
     min_work: [0; 32],
     assumed_valid: None,
     known_coins: &[

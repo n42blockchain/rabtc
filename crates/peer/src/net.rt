@@ -5,7 +5,7 @@ use crate::wire::{read_head, HEAD};
 use base::{sha256d, shown};
 use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -16,6 +16,8 @@ use store::log::LogError;
 const MAX_INBOUND: usize = 189;
 const TICK: Duration = Duration::from_millis(100);
 const CALL_TIME: Duration = Duration::from_secs(5);
+/// How often to call one more, if the owner named nobody.
+const FIND_TIME: Duration = Duration::from_millis(500);
 const PIECE: usize = 64 << 10;
 
 /// What the loop acts on. `Task` and `Stop` are for others to send.
@@ -26,6 +28,8 @@ pub enum Event<D> {
     Caller(TcpStream),
     /// A call of ours was answered, or not.
     Called(SocketAddr, Option<TcpStream>),
+    /// The addresses that one of the network's names has.
+    Found(&'static str, Vec<SocketAddr>),
     Message(u64, String, Vec<u8>),
     Sent(u64, usize),
     Gone(u64),
@@ -44,7 +48,7 @@ pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as i64)
 }
 
-/// Serves callers, and keeps a connection to each of the targets. `channel` is a new one, and whoever has a copy of its
+/// Serves callers, and keeps a connection to each of the targets. It calls others too if `peers.finds` is set. `channel` is a new one, and whoever has a copy of its
 /// first end can send tasks. It returns once it is told to stop, or if the disk fails.
 pub fn run<D: Disk + 'static>(mut peers: Peers<D>, listener: Option<TcpListener>, targets: &[SocketAddr], channel: (Sender<Event<D>>, Receiver<Event<D>>)) -> Result<Peers<D>, LogError> {
     let (events, inbox) = channel;
@@ -55,6 +59,7 @@ pub fn run<D: Disk + 'static>(mut peers: Peers<D>, listener: Option<TcpListener>
     let magic = peers.chain.network().magic;
     let mut links: BTreeMap<u64, Link> = BTreeMap::new();
     let (mut last_id, mut calling, mut next_call) = (0, HashSet::new(), Instant::now());
+    let mut next_find = Instant::now();
     let (mut next_tick, mut tip) = (Instant::now(), usize::MAX);
     loop {
         let result = match inbox.recv_timeout(next_tick.saturating_duration_since(Instant::now())) {
@@ -82,6 +87,10 @@ pub fn run<D: Disk + 'static>(mut peers: Peers<D>, listener: Option<TcpListener>
                 }
                 Ok(())
             }
+            Ok(Event::Found(name, addresses)) => {
+                peers.found(name, &addresses, now());
+                Ok(())
+            }
             Ok(Event::Message(id, command, payload)) => {
                 if let Some(link) = links.get_mut(&id) {
                     link.is_waiting = true;
@@ -107,8 +116,25 @@ pub fn run<D: Disk + 'static>(mut peers: Peers<D>, listener: Option<TcpListener>
             next_call = Instant::now() + CALL_TIME;
             for target in targets {
                 if links.values().all(|link| link.target != Some(*target)) && calling.insert(*target) {
-                    let (events, target) = (events.clone(), *target);
-                    thread::spawn(move || events.send(Event::Called(target, TcpStream::connect_timeout(&target, CALL_TIME).ok())));
+                    call(*target, &events);
+                }
+            }
+        }
+        if Instant::now() >= next_find {
+            next_find = Instant::now() + FIND_TIME;
+            if let Some(target) = peers.whom_to_call(&calling, now()) {
+                calling.insert(target);
+                call(target, &events);
+            }
+            if peers.is_lost(now()) {
+                let port = peers.chain.network().port;
+                for name in peers.chain.network().seeds {
+                    let events = events.clone();
+                    thread::spawn(move || {
+                        // By this form of the name, it gives those that have all blocks, also with their witnesses.
+                        let addresses = (format!("x9.{name}"), port).to_socket_addrs().map_or(Vec::new(), |all| all.collect());
+                        events.send(Event::Found(name, addresses))
+                    });
                 }
             }
         }
@@ -140,6 +166,11 @@ pub fn run<D: Disk + 'static>(mut peers: Peers<D>, listener: Option<TcpListener>
             println!("tip {} {}", entry.height, shown(&entry.hash));
         }
     }
+}
+
+fn call<D: Disk + 'static>(target: SocketAddr, events: &Sender<Event<D>>) {
+    let events = events.clone();
+    thread::spawn(move || events.send(Event::Called(target, TcpStream::connect_timeout(&target, CALL_TIME).ok())));
 }
 
 fn accept<D: Disk + 'static>(listener: TcpListener, events: Sender<Event<D>>) {

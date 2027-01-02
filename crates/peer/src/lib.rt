@@ -4,6 +4,7 @@
 //! have them, and news of new ones and of transactions. `Peers` decides, without a clock or a socket of its own; `net` has the sockets.
 
 mod addresses;
+mod calls;
 mod headers;
 mod hints;
 mod info;

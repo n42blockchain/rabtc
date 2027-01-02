@@ -6,7 +6,9 @@
 //! With the method `loadtxoutset`, it begins with coins whose hash Core knows, from a file of Core's `dumptxoutset`. This
 //! chain is in the folder `quick`, and while it is in use, the full one checks all blocks behind it.
 //!
-//! It only calls the addresses that it is told, and takes callers from this computer only. Who may read `.cookie` in
+//! It calls the addresses of `-connect` only, or nobody with `-connect=0`. Without that, it finds
+//! nodes to call by itself on regtest, and calls nobody on any other network.
+//! It takes callers from this computer only. Who may read `.cookie` in
 //! the folder may ask it questions.
 
 use base::json::Json;
@@ -31,6 +33,8 @@ const SNAPSHOT_EVERY: u64 = 256 << 20;
 const STEP: Duration = Duration::from_millis(50);
 /// Core's least size for the blocks, in MiB.
 const LEAST_PRUNE: u32 = 550;
+/// How often the addresses are written to their file.
+const KEEP_EVERY: Duration = Duration::from_secs(15 * 60);
 /// How often the two chains are compared while there are two.
 const COMPARE_EVERY: Duration = Duration::from_secs(10);
 
@@ -43,6 +47,8 @@ struct Settings {
     prune: Option<u64>,
     has_index: bool,
     targets: Vec<SocketAddr>,
+    /// Whether to find nodes to call, as there was no `-connect`. On a public network, strangers need the owner's word first.
+    finds: bool,
 }
 
 /// A block's hash as people see it. As in Core, zeros may be left out in front, so 0 is no block.
@@ -54,7 +60,7 @@ fn block_hash(text: &str) -> Option<Hash> {
 
 fn settings(arguments: impl Iterator<Item = String>) -> Result<Settings, String> {
     let (mut folder, mut network, mut port, mut rpc_port) = (None, REGTEST, None, None);
-    let (mut prune, mut has_index, mut assumed, mut targets) = (None, false, None, Vec::new());
+    let (mut prune, mut has_index, mut assumed, mut targets, mut finds) = (None, false, None, Vec::new(), true);
     for argument in arguments {
         let wrong = || format!("can't use {argument}");
         let (name, value) = argument.split_once('=').ok_or_else(wrong)?;
@@ -74,7 +80,12 @@ fn settings(arguments: impl Iterator<Item = String>) -> Result<Settings, String>
             "-prune" => prune = Some(value.parse::<u32>().ok().filter(|size| *size >= LEAST_PRUNE).ok_or_else(wrong)? as u64 * 1024 * 1024),
             "-txindex" if ["0", "1"].contains(&value) => has_index = value == "1",
             "-assumevalid" => assumed = Some(block_hash(value).ok_or_else(wrong)?),
-            "-connect" => targets.push(value.parse().map_err(|_| wrong())?),
+            "-connect" => {
+                finds = false;
+                if value != "0" {
+                    targets.push(value.parse().map_err(|_| wrong())?);
+                }
+            }
             _ => return Err(wrong()),
         }
     }
@@ -85,9 +96,10 @@ fn settings(arguments: impl Iterator<Item = String>) -> Result<Settings, String>
     if assumed.is_some() {
         network.assumed_valid = assumed;
     }
+    finds &= network.name == REGTEST.name;
     // In Core it is the one below for each network.
     let rpc_port = rpc_port.unwrap_or(network.port - 1);
-    Ok(Settings { folder, network, port: port.unwrap_or(network.port), rpc_port, prune, has_index, targets })
+    Ok(Settings { folder, network, port: port.unwrap_or(network.port), rpc_port, prune, has_index, targets, finds })
 }
 
 fn listen(port: u16) -> Result<TcpListener, String> {
@@ -169,6 +181,12 @@ fn replace(path: &str, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&new, path)
 }
 
+fn keep_addresses(path: &str, peers: &mut Peers<Folder>) {
+    if let Err(error) = replace(path, &peers.addresses.keep()) {
+        println!("the addresses are lost: {path}: {error}");
+    }
+}
+
 fn create(path: &str) -> Result<(), String> {
     match Folder::create(path) {
         Ok(()) | Err(DiskError::Exists) => Ok(()),
@@ -206,6 +224,16 @@ impl Settings {
             None => {}
         }
         Ok(chain)
+    }
+
+    /// Lets it find nodes to call if that is wanted, from the addresses that the last run knew.
+    fn prepare(&self, peers: &mut Peers<Folder>) {
+        let path = self.place("peers");
+        peers.finds = self.finds;
+        match std::fs::read(&path).map_err(|error| error.to_string()).and_then(|bytes| Ok(Addresses::recall(&bytes)?)) {
+            Ok(addresses) => peers.addresses = addresses,
+            Err(error) => println!("no addresses are known yet: {path}: {error}"),
+        }
     }
 
     /// Gives a folder another name, as one step that outlasts a crash, or removes it if there is no name.
@@ -277,7 +305,9 @@ fn check(full: Chain<Folder>, settings: Arc<Settings>, events: Sender<Event<Fold
     std::thread::spawn(move || {
         let (its_events, inbox) = channel();
         let (its_settings, channel) = (settings.clone(), (its_events.clone(), inbox));
-        let worker = std::thread::spawn(move || net::run(Peers::new(full, random().unwrap_or_default()), None, &its_settings.targets, channel));
+        let mut peers = Peers::new(full, random().unwrap_or_default());
+        its_settings.prepare(&mut peers);
+        let worker = std::thread::spawn(move || net::run(peers, None, &its_settings.targets, channel));
         while !compare(&events, &its_events)? {
             std::thread::sleep(COMPARE_EVERY);
         }
@@ -338,17 +368,20 @@ fn run() -> Result<(), String> {
         }
         Err(error) => println!("the pool begins empty: {kept}: {error}"),
     }
-    let known = format!("{}/peers", settings.folder);
-    match std::fs::read(&known).map_err(|error| error.to_string()).and_then(|bytes| Ok(Addresses::recall(&bytes)?)) {
-        Ok(addresses) => peers.addresses = addresses,
-        Err(error) => println!("no addresses are known yet: {known}: {error}"),
-    }
+    settings.prepare(&mut peers);
+    let known = settings.place("peers");
+    let (its_events, its_known) = (events.clone(), known.clone());
+    std::thread::spawn(move || loop {
+        std::thread::sleep(KEEP_EVERY);
+        let known = its_known.clone();
+        if ask(&its_events, move |peers| Ok(keep_addresses(&known, peers))).is_none() {
+            return;
+        }
+    });
     let result = net::run(peers, Some(listener), &settings.targets, (events, inbox));
     let _ = std::fs::remove_file(&cookie);
     let mut peers = result.map_err(|error| format!("the node can't go on: {error:?}"))?;
-    if let Err(error) = replace(&known, &peers.addresses.keep()) {
-        println!("the addresses are lost: {known}: {error}");
-    }
+    keep_addresses(&known, &mut peers);
     // If not all came back yet, the old file knows more.
     if peers.pool.is_loaded {
         let bytes = peers.pool.keep(&hash_of(&peers.chain), net::now() / 1000);
@@ -365,3 +398,6 @@ fn main() {
         std::process::exit(1);
     }
 }
+
+#[cfg(test)]
+mod tests;
