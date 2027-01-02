@@ -67,6 +67,14 @@ Not used: its JSON, which refuses negative numbers and brings the BLS crate alon
 - With three peers, one slow, one that stops and one with a bad block, the chain comes from the others, and the last two are dropped.
 - With these three, ours took up to 768 MiB, against 561 with one, both before the log was compressed. Blocks that come before their turn wait in the log: with 1.3 GiB of them there, the process took 69 MiB. But once the slow peer fills a gap, some 900 blocks join at once. They are in the log already, so the next snapshot comes only after 3.4 million changed coins and not after 256 MiB of blocks, and until then those coins are in memory. The bound is the one named above, some 0.9 GB.
 
+## Signet beside Core
+
+Ours was connected only to a Core 32.2 on the same computer, which had signet from the public network. `release` build of 96306c3, so before the log is opened by the heads of its records.
+
+- From nothing, ours had all 337,660 blocks after 1,664 s, with at most 1.5 GiB of memory. Core's 1,558 s don't compare, as its blocks came from elsewhere.
+- Then it followed 135 tips in 20.6 hours, up to height 337,819. No block was judged differently. The 82,125,690 coins have Core's hash at both ends of that time. Ours had 416 MiB of memory and 31.1 GB on disk, nearly all of it the log.
+- After a `kill -9` on the way it was at Core's tip again after 89 s, most of it for reading the log as a whole. The start by heads isn't timed on signet yet.
+
 ## What stays open
 
 - Only a part is proved, which [PROOFS.md](PROOFS.md) names. In all else, an index or an overflow is checked while running, and an error there ends the process. So no input from outside may reach one.
