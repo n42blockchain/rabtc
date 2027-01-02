@@ -23,7 +23,7 @@ no use after free and no data race. That is what Rattle's Rust dialect proves wi
 - `bits_of`: it gives what Core's `GetCompact` makes of the number. It never panics, and it ends.
 
 **Proved** for whatever bytes come in: these never panic and always end. In `base` the readers of sizes, lists, transactions,
-headers and blocks, in `peer` those of the version message, of items, of locators and of the
+headers and blocks, in `peer` those of the version message, of items, of locators, of addresses and of the
 question for single transactions of a block, and in `script` those of one operation
 (`next_op`) and of the strict form of a signature. `last_push` never panics.
 

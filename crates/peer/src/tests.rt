@@ -1,3 +1,4 @@
+use crate::addresses::Addresses;
 use crate::headers::LowWork;
 use crate::hints::{Hints, Question, ANSWER, DELAY, MAX_HINTS};
 use crate::peers::{Order, Peers};
@@ -10,6 +11,7 @@ use base::Hash;
 use chain::{add, is_enough, work_of_bits, Chain, Network, Work, REGTEST};
 use prim::{Reader, Writer};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::{IpAddr, SocketAddr};
 use store::faulty::FaultyDisk;
 
 type Node = Peers<FaultyDisk>;
@@ -1309,13 +1311,14 @@ fn another_chain_takes_over() {
     for (count, next, stays) in [(120, &more[..0], true), (120, &more[..], true), (119, &more[..0], false)] {
         let mut node = ripe(1).0;
         meet(&mut node, 1, true, true, now);
+        node.addresses.add(seen("80.1.1.1:5", NOW), ip("81.1.1.1"), NOW);
         let tx = spend(&all[0].txs[0], 1000, 0);
         node.submit_tx(&tx, now).unwrap();
         hear(&mut node, now);
         let old = node.change_chain(open(&[&all[..count], next].concat()), now).unwrap();
         assert_eq!((old.best().len(), height(&node)), (121, count + next.len()));
         assert!(matches!(node.orders().as_slice(), [Order::Drop(1, _)]));
-        assert_eq!((has(&node, &tx), node.count(true), node.pool.is_loaded), (stays, 0, true));
+        assert_eq!((has(&node, &tx), node.count(true), node.pool.is_loaded, node.addresses.len()), (stays, 0, true, 1));
         // It works on.
         meet(&mut node, 2, true, true, now);
         assert_eq!(node.count(true), 1);
@@ -2250,4 +2253,378 @@ fn new_blocks_with_short_ids() {
             assert_eq!(*short, shorten(&block, u64::from_le_bytes(short[80..88].try_into().unwrap())));
         }
     }
+}
+
+/// A time in seconds, and a node that was seen then.
+const NOW: i64 = START / 1000;
+
+fn seen(address: &str, time: i64) -> Address {
+    Address { time, services: NODE_NETWORK, address: address.parse().unwrap() }
+}
+
+fn ip(text: &str) -> IpAddr {
+    text.parse().unwrap()
+}
+
+/// Random numbers that are the same each time.
+fn numbers() -> impl FnMut() -> u64 {
+    let mut count = 0u64;
+    move || {
+        count += 1;
+        u64::from_le_bytes(crypto::sha256(&count.to_le_bytes())[..8].try_into().unwrap())
+    }
+}
+
+/// How often each address is chosen.
+fn chosen(addresses: &Addresses, times: usize, now: i64) -> BTreeMap<String, usize> {
+    let (mut random, mut counts) = (numbers(), BTreeMap::new());
+    for _ in 0..times {
+        *counts.entry(addresses.choose(&mut random, now).unwrap().address.to_string()).or_default() += 1;
+    }
+    counts
+}
+
+/// The time that is known of an address.
+fn time_known(addresses: &Addresses, address: &str) -> Option<i64> {
+    let mut random = numbers();
+    (0..200).filter_map(|_| addresses.choose(&mut random, NOW)).find(|about| about.address.to_string() == address).map(|about| about.time)
+}
+
+#[test]
+fn addresses_as_bytes() {
+    // From Core's `p2p_addr_relay.py` comes the form: time, services, address, port.
+    let bytes = [&[1, 2, 3, 4, 9, 0, 0, 0, 0, 0, 0, 0], [0; 10].as_slice(), &[255, 255, 123, 123, 123, 7], &[0x20, 0x8d]].concat();
+    let about = read_address(&mut Reader::new(&bytes)).unwrap();
+    assert_eq!(about, Address { time: 0x04030201, services: 9, address: "123.123.123.7:8333".parse().unwrap() });
+    let other = seen("[2a00:1450::5]:38333", NOW);
+    for (about, known) in [(about, Some(&bytes)), (other, None)] {
+        let mut out = Writer::new();
+        write_address(&mut out, &about);
+        let out = out.finish();
+        assert!(known.is_none_or(|known| *known == out));
+        assert_eq!(read_address(&mut Reader::new(&out)), Ok(about));
+        assert!((0..30).all(|end| read_address(&mut Reader::new(&out[..end])).is_err()));
+    }
+}
+
+#[test]
+fn only_public_addresses_are_kept() {
+    let hidden = "0.1.2.3 10.0.0.1 100.64.0.1 100.127.9.9 127.0.0.1 169.254.1.1 172.16.0.1 172.31.0.1 192.0.2.1 192.168.1.1 198.18.0.1 198.19.0.1 \
+        198.51.100.1 203.0.113.1 255.255.255.255 :: ::1 2001:db8::1 3fff:fff::1 2001:10::1 2001:2f::1 fc00::1 fdff::1 fe80::1";
+    let public = "1.0.0.1 9.255.0.1 100.63.0.1 100.128.0.1 172.15.0.1 172.32.0.1 192.0.3.1 198.17.0.1 198.20.0.1 223.1.1.1 2001:470::1 2001:f::1 2001:30::1 3fff:1000::1 2a00::1";
+    for (list, count) in [(hidden, 0), (public, 1)] {
+        for text in list.split_whitespace() {
+            let mut addresses = Addresses::new([1; 32]);
+            addresses.add(Address { time: NOW, services: 1, address: SocketAddr::new(ip(text), 8333) }, ip("8.8.8.8"), NOW);
+            assert_eq!(addresses.len(), count, "{text}");
+        }
+    }
+    assert!(Addresses::new([1; 32]).choose(&mut numbers(), NOW).is_none());
+}
+
+#[test]
+fn one_network_fills_few_places() {
+    let mut addresses = Addresses::new([1; 32]);
+    let mut tell = |sources: u32, count: u32| {
+        for at in 0..count {
+            let [a, b, c, d] = (at * 7919).to_be_bytes();
+            let source = at % sources;
+            addresses.add(seen(&format!("{}.{b}.{c}.{d}:{}", 20 + a % 50, 1 + at % 60_000), NOW), ip(&format!("9.{}.{}.1", 1 + source / 256, source)), NOW);
+        }
+        addresses.len()
+    };
+    // 64 buckets with 64 slots each, for all callers in one network together.
+    let few = tell(256, 100_000);
+    assert!((3000..=4096).contains(&few), "{few}");
+    // Whatever one network told before, others have their places.
+    let mut addresses = addresses;
+    for other in 1..=100u8 {
+        addresses.add(seen(&format!("80.{other}.1.1:38333"), NOW), ip(&format!("81.{other}.1.1")), NOW);
+    }
+    assert!(addresses.len() >= few + 80, "{}", addresses.len());
+}
+
+#[test]
+fn nodes_that_we_were_connected_to_stay() {
+    let mut addresses = Addresses::new([1; 32]);
+    let known: Vec<SocketAddr> = (1..=20).map(|at| format!("80.{at}.1.1:38333").parse().unwrap()).collect();
+    for address in &known {
+        addresses.add(Address { time: NOW, services: 1, address: *address }, ip("81.1.1.1"), NOW);
+        addresses.called(address, NOW);
+        addresses.connected(address, 9, NOW);
+    }
+    // Nobody is added who was never told of.
+    addresses.connected(&"80.1.1.1:5".parse().unwrap(), 9, NOW);
+    assert_eq!(addresses.len(), 20);
+    for at in 0..60_000u32 {
+        let [_, b, c, d] = (at * 251).to_be_bytes();
+        addresses.add(seen(&format!("20.{b}.{c}.{d}:38333"), NOW), ip(&format!("{}.{}.1.1", 100 + c % 100, d)), NOW);
+    }
+    assert!(addresses.len() > 20_000);
+    // Each second one is from those 20.
+    let counts = chosen(&addresses, 2000, NOW + 3600);
+    let ours: usize = known.iter().map(|address| counts.get(&address.to_string()).copied().unwrap_or(0)).sum();
+    assert!((900..1100).contains(&ours), "{ours}");
+    assert!(known.iter().all(|address| counts.contains_key(&address.to_string())));
+    // One network gets 8 buckets of them at the most.
+    let mut addresses = Addresses::new([1; 32]);
+    for at in 0..20_000u32 {
+        let address = format!("80.1.{}.{}:{}", at / 256 % 256, at % 256, 1 + at);
+        addresses.add(seen(&address, NOW), ip(&format!("{}.{}.1.1", 100 + at % 100, at / 100)), NOW);
+        addresses.connected(&address.parse().unwrap(), 9, NOW);
+    }
+    let kept = addresses.keep();
+    let count = kept[36..kept.len() - 32].chunks(48).filter(|entry| entry[0] == 1).count();
+    assert!((400..=512).contains(&count), "{count}");
+}
+
+#[test]
+fn hopeless_addresses_give_way() {
+    // With the same key, source and address, another address of the same slot is found by trying.
+    let source = ip("81.1.1.1");
+    let (old, other) = ("80.1.1.1:38333", (1..60_000u32).map(|port| format!("80.1.1.1:{port}")).find(|other| {
+        let mut addresses = Addresses::new([1; 32]);
+        addresses.add(seen("80.1.1.1:38333", NOW), source, NOW);
+        addresses.add(seen(other, NOW), source, NOW);
+        other != "80.1.1.1:38333" && addresses.len() == 1
+    }).unwrap());
+    let old_address: SocketAddr = old.parse().unwrap();
+    let gives_way = |time: i64, calls: &[i64], now: i64| {
+        let mut addresses = Addresses::new([1; 32]);
+        addresses.add(seen(old, time), source, time);
+        // Another node answers before each call, so that a failure counts.
+        addresses.add(seen("70.1.1.1:38333", NOW), ip("71.1.1.1"), NOW);
+        for time in calls {
+            addresses.connected(&"70.1.1.1:38333".parse().unwrap(), 1, *time - 1);
+            addresses.called(&old_address, *time);
+        }
+        addresses.add(seen(&other, now), source, now);
+        let counts = chosen(&addresses, 3000, now);
+        assert!(!(counts.contains_key(old) && counts.contains_key(&other)));
+        // Whoever is gone no longer counts as the other.
+        addresses.add(Address { services: 8, ..seen(old, now) }, source, now);
+        let mut random = numbers();
+        let offered = (0..3000).filter_map(|_| addresses.choose(&mut random, now)).find(|about| about.address.to_string() == other);
+        assert!(offered.is_none_or(|about| about.services == 1));
+        counts.contains_key(&other)
+    };
+    const DAY: i64 = 86_400;
+    // 30 days after it was seen, two hours of which are taken off as others say so.
+    assert!(!gives_way(NOW, &[], NOW + 30 * DAY - 7200));
+    assert!(gives_way(NOW, &[], NOW + 30 * DAY - 7199));
+    // A time that lies ahead by more than ten minutes, as after a clock was set back.
+    assert!(!gives_way(NOW + 7800, &[], NOW));
+    assert!(gives_way(NOW + 7801, &[], NOW));
+    // Three failures without a success, and more than a minute after the last.
+    assert!(!gives_way(NOW, &[NOW + 10, NOW + 20], NOW + 1000));
+    assert!(!gives_way(NOW, &[NOW + 10, NOW + 20, NOW + 30], NOW + 90));
+    assert!(gives_way(NOW, &[NOW + 10, NOW + 20, NOW + 30], NOW + 91));
+}
+
+#[test]
+fn of_two_that_we_were_connected_to_the_old_one_stays() {
+    const DAY: i64 = 86_400;
+    let (old, helper): (SocketAddr, SocketAddr) = ("80.1.1.1:38333".parse().unwrap(), "70.1.1.1:38333".parse().unwrap());
+    // How many of the two are left when the second was connected to as well, and the first failed so often and so long.
+    let left = |other: SocketAddr, failures: i64, age: i64| {
+        let mut addresses = Addresses::new([1; 32]);
+        // From two networks, so that they don't meet before.
+        for (address, source) in [(old, "81.1.1.1"), (other, "82.1.1.1"), (helper, "83.1.1.1")] {
+            addresses.add(Address { time: NOW, services: 1, address }, ip(source), NOW);
+        }
+        addresses.connected(&old, 1, NOW);
+        for at in 1..=failures {
+            addresses.connected(&helper, 1, NOW + 10 * at);
+            addresses.called(&old, NOW + 10 * at + 1);
+        }
+        addresses.connected(&other, 1, NOW + age);
+        addresses.len() - 1
+    };
+    let other = (1..60_000u16).map(|port| SocketAddr::new(ip("80.1.1.1"), port)).find(|other| *other != old && left(*other, 10, 8 * DAY) == 1).unwrap();
+    assert_eq!(left(other, 10, 7 * DAY + 1), 1);
+    assert_eq!(left(other, 10, 7 * DAY), 2);
+    assert_eq!(left(other, 9, 8 * DAY), 2);
+    assert_eq!(left(other, 0, 30 * DAY), 2);
+    assert_eq!(left(other, 0, 30 * DAY + 1), 1);
+}
+
+#[test]
+fn a_failure_counts_once_while_nobody_answers() {
+    let mut addresses = Addresses::new([1; 32]);
+    let (one, other) = ("80.1.1.1:38333", "70.1.1.1:38333");
+    for address in [one, other] {
+        addresses.add(seen(address, NOW), ip("81.1.1.1"), NOW);
+    }
+    // Without a network, each has failed once. So both are chosen alike, and each at 1 % soon after a call.
+    for time in 0..20 {
+        addresses.called(&one.parse().unwrap(), NOW + time);
+    }
+    addresses.called(&other.parse().unwrap(), NOW);
+    let counts = chosen(&addresses, 1000, NOW + 3600);
+    assert!((400..600).contains(&counts[one]), "{counts:?}");
+    // Once another answers, failures count, and whoever failed comes later.
+    for time in 1..=8 {
+        addresses.connected(&other.parse().unwrap(), 1, NOW + 100 * time);
+        addresses.called(&one.parse().unwrap(), NOW + 100 * time + 1);
+    }
+    let file = addresses.keep();
+    let failures: Vec<u8> = file[36..file.len() - 32].chunks(48).map(|entry| entry[44]).collect();
+    assert_eq!(failures, [9, 0]);
+}
+
+#[test]
+fn what_is_told_again() {
+    let source = ip("81.1.1.1");
+    let told = |first: i64, second: i64, who: &str| {
+        let mut addresses = Addresses::new([1; 32]);
+        addresses.add(seen("80.1.1.1:38333", first), source, NOW);
+        addresses.add(seen("80.1.1.1:38333", second), ip(who), NOW);
+        assert_eq!(addresses.len(), 1);
+        time_known(&addresses, "80.1.1.1:38333").unwrap()
+    };
+    assert_eq!(told(NOW - 20_000, NOW, "9.9.9.9"), NOW - 7200);
+    // What a node says of itself counts as it is.
+    assert_eq!(told(NOW - 20_000, NOW, "80.1.1.1"), NOW);
+    // Less than an hour later changes nothing, and for a node that was away for a day, less than a day.
+    assert_eq!(told(NOW - 3600, NOW, "9.9.9.9"), NOW - 3600 - 7200);
+    assert_eq!(told(NOW - 3601, NOW, "9.9.9.9"), NOW - 7200);
+    assert_eq!(told(NOW - 3 * 86_400, NOW - 2 * 86_400, "9.9.9.9"), NOW - 3 * 86_400 - 7200);
+    assert_eq!(told(NOW - 3 * 86_400 - 1, NOW - 2 * 86_400, "9.9.9.9"), NOW - 2 * 86_400 - 7200);
+}
+
+#[test]
+fn whom_to_call_rather() {
+    let (one, other) = ("80.1.1.1:38333", "70.1.1.1:38333");
+    let mut addresses = Addresses::new([1; 32]);
+    for address in [one, other] {
+        addresses.add(seen(address, NOW), ip("81.1.1.1"), NOW);
+    }
+    let share = |addresses: &Addresses, now: i64| chosen(addresses, 1000, now).get(one).copied().unwrap_or(0);
+    // Within ten minutes of a call, and with failures, it comes less often.
+    addresses.called(&one.parse().unwrap(), NOW);
+    assert!(share(&addresses, NOW + 599) < 100);
+    let after_one = share(&addresses, NOW + 600);
+    assert!((300..470).contains(&after_one), "{after_one}");
+    let helper: SocketAddr = "60.1.1.1:38333".parse().unwrap();
+    addresses.add(Address { time: NOW, services: 1, address: helper }, ip("81.1.1.1"), NOW);
+    for at in 1..=7 {
+        addresses.connected(&helper, 1, NOW + 10 * at);
+        addresses.called(&one.parse().unwrap(), NOW + 10 * at + 1);
+    }
+    let after_eight = share(&addresses, NOW + 3600);
+    assert!((1..50).contains(&after_eight), "{after_eight}");
+}
+
+#[test]
+fn what_a_node_offers() {
+    let mut addresses = Addresses::new([1; 32]);
+    let mut offers = |services: u64, is_connected: bool| {
+        let about = Address { services, ..seen("80.1.1.1:38333", NOW) };
+        if is_connected { addresses.connected(&about.address, services, NOW) } else { addresses.add(about, ip("81.1.1.1"), NOW) };
+        addresses.choose(&mut numbers(), NOW).unwrap().services
+    };
+    // What others say comes together, and what it said itself counts alone.
+    assert_eq!([offers(1, false), offers(8, false), offers(1024, true)], [1, 9, 1024]);
+}
+
+#[test]
+fn addresses_in_a_file() {
+    let mut addresses = Addresses::new([1; 32]);
+    for at in 1..=5 {
+        addresses.add(seen(&format!("80.{at}.1.1:38333"), NOW), ip("81.1.1.1"), NOW);
+    }
+    addresses.add(seen("[2a00::1]:38333", NOW), ip("81.1.1.1"), NOW);
+    addresses.connected(&"80.1.1.1:38333".parse().unwrap(), 9, NOW);
+    let file = addresses.keep();
+    let back = Addresses::recall(&file).unwrap();
+    assert_eq!((back.len(), back.keep()), (6, file.clone()));
+    // When it was last called isn't kept, as in Core.
+    assert_eq!(chosen(&back, 100, NOW + 3600), chosen(&addresses, 100, NOW + 3600));
+    for at in 0..file.len() {
+        let mut damaged = file.clone();
+        damaged[at] ^= 1;
+        assert!(Addresses::recall(&damaged).is_err() && Addresses::recall(&file[..at]).is_err());
+    }
+    // A good sum doesn't make a good file.
+    let end = file.len() - 32;
+    for (change, error) in [(0, "another version wrote it"), (36, "it can't be read")] {
+        let mut bytes = file[..end].to_vec();
+        bytes[change] = 7;
+        bytes.extend(crypto::sha256(&bytes));
+        assert_eq!(Addresses::recall(&bytes).err(), Some(error));
+    }
+}
+
+#[test]
+fn addresses_from_peers() {
+    let now = time_of(&first_blocks(1)[0]);
+    let addr = |count: u32, mark: u8, services: u64, time: i64| {
+        let mut out = Writer::new();
+        write_size(&mut out, count as usize);
+        for at in 0..count {
+            let address = format!("{mark}.{}.1.1:{}", at % 200, 1 + at).parse().unwrap();
+            write_address(&mut out, &Address { time, services, address });
+        }
+        out.finish()
+    };
+    let play = |is_inbound: bool| {
+        let mut node = node(REGTEST, 0);
+        node.connected(ID, is_inbound, now);
+        node.set_address(ID, "81.1.1.1:38333".to_string());
+        let mut played = Played { node };
+        played.say("version", &version(5).encode(), now);
+        let answers = played.say("verack", &[], now);
+        assert_eq!(names(&answers).contains(&"getaddr"), !is_inbound);
+        played.say("pong", &answers.iter().find(|(name, _)| name == "ping").unwrap().1, now);
+        played
+    };
+    let time = now / 1000;
+    // Whoever calls may tell of one at once, and of one more each ten seconds.
+    let mut played = play(true);
+    played.say("addr", &addr(10, 20, 1, time), now);
+    assert_eq!(played.node.addresses.len(), 1);
+    played.say("addr", &addr(10, 21, 1, time), now + 9_999);
+    assert_eq!(played.node.addresses.len(), 1);
+    played.say("addr", &addr(10, 21, 1, time), now + 30_000);
+    assert_eq!(played.node.addresses.len(), 4);
+    // Not more than 1,000 however long it told nothing, and not more than 1,000 in one message.
+    for step in 1..=20 {
+        for (name, nonce) in played.tick(now + 10 * step * MINUTE) {
+            assert!(["ping", "getheaders"].contains(&name.as_str()), "{name}");
+            if name == "ping" {
+                played.say("pong", &nonce, now + 10 * step * MINUTE);
+            }
+        }
+    }
+    let later = now + 200 * MINUTE;
+    played.say("addr", &addr(995, 22, 0, time), later);
+    played.say("addr", &addr(10, 23, 1, time), later);
+    assert_eq!(played.node.addresses.len(), 9);
+    assert_eq!(names(&play(true).say("addr", &addr(1001, 24, 1, time), now)), ["DROP"]);
+    // Whom we called is asked, so it may tell of 1,000 more.
+    let mut played = play(false);
+    played.say("addr", &addr(1000, 20, 1, time), now);
+    let count = played.node.addresses.len();
+    assert!(count > 800, "{count}");
+    played.say("addr", &addr(1, 21, 1, time), now);
+    played.say("addr", &addr(1, 22, 1, time), now);
+    assert_eq!(played.node.addresses.len(), count + 1);
+
+    // Nodes without blocks are of no use, and a time that can't be is taken for five days ago.
+    for (services, time, known) in [
+        (0, time, None),
+        (NODE_WITNESS, time, None),
+        (NODE_NETWORK_LIMITED, time, Some(time - 7200)),
+        (1, time + 600, Some(time + 600 - 7200)),
+        (1, time + 601, Some(time - 5 * 86_400 - 7200)),
+        (1, 100_000_000, Some(time - 5 * 86_400 - 7200)),
+    ] {
+        let mut played = play(false);
+        played.say("addr", &addr(1, 20, services, time), now);
+        assert_eq!(time_known(&played.node.addresses, "20.0.1.1:1"), known);
+    }
+    // One that says nothing of its network tells nothing.
+    let mut played = Played::new(node(REGTEST, 0), false, now);
+    played.say("addr", &addr(5, 20, 1, time), now);
+    assert_eq!(played.node.addresses.len(), 0);
 }

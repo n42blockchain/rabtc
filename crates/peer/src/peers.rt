@@ -1,9 +1,10 @@
 //! What to say to each peer, and what to make of what it says.
 
+use crate::addresses::Addresses;
 use crate::headers::LowWork;
 use crate::relay::{Relay, Side};
 use crate::short::{read_question, shorten, Partial};
-use crate::wire::{message, read_item, read_locator, write_items, write_locator, Item, Version};
+use crate::wire::{message, read_address, read_item, read_locator, write_items, write_locator, Item, Version};
 use crate::wire::{AGENT, MSG_BLOCK, MSG_SHORT, MSG_TX, MSG_WTX, NODE_NETWORK, NODE_NETWORK_LIMITED, NODE_WITNESS, VERSION, WITNESS};
 use base::block::{Block, Header};
 use base::codec::{read_list, read_size, write_size};
@@ -14,6 +15,7 @@ use pool::Pool;
 use prim::{DecodeError, Reader, Writer};
 use script::MAX_MONEY;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::net::SocketAddr;
 use store::disk::Disk;
 use store::log::LogError;
 
@@ -33,6 +35,7 @@ const MAX_SINGLE: u32 = 10;
 const MAX_NEWS: usize = 8;
 /// A peer that hasn't taken so many bytes of ours gets no answers for now.
 const MAX_QUEUED: usize = 1_000_000;
+const MAX_ADDRESSES: usize = 1000;
 
 // All times are in milliseconds.
 pub(crate) const SECOND: i64 = 1000;
@@ -45,6 +48,9 @@ const HEADERS_ANSWER: i64 = 2 * MINUTE;
 const HEADERS_ALL: i64 = 15 * MINUTE;
 const BLOCK_TIME: i64 = 10 * MINUTE;
 const STALLING: (i64, i64) = (2 * SECOND, 64 * SECOND);
+/// For each address that a peer tells, so much time has to pass, or to be left from before.
+const ADDRESS_EVERY: i64 = 10 * SECOND;
+const MAX_ADDRESS_TIME: i64 = MAX_ADDRESSES as i64 * ADDRESS_EVERY;
 /// A block that left the best chain is given for so long.
 const OLD: i64 = 30 * DAY;
 
@@ -114,6 +120,9 @@ pub(crate) struct Peer {
     stalling: Option<i64>,
     wanted: VecDeque<Item>,
     queued: usize,
+    /// The time left for addresses, and since when more has to be added.
+    address_time: i64,
+    address_since: i64,
     pub(crate) side: Side,
 }
 
@@ -130,6 +139,7 @@ impl Peer {
 pub struct Peers<D> {
     pub chain: Chain<D>,
     pub pool: Pool,
+    pub addresses: Addresses,
     pub(crate) relay: Relay,
     pub(crate) peers: BTreeMap<u64, Peer>,
     in_flight: HashMap<usize, u64>,
@@ -154,6 +164,7 @@ impl<D: Disk> Peers<D> {
         let mut peers = Peers {
             chain,
             pool: Pool::new(),
+            addresses: Addresses::new([0; 32]),
             relay: Relay::default(),
             peers: BTreeMap::new(),
             in_flight: HashMap::new(),
@@ -167,6 +178,7 @@ impl<D: Disk> Peers<D> {
             orders: Vec::new(),
         };
         peers.nonce = peers.random();
+        peers.addresses = Addresses::new(peers.secret());
         peers
     }
 
@@ -176,6 +188,7 @@ impl<D: Disk> Peers<D> {
         ids.into_iter().for_each(|id| self.drop(id, "the chain is another", now));
         let mut new = Peers::new(chain, self.secret());
         new.orders = self.orders();
+        std::mem::swap(&mut new.addresses, &mut self.addresses);
         let old = new.chain.find(&self.chain.entry(self.chain.tip()).hash);
         if let Some(old) = old.filter(|old| self.pool.len() > 0 && new.chain.is_in_best(*old)) {
             new.pool = std::mem::replace(&mut self.pool, Pool::new());
@@ -231,7 +244,7 @@ impl<D: Disk> Peers<D> {
 
     /// There is a new connection. `now` is always the clock's time in milliseconds.
     pub fn connected(&mut self, id: u64, is_inbound: bool, now: i64) {
-        self.peers.insert(id, Peer { is_inbound, since: now, ..Peer::default() });
+        self.peers.insert(id, Peer { is_inbound, since: now, address_time: ADDRESS_EVERY, address_since: now, ..Peer::default() });
         if !is_inbound {
             self.send_version(id, now);
         }
@@ -302,9 +315,20 @@ impl<D: Disk> Peers<D> {
             "verack" if peer.is_ready => {}
             "verack" => {
                 peer.is_ready = true;
-                if peer.version.as_ref().is_some_and(|version| version.version >= 70_014) {
+                let (is_inbound, address) = (peer.is_inbound, peer.address.parse());
+                let (version, services) = peer.version.as_ref().map_or((0, 0), |version| (version.version, version.services));
+                if !is_inbound {
+                    peer.address_time += MAX_ADDRESS_TIME;
+                }
+                if version >= 70_014 {
                     // We give blocks with short ids, and want none before we ask.
                     self.send(id, "sendcmpct", &[0, 2, 0, 0, 0, 0, 0, 0, 0]);
+                }
+                if !is_inbound {
+                    self.send(id, "getaddr", &[]);
+                    if let Ok(address) = address {
+                        self.addresses.connected(&address, services, now / SECOND);
+                    }
                 }
             }
             "sendcmpct" => match (input.u8()?, input.u64()?) {
@@ -331,6 +355,7 @@ impl<D: Disk> Peers<D> {
                     peer.ping = None;
                 }
             }
+            "addr" => self.take_addresses(id, input, now)?,
             "inv" => self.news(id, input, now)?,
             "getdata" => {
                 let items = read_list(input, read_item)?;
@@ -359,6 +384,38 @@ impl<D: Disk> Peers<D> {
             // We don't offer these services, so nobody may ask for them.
             "filterload" | "filteradd" | "filterclear" | "mempool" => self.drop(id, "asks for Bloom filters", now),
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// Keeps the addresses of nodes that a peer tells of, but not more than it has time for.
+    fn take_addresses(&mut self, id: u64, input: &mut Reader, now: i64) -> Result<(), Trouble> {
+        let told = read_list(input, read_address)?;
+        if told.len() > MAX_ADDRESSES {
+            self.punish(id, "addr with too many addresses", now);
+            return Ok(());
+        }
+        let Some(peer) = self.peers.get_mut(&id) else { return Ok(()) };
+        let passed = (now - peer.address_since).max(0);
+        if peer.address_time < MAX_ADDRESS_TIME {
+            peer.address_time = (peer.address_time + passed).min(MAX_ADDRESS_TIME);
+        }
+        peer.address_since = now;
+        let Ok(source) = peer.address.parse::<SocketAddr>() else { return Ok(()) };
+        let now = now / SECOND;
+        for mut about in told {
+            if peer.address_time < ADDRESS_EVERY {
+                break;
+            }
+            peer.address_time -= ADDRESS_EVERY;
+            if about.services & (NODE_NETWORK | NODE_NETWORK_LIMITED) == 0 {
+                continue;
+            }
+            // Core takes such a time for wrong, and five days ago in its place.
+            if about.time <= 100_000_000 || about.time > now + 600 {
+                about.time = now - 5 * DAY / SECOND;
+            }
+            self.addresses.add(about, source.ip(), now);
         }
         Ok(())
     }

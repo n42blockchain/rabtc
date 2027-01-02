@@ -3,6 +3,7 @@
 use base::codec::{read_bytes, read_size, write_bytes, write_size};
 use base::{sha256d, Hash};
 use prim::{DecodeError, Reader, Writer};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 pub const HEAD: usize = 24;
 /// The longest payload that Core takes.
@@ -126,6 +127,33 @@ pub fn write_items(items: &[Item]) -> Vec<u8> {
 #[total]
 pub fn read_item(input: &mut Reader) -> Result<Item, DecodeError> {
     Ok((input.u32()?, input.array()?))
+}
+
+/// A node as others tell of it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Address {
+    /// When somebody last saw it, in seconds.
+    pub time: i64,
+    pub services: u64,
+    pub address: SocketAddr,
+}
+
+pub fn write_address(out: &mut Writer, about: &Address) {
+    let ip = match about.address.ip() {
+        IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+        IpAddr::V6(ip) => ip,
+    };
+    out.u32(about.time as u32);
+    out.u64(about.services);
+    out.fixed(&ip.octets());
+    out.fixed(&about.address.port().to_be_bytes());
+}
+
+#[total]
+pub fn read_address(input: &mut Reader) -> Result<Address, DecodeError> {
+    let (time, services) = (input.u32()? as i64, input.u64()?);
+    let ip = Ipv6Addr::from_octets(input.array()?).to_canonical();
+    Ok(Address { time, services, address: SocketAddr::new(ip, u16::from_be_bytes(input.array()?)) })
 }
 
 /// The question for the headers after a locator.

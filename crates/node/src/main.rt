@@ -13,7 +13,7 @@ use base::json::Json;
 use base::{hex, random, shown, unhex, Hash};
 use chain::{Chain, Fail, Network, MAIN, REGTEST, SIGNET, TESTNET4};
 use peer::net::{self, Event};
-use peer::Peers;
+use peer::{Addresses, Peers};
 use pool::Kept;
 use rpc::{answer, call, http, Fault, Trouble};
 use std::io::Write;
@@ -338,9 +338,17 @@ fn run() -> Result<(), String> {
         }
         Err(error) => println!("the pool begins empty: {kept}: {error}"),
     }
+    let known = format!("{}/peers", settings.folder);
+    match std::fs::read(&known).map_err(|error| error.to_string()).and_then(|bytes| Ok(Addresses::recall(&bytes)?)) {
+        Ok(addresses) => peers.addresses = addresses,
+        Err(error) => println!("no addresses are known yet: {known}: {error}"),
+    }
     let result = net::run(peers, Some(listener), &settings.targets, (events, inbox));
     let _ = std::fs::remove_file(&cookie);
     let mut peers = result.map_err(|error| format!("the node can't go on: {error:?}"))?;
+    if let Err(error) = replace(&known, &peers.addresses.keep()) {
+        println!("the addresses are lost: {known}: {error}");
+    }
     // If not all came back yet, the old file knows more.
     if peers.pool.is_loaded {
         let bytes = peers.pool.keep(&hash_of(&peers.chain), net::now() / 1000);

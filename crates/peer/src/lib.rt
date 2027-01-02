@@ -3,6 +3,7 @@
 //! What nodes say to each other, as Core's `net_processing.cpp` does it: headers first, then the blocks from all who
 //! have them, and news of new ones and of transactions. `Peers` decides, without a clock or a socket of its own; `net` has the sockets.
 
+mod addresses;
 mod headers;
 mod hints;
 mod info;
@@ -12,6 +13,7 @@ mod relay;
 mod short;
 pub mod wire;
 
+pub use addresses::Addresses;
 pub use info::service_names;
 pub use peers::{Order, Peers};
 
