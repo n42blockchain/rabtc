@@ -2753,6 +2753,30 @@ fn those_that_we_found_have_to_be_of_use() {
     }
 }
 
+/// As in Core, this holds for the whole computer and until the next start, but not for its network.
+#[test]
+fn who_did_harm_is_not_called_again() {
+    let now = time_of(&first_blocks(1)[0]);
+    for (finds, harms) in [(true, true), (true, false), (false, true)] {
+        let mut node = finder(&[], 1, now);
+        let other_port = Address { services: 9, ..seen("80.1.1.1:38334", now / 1000) };
+        node.addresses.add(other_port, ip("82.1.1.1"), now / 1000);
+        call_one(&mut node, ID, now).unwrap();
+        node.finds = finds;
+        if harms {
+            node.received(ID, "inv", &write_items(&vec![(MSG_BLOCK, [9; 32]); 50_001]), now).unwrap();
+        }
+        node.gone(ID, now);
+        node.finds = true;
+        let is_called = |node: &mut Node| (1..=20).any(|hour| node.whom_to_call(&HashSet::new(), now + hour * 60 * MINUTE).is_some());
+        assert_eq!(is_called(&mut node), !(finds && harms), "{finds} {harms}");
+        node.change_chain(self::node(REGTEST, 2).into_chain(), now).unwrap();
+        assert_eq!(is_called(&mut node), !(finds && harms), "{finds} {harms}");
+        node.addresses.add(Address { services: 9, ..seen("80.1.1.2:38333", now / 1000) }, ip("83.1.1.1"), now / 1000);
+        assert!(is_called(&mut node));
+    }
+}
+
 /// Of eight strangers, one sends headers without work, one a bad block, and one nothing. They go, others from other networks
 /// take their places, and the chain is there in the end.
 #[test]

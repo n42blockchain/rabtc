@@ -200,7 +200,7 @@ impl<D: Disk> Peers<D> {
         let mut new = Peers::new(chain, self.secret());
         new.orders = self.orders();
         std::mem::swap(&mut new.addresses, &mut self.addresses);
-        new.finds = self.finds;
+        (new.finds, new.calls) = (self.finds, std::mem::take(&mut self.calls));
         let old = new.chain.find(&self.chain.entry(self.chain.tip()).hash);
         if let Some(old) = old.filter(|old| self.pool.len() > 0 && new.chain.is_in_best(*old)) {
             new.pool = std::mem::replace(&mut self.pool, Pool::new());
@@ -247,9 +247,12 @@ impl<D: Disk> Peers<D> {
         }
     }
 
-    /// As in Core, a peer that the owner chose stays whatever it does.
+    /// As in Core, a peer that the owner chose stays whatever it does. Any other isn't called again until the next start.
     fn punish(&mut self, id: u64, reason: &str, now: i64) {
-        if self.peers.get(&id).is_some_and(|peer| peer.is_inbound || self.finds) {
+        if let Some(peer) = self.peers.get(&id).filter(|peer| peer.is_inbound || self.finds) {
+            if let Ok(address) = peer.address.parse::<SocketAddr>() {
+                self.calls.shun(address.ip());
+            }
             self.drop(id, reason, now);
         }
     }

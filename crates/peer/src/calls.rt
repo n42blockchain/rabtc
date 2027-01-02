@@ -3,6 +3,7 @@
 
 use crate::addresses::{group, Address};
 use crate::peers::{Peers, HEADERS_ANSWER, MINUTE, SECOND};
+use crate::relay::{Recent, MAX_RECENT};
 use crate::wire::{NODE_NETWORK, NODE_NETWORK_LIMITED, NODE_WITNESS};
 use crypto::sha256;
 use std::cmp::Reverse;
@@ -42,6 +43,18 @@ pub(crate) struct Calls {
     next_look: i64,
     next_drop: i64,
     next_seeds: Option<i64>,
+    /// The computers of peers that broke a rule, which aren't called again.
+    shunned: Recent,
+}
+
+impl Calls {
+    pub(crate) fn shun(&mut self, ip: IpAddr) {
+        self.shunned.add(&sha256(ip.to_string().as_bytes()), MAX_RECENT);
+    }
+
+    fn is_shunned(&self, ip: IpAddr) -> bool {
+        self.shunned.has(&sha256(ip.to_string().as_bytes()))
+    }
 }
 
 /// Whether we can load from a node that offers this. The latest blocks are enough once we have the others.
@@ -71,7 +84,7 @@ impl<D: Disk> Peers<D> {
             let Address { address, services, .. } = self.addresses.choose(&mut random, now)?;
             let is_recent = tries < 30 && self.addresses.last_try(&address) > now - 600;
             let is_other = tries < 50 && OTHER_PORTS.contains(&address.port());
-            if address.port() != 0 && !is_recent && !is_other && is_useful(services, self.has_synced) && !groups.contains(&group(address.ip())) {
+            if address.port() != 0 && !is_recent && !is_other && is_useful(services, self.has_synced) && !groups.contains(&group(address.ip())) && !self.calls.is_shunned(address.ip()) {
                 self.addresses.called(&address, now);
                 return Some(address);
             }

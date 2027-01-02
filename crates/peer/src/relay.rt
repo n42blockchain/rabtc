@@ -19,7 +19,7 @@ const MAX_ORPHANS: usize = 100;
 /// What all orphans may cost together, where each costs 1 and a tenth of its inputs.
 const MAX_ORPHAN_COST: usize = 3000;
 /// How many we remember, twice: refused or mined ones, and those that a peer knows.
-const MAX_RECENT: usize = 50_000;
+pub(crate) const MAX_RECENT: usize = 50_000;
 const MAX_KNOWN: usize = 10_000;
 /// On average so many milliseconds go by between two times that we tell of transactions: all that called us at once,
 /// so that they can't find out where one started, and each of the others by itself. And between two least rates.
