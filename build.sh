@@ -15,6 +15,8 @@ tree=$PWD/build/tree
 mkdir -p "$tree"
 rm -rf "$tree/crates" "$tree/testdata"
 git -C "${N42_RA_SOURCE:-../n42-ra}" archive "$N42_RA" build.sh bazel-rules.sh MODULE.bazel MODULE.bazel.lock .bazelversion watched.sh testdata "${REUSED[@]/#/crates/}" | tar -x -C "$tree"
+# What we add to its `store`, until it may have that itself.
+patch -s -d "$tree" -p1 < store-by-heads.patch
 cp -r crates crates.list testdata "$tree"
 [ "${1:-}" = prove ] || exec "$tree/build.sh" "$@"
 cd "$tree"
