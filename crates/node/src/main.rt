@@ -7,7 +7,7 @@
 //! chain is in the folder `quick`, and while it is in use, the full one checks all blocks behind it.
 //!
 //! It calls the addresses of `-connect` only, or nobody with `-connect=0`. Without that, it finds
-//! nodes to call by itself on regtest, and calls nobody on any other network.
+//! nodes to call by itself on signet and regtest, and calls nobody on testnet4 and the main network.
 //! It takes callers from this computer only. Who may read `.cookie` in
 //! the folder may ask it questions.
 
@@ -47,7 +47,7 @@ struct Settings {
     prune: Option<u64>,
     has_index: bool,
     targets: Vec<SocketAddr>,
-    /// Whether to find nodes to call, as there was no `-connect`. On a public network, strangers need the owner's word first.
+    /// Whether to find nodes to call, as there was no `-connect`. On each public network, strangers need the owner's word first.
     finds: bool,
 }
 
@@ -96,7 +96,7 @@ fn settings(arguments: impl Iterator<Item = String>) -> Result<Settings, String>
     if assumed.is_some() {
         network.assumed_valid = assumed;
     }
-    finds &= network.name == REGTEST.name;
+    finds &= [SIGNET.name, REGTEST.name].contains(&network.name);
     // In Core it is the one below for each network.
     let rpc_port = rpc_port.unwrap_or(network.port - 1);
     Ok(Settings { folder, network, port: port.unwrap_or(network.port), rpc_port, prune, has_index, targets, finds })

@@ -95,8 +95,9 @@ impl<D: Disk> Peers<D> {
         let source = IpAddr::V6(Ipv6Addr::from_octets(std::array::from_fn(|at| hash[at])));
         for address in addresses.iter().take(MAX_FROM_SEED) {
             // Nobody has said when it was seen.
+            let address = SocketAddr::new(address.ip().to_canonical(), address.port());
             let time = now / SECOND - 3 * DAY - (self.random() % (4 * DAY) as u64) as i64;
-            self.addresses.add(Address { time, services: NODE_NETWORK | NODE_WITNESS, address: *address }, source, now / SECOND);
+            self.addresses.add(Address { time, services: NODE_NETWORK | NODE_WITNESS, address }, source, now / SECOND);
         }
     }
 

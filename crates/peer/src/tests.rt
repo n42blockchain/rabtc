@@ -1,4 +1,4 @@
-use crate::addresses::Addresses;
+use crate::addresses::{group, Addresses};
 use crate::headers::LowWork;
 use crate::hints::{Hints, Question, ANSWER, DELAY, MAX_HINTS};
 use crate::peers::{Order, Peers};
@@ -307,6 +307,8 @@ fn handshake() {
     assert_eq!(names(&answers), ["version", "wtxidrelay", "verack"]);
     let ours = Version::read(&mut Reader::new(&answers[0].1)).unwrap();
     assert_eq!((ours.version, ours.services, ours.time, ours.height), (70_016, 9, START / 1000, 0));
+    // It tells nothing else of this computer: no address, and only the program's name.
+    assert_eq!((&answers[0].1[20..72], ours.agent.as_str(), answers[0].1.len()), ([0; 52].as_slice(), "/raBTC:0.1.0/", 72 + 8 + 14 + 4 + 1));
     assert_eq!(played.say("ping", &[0; 8], now), []);
     // A second one is ignored.
     assert_eq!(played.say("version", &version(1).encode(), now), []);
@@ -414,13 +416,14 @@ fn bad_headers_and_blocks() {
         ("block", rich.encode(), false),
         ("block", all[8].encode(), false),
     ] {
-        for is_inbound in [true, false] {
+        for (is_inbound, finds) in [(true, false), (false, true), (false, false)] {
             let mut node = node(REGTEST, 0);
             load(&mut node, &all[..5]);
+            node.finds = finds;
             let mut played = Played::new(node, is_inbound, now);
             played.say(command, &payload, now);
             // A peer that the owner chose stays in any case.
-            assert_eq!(played.is_there(), stays || !is_inbound, "{command}");
+            assert_eq!(played.is_there(), stays || !(is_inbound || finds), "{command}");
         }
     }
 }
@@ -2750,6 +2753,52 @@ fn those_that_we_found_have_to_be_of_use() {
     }
 }
 
+/// Of eight strangers, one sends headers without work, one a bad block, and one nothing. They go, others from other networks
+/// take their places, and the chain is there in the end.
+#[test]
+fn strangers_that_do_harm_are_replaced() {
+    let all = first_blocks(1100);
+    let now = time_of(&all[1099]);
+    let mut node = finder(&[], 20, now);
+    let mut called: BTreeMap<u64, SocketAddr> = (1..=8).map(|id| (id, call_one(&mut node, id, now).unwrap())).collect();
+    let mut idle = all[0].clone();
+    while is_enough(&idle.header.hash(), idle.header.bits, &REGTEST.limit) {
+        idle.header.nonce += 1;
+    }
+    let blocks: HashMap<Hash, Vec<u8>> = all.iter().map(|block| (block.header.hash(), block.encode())).collect();
+    node.received(1, "headers", &headers_of(&[idle]), now).unwrap();
+    for id in 2..=8 {
+        node.received(id, "headers", &headers_of(&all), now).unwrap();
+    }
+    let (mut gone, mut time, mut next_id) = (Vec::new(), now, 9);
+    while height(&node) < all.len() && time < now + MINUTE {
+        for (id, hashes) in {
+            let heard = hear(&mut node, time);
+            gone.extend(drops(&heard).into_iter().map(|(id, _)| id));
+            asked(&heard)
+        } {
+            for hash in hashes.into_iter().filter(|_| id != 3) {
+                let mut bytes = blocks[&hash].clone();
+                if id == 2 {
+                    *bytes.last_mut().unwrap() ^= 1;
+                }
+                node.received(id, "block", &bytes, time).unwrap();
+            }
+        }
+        gone.iter().for_each(|id| drop(called.remove(id)));
+        while let Some(address) = call_one(&mut node, next_id, time) {
+            assert!(called.values().all(|other| group(other.ip()) != group(address.ip())));
+            called.insert(next_id, address);
+            node.received(next_id, "headers", &headers_of(&all), time).unwrap();
+            next_id += 1;
+        }
+        time += 500;
+        node.tick(time).unwrap();
+    }
+    gone.extend(drops(&hear(&mut node, time)).into_iter().map(|(id, _)| id));
+    assert_eq!((gone, height(&node), node.count(false), next_id), (vec![1, 2, 3], 1100, 8, 12));
+}
+
 #[test]
 fn a_chain_that_falls_behind() {
     let all = first_blocks(12);
@@ -2956,5 +3005,9 @@ fn names_are_asked_when_nobody_is_there() {
     let about = empty.addresses.choose(&mut numbers(), now / 1000).unwrap();
     let age = now / 1000 - about.time - 7200;
     assert!(about.services == 9 && (3 * 86_400..7 * 86_400).contains(&age), "{age}");
+    // A private address stays out, also in the form of the newer kind.
+    let mut empty = finder(&[], 0, now);
+    empty.found("a name", &["[::ffff:192.168.1.1]:38333", "10.0.0.1:38333", "[::ffff:80.1.1.1]:38333"].map(|address| address.parse().unwrap()), now);
+    assert_eq!(chosen(&empty.addresses, 20, now / 1000).into_keys().collect::<Vec<String>>(), ["80.1.1.1:38333"]);
     assert_eq!(REGTEST.seeds.len(), 0);
 }

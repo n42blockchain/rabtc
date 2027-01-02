@@ -18,7 +18,8 @@ pub struct Network {
     /// How its messages between nodes begin, and the port of a node.
     pub magic: [u8; 4],
     pub port: u16,
-    /// Names that have the addresses of nodes. Only those of a network that we may call.
+    /// Names that have the addresses of nodes, from Core 32.2. Only those of a network that we may call. The dot at the end
+    /// keeps the system from trying them with a domain of its own.
     pub seeds: &'static [&'static str],
     /// A chain with less work than this isn't the real one.
     pub min_work: Work,
@@ -152,7 +153,7 @@ pub const SIGNET: Network = Network {
     prefixes: address::TEST,
     magic: [0x0a, 0x03, 0xcf, 0x40],
     port: 38_333,
-    seeds: &["seed.signet.bitcoin.sprovoost.nl", "seed.signet.achownodes.org"],
+    seeds: &["seed.signet.bitcoin.sprovoost.nl.", "seed.signet.achownodes.org."],
     min_work: work(0x1090_e9dc_1520),
     // 321,295.
     assumed_valid: hash("00000002a5e0ba0498f1e9f4591af0b66b63c654665efe65206fd0ae7bbaf923"),
